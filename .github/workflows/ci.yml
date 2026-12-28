@@ -38,11 +38,14 @@ jobs:
       # Artifacts don't keep the executable permission, but a tar file does.
       - if: runner.os == 'macOS'
         run: tar -czf ${{ matrix.name }}.tar.gz -C target/release tfm
+      # At the top level, so that the download has no folders inside.
+      - if: runner.os == 'Windows'
+        run: cp target/release/tfm.exe .
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
           path: |
             ${{ matrix.name }}.tar.gz
-            target/release/tfm.exe
+            tfm.exe
           if-no-files-found: error
           retention-days: 14

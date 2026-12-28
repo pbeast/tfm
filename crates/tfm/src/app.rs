@@ -3,7 +3,10 @@
 
 use crate::dialog::{Choice, Dialog, InputDialog, JobId, Purpose, Reply, button};
 use crate::input::TextInput;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 use std::io;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::Command;
@@ -16,6 +19,7 @@ use tfm_core::platform::Platform;
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// Something only the owner of the terminal can do.
 pub enum Effect {
@@ -34,6 +38,8 @@ pub struct PanelView {
     pub panel: Panel,
     /// First visible row; kept up to date by drawing.
     pub top: usize,
+    /// Where the entries are on the screen; kept up to date by drawing.
+    pub list: Rect,
 }
 
 pub struct RunningJob {
@@ -61,6 +67,8 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub viewer: Option<ViewerState>,
     pub quick_find: Option<String>,
+    /// When and on what the last left click was, to recognize a double click.
+    last_click: Option<(Instant, PathBuf)>,
     pub jobs: Vec<RunningJob>,
     next_job: JobId,
     /// A short message above the command line, until the next key.
@@ -139,7 +147,8 @@ fn ctrl_action(c: char) -> Option<Action> {
 impl App {
     pub fn new(platform: Arc<dyn Platform>, left: &Path, right: &Path) -> io::Result<App> {
         let view = |p: &Path| {
-            Ok::<_, io::Error>(PanelView { panel: Panel::new(platform.clone(), p)?, top: 0 })
+            let panel = Panel::new(platform.clone(), p)?;
+            Ok::<_, io::Error>(PanelView { panel, top: 0, list: Rect::default() })
         };
         Ok(App {
             panels: [view(left)?, view(right)?],
@@ -152,6 +161,7 @@ impl App {
             dialog: None,
             viewer: None,
             quick_find: None,
+            last_click: None,
             jobs: Vec::new(),
             next_job: 1,
             notice: None,
@@ -390,6 +400,51 @@ impl App {
             return None;
         }
         self.panel_key(key)
+    }
+
+    pub fn mouse(&mut self, mouse: MouseEvent) -> Option<Effect> {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.wheel(KeyCode::Up),
+            MouseEventKind::ScrollDown => self.wheel(KeyCode::Down),
+            MouseEventKind::Down(button) if self.dialog.is_none() && self.viewer.is_none() => {
+                return self.click(button, Position::new(mouse.column, mouse.row));
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// The wheel scrolls like the arrow keys, but never moves between a dialog's buttons.
+    fn wheel(&mut self, arrow: KeyCode) {
+        if matches!(self.dialog, None | Some(Dialog::Help { .. })) {
+            self.key(arrow.into());
+        }
+    }
+
+    fn click(&mut self, button: MouseButton, at: Position) -> Option<Effect> {
+        self.notice = None;
+        self.quick_find = None;
+        let last = self.last_click.take();
+        let i = self.panels.iter().position(|v| v.list.contains(at))?;
+        self.active = i;
+        let view = &mut self.panels[i];
+        let row = view.top + usize::from(at.y - view.list.y);
+        // Below the last entry a click only activates the panel.
+        let name = view.panel.entries().nth(row)?.name.clone();
+        view.panel.move_to(row);
+        match button {
+            MouseButton::Left => {
+                // Compared by path, because the entry at this position may have changed.
+                let path = view.panel.path().join(name);
+                if last.is_some_and(|(time, p)| p == path && time.elapsed() < DOUBLE_CLICK) {
+                    return self.open_current();
+                }
+                self.last_click = Some((Instant::now(), path));
+            }
+            MouseButton::Right => view.panel.toggle_current(),
+            MouseButton::Middle => {}
+        }
+        None
     }
 
     fn panel_key(&mut self, key: KeyEvent) -> Option<Effect> {

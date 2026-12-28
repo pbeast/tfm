@@ -295,3 +295,111 @@ fn draws_at_any_size() {
         }
     }
 }
+
+impl Test {
+    /// Clicks an entry where it was last drawn.
+    fn click(&mut self, button: MouseButton, panel: usize, name: &str) -> Option<Effect> {
+        self.screen(80, 20);
+        let v = &self.app.panels[panel];
+        let row = v.panel.entries().position(|e| e.name == name).expect(name) - v.top;
+        self.mouse(MouseEventKind::Down(button), v.list.x + 3, v.list.y + row as u16)
+    }
+
+    fn mouse(&mut self, kind: MouseEventKind, column: u16, row: u16) -> Option<Effect> {
+        self.app.mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+    }
+
+    fn current(&self) -> String {
+        self.app.panel().current().unwrap().display_name()
+    }
+}
+
+#[test]
+fn right_click_selects_and_deselects() {
+    let mut t = Test::new();
+    t.click(MouseButton::Right, 0, "one.txt");
+    t.click(MouseButton::Right, 0, "two.rs");
+    assert_eq!(t.app.panel().targets(), [t.path("left/one.txt"), t.path("left/two.rs")]);
+    t.click(MouseButton::Right, 0, "one.txt");
+    assert_eq!(t.app.panel().targets(), [t.path("left/two.rs")]);
+    t.click(MouseButton::Right, 0, "..");
+    assert_eq!(t.app.panel().selection_summary().0, 1);
+}
+
+#[test]
+fn double_click_opens_folders_even_with_a_command_typed() {
+    let mut t = Test::new();
+    t.text("ls");
+    t.click(MouseButton::Left, 0, "sub");
+    assert_eq!((t.current().as_str(), t.app.panel().path()), ("sub", &*t.path("left")));
+    assert!(t.click(MouseButton::Left, 0, "sub").is_none());
+    assert_eq!(t.app.panel().path(), t.path("left/sub"));
+    assert_eq!(t.app.command.text(), "ls");
+    t.click(MouseButton::Left, 0, "..");
+    t.click(MouseButton::Left, 0, "..");
+    assert_eq!(t.app.panel().path(), t.path("left"));
+}
+
+#[cfg(unix)]
+#[test]
+fn double_click_opens_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut t = Test::new();
+    fs::write(t.path("left/one.txt"), "#!/bin/sh\n").unwrap();
+    fs::set_permissions(t.path("left/one.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(t.click(MouseButton::Left, 0, "one.txt").is_none());
+    // A program is run, so that the test doesn't open a window.
+    match t.click(MouseButton::Left, 0, "one.txt") {
+        Some(Effect::Run { command, .. }) => {
+            assert_eq!(command.get_program(), t.path("left/one.txt").as_os_str());
+        }
+        _ => panic!("not opened"),
+    }
+}
+
+#[test]
+fn slow_or_separate_clicks_open_nothing() {
+    let mut t = Test::new();
+    t.click(MouseButton::Left, 0, "sub");
+    t.app.last_click.as_mut().unwrap().0 -= DOUBLE_CLICK;
+    t.click(MouseButton::Left, 0, "sub");
+    t.click(MouseButton::Left, 0, "one.txt");
+    t.click(MouseButton::Left, 0, "sub");
+    t.click(MouseButton::Right, 0, "sub");
+    t.click(MouseButton::Left, 0, "sub");
+    assert_eq!(t.app.panel().path(), t.path("left"));
+}
+
+#[test]
+fn clicks_reach_the_right_entry_in_the_right_panel() {
+    let mut t = Test::new();
+    for i in 10..60 {
+        fs::write(t.path(&format!("right/f{i}")), "").unwrap();
+    }
+    t.app.reload();
+    t.app.panels[1].panel.move_to(usize::MAX);
+    t.click(MouseButton::Left, 1, "f55");
+    assert_eq!((t.app.active, t.current().as_str()), (1, "f55"));
+    // Below the last entry: only activates the panel.
+    let list = t.app.panels[0].list;
+    t.mouse(MouseEventKind::Down(MouseButton::Left), list.x, list.bottom() - 1);
+    assert_eq!((t.app.active, t.current().as_str()), (0, ".."));
+    // On the border: nothing.
+    let list = t.app.panels[1].list;
+    t.mouse(MouseEventKind::Down(MouseButton::Left), list.x, list.y - 1);
+    assert_eq!(t.app.active, 0);
+}
+
+#[test]
+fn wheel_scrolls_and_dialogs_ignore_clicks() {
+    let mut t = Test::new();
+    t.mouse(MouseEventKind::ScrollDown, 1, 1);
+    assert_eq!(t.current(), "sub");
+    t.on("one.txt");
+    t.ctrl('w');
+    let focus = t.choice().focus;
+    t.mouse(MouseEventKind::ScrollUp, 1, 1);
+    t.click(MouseButton::Left, 0, "sub");
+    assert_eq!(t.choice().focus, focus);
+    assert_eq!(t.current(), "one.txt");
+}

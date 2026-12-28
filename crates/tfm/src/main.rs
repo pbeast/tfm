@@ -10,9 +10,11 @@ use app::{App, Effect};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyEventKind,
 };
 use ratatui::crossterm::execute;
+#[cfg(not(windows))]
+use ratatui::crossterm::style::Print;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
@@ -63,16 +65,36 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
     })?;
 
     ignore_interrupts();
-    // Also restores the terminal if tfm panics.
+    // If tfm panics, ratatui restores the screen and then calls this hook for the rest.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = input_modes_off();
+        report(info);
+    }));
     let mut terminal = ratatui::try_init()?;
-    let result =
-        execute!(stdout(), EnableBracketedPaste).and_then(|()| run(&mut terminal, &mut app));
-    let _ = execute!(stdout(), DisableBracketedPaste);
+    let result = input_modes_on().and_then(|()| run(&mut terminal, &mut app));
+    let _ = input_modes_off();
     ratatui::restore();
     if !app.jobs.is_empty() {
         println!("Cancelling running operations…");
     }
     result
+}
+
+/// Asks the terminal to report pastes and the mouse.
+fn input_modes_on() -> io::Result<()> {
+    execute!(stdout(), EnableBracketedPaste)?;
+    // crossterm's EnableMouseCapture also reports every movement of the mouse, which tfm doesn't
+    // use and which would be sent over the network in a remote session. This asks for clicks and
+    // the wheel only.
+    #[cfg(not(windows))]
+    return execute!(stdout(), Print("\x1b[?1000h\x1b[?1006h"));
+    #[cfg(windows)]
+    return execute!(stdout(), event::EnableMouseCapture);
+}
+
+fn input_modes_off() -> io::Result<()> {
+    execute!(stdout(), DisableMouseCapture, DisableBracketedPaste)
 }
 
 /// Ctrl+C during a command should end the command, not tfm. The signal goes to both, so tfm
@@ -100,6 +122,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
         let effect = match event::read()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
+            Event::Mouse(mouse) => app.mouse(mouse),
             Event::Paste(text) => {
                 app.paste(&text);
                 None
@@ -145,11 +168,13 @@ fn on_normal_screen(
     terminal: &mut DefaultTerminal,
     f: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show)?;
+    input_modes_off()?;
+    execute!(stdout(), LeaveAlternateScreen, Show)?;
     disable_raw_mode()?;
     let result = f();
     enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(stdout(), EnterAlternateScreen)?;
+    input_modes_on()?;
     terminal.clear()?;
     result
 }

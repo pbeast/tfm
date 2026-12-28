@@ -45,6 +45,11 @@ Selection
  Ctrl+A   By mask; Tab there switches to deselect and invert
  Masks: *.jpg,*.png|draft*  (after | come exclusions)
 
+Mouse
+ Click   Move there      Right click    Select, deselect
+ Wheel   Scroll          Double click   Open, run
+ To select text, hold Shift, Option or Fn (depends on the terminal)
+
 Command line
  Enter    Run               Esc  Ctrl+Y      Clear
  Ctrl+O   Show output       Ctrl+P  Ctrl+N   Earlier, later command
@@ -174,6 +179,7 @@ fn draw_panel(f: &mut Frame, view: &mut PanelView, active: bool, area: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [list, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    view.list = list;
 
     let height = list.height as usize;
     view.top = view.top.min(panel.cursor());

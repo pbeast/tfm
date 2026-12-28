@@ -10,7 +10,7 @@ It targets macOS first; Windows support comes later.
 - Copying in the background with progress, cancel, and overwrite/skip/rename prompts.
 - Never lose data silently: nothing is overwritten or permanently deleted without an explicit answer.
 
-Not in v1: mouse, configuration file, plugins, Windows Recycle Bin.
+Not in v1: configuration file, plugins, Windows Recycle Bin.
 After v1: extended Git support, file previews, fuzzy search, remote files.
 
 ## Structure
@@ -51,6 +51,10 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 
 Also from FAR: Tab, Ctrl+U (swap), Ctrl+O (output), Ctrl+J and Ctrl+F (insert name, full path), Ctrl+Y (clear line).
 Different from FAR: Ctrl+P and Ctrl+N browse the command history, as in the shell. Ctrl+B shows background operations.
+
+Mouse: a click activates the panel and moves the cursor, a right click selects or deselects, a double click opens as
+Enter does (whatever is on the command line), and the wheel scrolls like the arrow keys. Dialogs are keyboard only.
+tfm asks for clicks and the wheel, not for mouse movement, and turns reporting off while a command or editor runs.
 
 There is no reread key. tfm checks the panels every second for added, removed and changed files, and less often when a
 folder is so large or slow that checking takes noticeable time.
