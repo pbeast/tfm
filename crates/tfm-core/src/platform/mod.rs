@@ -54,6 +54,11 @@ pub trait Platform: Send + Sync {
 
     fn is_hidden(&self, name: &OsStr, meta: &Metadata) -> bool;
 
+    /// Whether the content is only in the cloud, so that reading it would download it.
+    fn is_offline(&self, _meta: &Metadata) -> bool {
+        false
+    }
+
     /// Whether two paths are the same file on disk (not following links).
     fn same_file(&self, a: &Path, b: &Path) -> bool;
 

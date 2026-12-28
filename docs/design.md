@@ -44,7 +44,8 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | F8 | Ctrl+D | Move to Trash |
 | Shift+F8 | Ctrl+W | Delete permanently |
 | F9 | Ctrl+L | Sort menu |
-| F10 | Ctrl+Q | Quit |
+| F10 | `exit` on the command line | Quit |
+| Ctrl+Q | | Preview in the other panel, as in FAR |
 | Ctrl+F3…Ctrl+F7 | Ctrl+L, then n/e/m/s/u | Sort by name, extension, modified, size, unsorted |
 | Ins, Shift+↑/↓ | Ctrl+T | Select |
 | Ctrl+A | | Select by mask; in the dialog Tab switches to deselect and invert, and Ctrl+F includes folders |
@@ -63,6 +64,13 @@ for movement only while a button is held, and turns reporting off while a comman
 
 The volume menu lists what Finder shows, with free space, from `getfsstat` without waiting, so a file server that
 doesn't respond can't hang tfm. Choosing a volume opens its top folder and activates that panel.
+
+The preview takes the place of the other panel and follows the cursor. It shows text with syntax highlighting (the
+first 256 KB), and for folders the total size and the number of files and folders inside; on `..` that is the panel's own
+folder. Tab, a click or the wheel moves between the panel and the preview, to scroll it. A preview is prepared on its
+own thread, which stops as soon as the cursor moves on. Counting doesn't follow links or enter other volumes, and
+nothing is downloaded from the cloud for a preview. Highlighting uses syntect with bat's languages (the `two-face`
+crate) and the terminal's own colours. While the preview is open, copying still goes to the folder of the covered panel.
 
 There is no reread key. tfm checks the panels every second for added, removed and changed files, and less often when a
 folder is so large or slow that checking takes noticeable time.

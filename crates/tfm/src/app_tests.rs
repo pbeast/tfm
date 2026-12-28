@@ -99,7 +99,6 @@ fn every_f_key_action_has_a_ctrl_letter() {
         (7, plain, 'k'),
         (8, plain, 'd'),
         (9, plain, 'l'),
-        (10, plain, 'q'),
         (6, shift, 'r'),
         (8, shift, 'w'),
     ];
@@ -588,4 +587,84 @@ fn all_footer_keys_fit_in_80_columns() {
     let mut t = Test::new();
     assert!(t.screen(80, 20).contains("F10Quit"));
     assert!(t.screen(100, 20).contains(" F10 Quit"));
+}
+
+impl Test {
+    /// The screen once the preview is complete.
+    fn preview(&mut self) -> String {
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(20), "preview hangs");
+            self.app.tick();
+            let view = self.app.preview.as_ref().expect("no preview");
+            if view.preview.as_ref().unwrap().is_done() {
+                return self.screen(100, 12);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn preview_follows_the_cursor() {
+    let mut t = Test::new();
+    fs::write(t.path("left/sub/inside"), "12345").unwrap();
+    fs::write(t.path("left/two.rs"), "fn two() {}\n").unwrap();
+    t.on("sub");
+    t.ctrl('q');
+    let screen = t.preview();
+    assert!(screen.contains("5 bytes") && screen.contains("Files     1"), "{screen}");
+    t.on("two.rs");
+    let screen = t.preview();
+    assert!(screen.contains("fn two() {}") && screen.contains(" Rust "), "{screen}");
+    // On ".." it is the panel's own folder.
+    t.on("..");
+    assert!(t.preview().contains("Folders   1"));
+    // Copying still goes to the folder of the covered panel.
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert!(t.path("right/one.txt").exists());
+    t.ctrl('q');
+    assert!(t.app.preview.is_none());
+}
+
+#[test]
+fn preview_scrolls_when_focused_and_updates() {
+    let mut t = Test::new();
+    let lines: String = (1..=50).map(|i| format!("line{i}\n")).collect();
+    fs::write(t.path("left/one.txt"), &lines).unwrap();
+    t.app.reload();
+    t.on("one.txt");
+    t.ctrl('q');
+    assert!(t.preview().contains("line1 "));
+    let top = |t: &Test| t.app.preview.as_ref().unwrap().top;
+    t.press(KeyCode::Tab);
+    assert_eq!(t.app.active, 0);
+    t.press(KeyCode::Down);
+    assert_eq!((top(&t), t.current().as_str()), (1, "one.txt"));
+    t.press(KeyCode::End);
+    let screen = t.preview();
+    assert!(screen.contains("line50") && !screen.contains("line40 "), "{screen}");
+    // A change keeps the place.
+    let before = top(&t);
+    fs::write(t.path("left/one.txt"), lines + "line51\n").unwrap();
+    t.app.reload();
+    t.preview();
+    assert_eq!(top(&t), before);
+    // The wheel scrolls what is under the pointer; the covered panel can't be clicked.
+    t.mouse(MouseEventKind::ScrollUp, 80, 5);
+    assert_eq!(top(&t), before - 1);
+    t.mouse(MouseEventKind::ScrollUp, 5, 5);
+    assert_eq!((top(&t), t.current().as_str()), (before - 1, "sub"));
+    t.mouse(MouseEventKind::Down(MouseButton::Left), 80, 3);
+    assert_eq!((t.app.active, t.app.preview.as_ref().unwrap().focused), (0, true));
+}
+
+#[test]
+fn exit_quits() {
+    let mut t = Test::new();
+    t.text("exit");
+    assert!(matches!(t.press(KeyCode::Enter), Some(Effect::Quit)));
 }

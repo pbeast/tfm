@@ -17,6 +17,7 @@ use tfm_core::mask::{Mask, MaskMode};
 use tfm_core::ops::{self, Answer, Destination, Job, OpKind, Question, Request, Summary};
 use tfm_core::panel::{Kind, Panel, SortKey, display};
 use tfm_core::platform::Platform;
+use tfm_core::preview::Preview;
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -54,6 +55,18 @@ struct Drag {
     last: OsString,
 }
 
+/// The preview shown instead of the other panel.
+#[derive(Default)]
+pub struct PreviewView {
+    /// Set by the first tick after opening.
+    pub preview: Option<Preview>,
+    /// First visible line; drawing keeps it from going past the end.
+    pub top: usize,
+    /// Whether the arrow keys scroll it.
+    pub focused: bool,
+    pub area: Rect,
+}
+
 pub struct RunningJob {
     pub id: JobId,
     pub job: Job,
@@ -78,6 +91,7 @@ pub struct App {
     previous_dir: Option<PathBuf>,
     pub dialog: Option<Dialog>,
     pub viewer: Option<ViewerState>,
+    pub preview: Option<PreviewView>,
     pub quick_find: Option<String>,
     /// Places on the screen that act like a key when clicked; kept up to date by drawing.
     pub buttons: Vec<(Rect, KeyEvent)>,
@@ -161,7 +175,6 @@ fn ctrl_action(c: char) -> Option<Action> {
         'd' => Action::Trash,
         'w' => Action::Delete,
         'l' => Action::SortMenu,
-        'q' => Action::Quit,
         'a' => Action::Mask,
         'h' => Action::Hidden,
         _ => return None,
@@ -184,6 +197,7 @@ impl App {
             previous_dir: None,
             dialog: None,
             viewer: None,
+            preview: None,
             quick_find: None,
             last_click: None,
             last_press: None,
@@ -240,6 +254,38 @@ impl App {
             self.check_interval = MIN_CHECK_INTERVAL.max(start.elapsed() * 20);
             self.last_check = Instant::now();
         }
+        self.update_preview();
+    }
+
+    /// How long to wait for a key before looking for news again.
+    pub fn refresh_interval(&self) -> Duration {
+        let preview = self.preview.as_ref().and_then(|v| v.preview.as_ref());
+        Duration::from_millis(match preview {
+            Some(p) if !p.is_done() => 50,
+            _ if !self.jobs.is_empty() => 100,
+            _ => 500,
+        })
+    }
+
+    /// Makes the preview follow the cursor, and changes to the file.
+    fn update_preview(&mut self) {
+        let Some(view) = &mut self.preview else { return };
+        let panel = &self.panels[self.active].panel;
+        // On ".." it shows the panel's own folder.
+        let (path, stamp) = match (panel.current(), panel.current_path()) {
+            (Some(e), Some(path)) => (path, (e.size, e.modified)),
+            _ => (panel.path().to_path_buf(), (0, None)),
+        };
+        let old = view.preview.take().filter(|p| p.path == path);
+        view.preview = match old {
+            Some(p) if p.stamp == stamp => Some(p),
+            old => {
+                if old.is_none() {
+                    view.top = 0;
+                }
+                Some(Preview::start(self.platform.clone(), path, stamp, old.as_ref()))
+            }
+        };
     }
 
     fn poll_jobs(&mut self) {
@@ -432,8 +478,8 @@ impl App {
 
     pub fn mouse(&mut self, mouse: MouseEvent) -> Option<Effect> {
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.wheel(KeyCode::Up),
-            MouseEventKind::ScrollDown => self.wheel(KeyCode::Down),
+            MouseEventKind::ScrollUp => self.wheel(KeyCode::Up, mouse),
+            MouseEventKind::ScrollDown => self.wheel(KeyCode::Down, mouse),
             MouseEventKind::Drag(MouseButton::Right) => self.drag_to(mouse.row),
             MouseEventKind::Up(_) => self.drag = None,
             MouseEventKind::Down(button) => {
@@ -465,7 +511,13 @@ impl App {
     }
 
     /// The wheel scrolls like the arrow keys, but never moves between a dialog's buttons.
-    fn wheel(&mut self, arrow: KeyCode) {
+    fn wheel(&mut self, arrow: KeyCode, mouse: MouseEvent) {
+        if let Some(view) = &mut self.preview
+            && self.dialog.is_none()
+            && self.viewer.is_none()
+        {
+            view.focused = view.area.contains(Position::new(mouse.column, mouse.row));
+        }
         if matches!(self.dialog, None | Some(Dialog::Help { .. })) {
             self.key(arrow.into());
         }
@@ -475,6 +527,9 @@ impl App {
         self.notice = None;
         self.quick_find = None;
         let last = self.last_click.take();
+        if let Some(view) = &mut self.preview {
+            view.focused = view.area.contains(at);
+        }
         let i = self.panels.iter().position(|v| v.list.contains(at))?;
         self.active = i;
         let view = &mut self.panels[i];
@@ -521,6 +576,26 @@ impl App {
     }
 
     fn panel_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        let page = self.page.max(2) - 1;
+        if let Some(view) = &mut self.preview
+            && key.modifiers.is_empty()
+        {
+            match key.code {
+                KeyCode::Tab => view.focused = !view.focused,
+                KeyCode::Up if view.focused => view.top = view.top.saturating_sub(1),
+                KeyCode::Down if view.focused => view.top += 1,
+                KeyCode::PageUp if view.focused => view.top = view.top.saturating_sub(page),
+                KeyCode::PageDown if view.focused => view.top += page,
+                KeyCode::Home if view.focused => view.top = 0,
+                KeyCode::End if view.focused => view.top = usize::MAX / 2,
+                _ => return self.other_panel_key(key),
+            }
+            return None;
+        }
+        self.other_panel_key(key)
+    }
+
+    fn other_panel_key(&mut self, key: KeyEvent) -> Option<Effect> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -562,6 +637,9 @@ impl App {
     fn ctrl_key(&mut self, c: char) -> Option<Effect> {
         match c {
             'o' => return Some(Effect::ShowOutput),
+            'q' => {
+                self.preview = if self.preview.is_some() { None } else { Some(Default::default()) }
+            }
             'u' => self.panels.swap(0, 1),
             't' => self.select_down(),
             's' => self.quick_find = Some(String::new()),
@@ -719,6 +797,9 @@ impl App {
     fn run_command_line(&mut self) -> Option<Effect> {
         let line = self.command.text().trim().to_string();
         self.command.set("");
+        if line == "exit" {
+            return self.act(Action::Quit);
+        }
         if self.history.last() != Some(&line) {
             self.history.push(line.clone());
         }

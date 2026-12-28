@@ -1,6 +1,6 @@
 //! Drawing. Uses the terminal's own colours, so it follows light and dark themes.
 
-use crate::app::{App, PanelView, RunningJob, VOLUME};
+use crate::app::{App, PanelView, PreviewView, RunningJob, VOLUME};
 use crate::dialog::{Choice, Dialog, InputDialog, Purpose};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::input::TextInput;
@@ -13,6 +13,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::OpKind;
 use tfm_core::panel::{Entry, Kind, SortKey, display};
+use tfm_core::preview::{Content, FolderInfo, MAX_BYTES, Piece, Preview};
 use unicode_width::UnicodeWidthStr;
 
 const ACCENT: Color = Color::Cyan;
@@ -32,7 +33,7 @@ const HELP: &str = "\
  F7   Ctrl+K   Make folder
  F8   Ctrl+D   Move to Trash
  F9   Ctrl+L   Sort menu
- F10  Ctrl+Q   Quit
+ F10  exit     Quit (type exit on the command line)
  Shift+F6   Ctrl+R   Rename in place
  Shift+F8   Ctrl+W   Delete permanently
  Alt+F1   Alt+F2     Volume for the left, right panel
@@ -42,6 +43,7 @@ Panels
  Tab         Other panel          Ctrl+U   Swap panels
  Enter       Open, run            Ctrl+\\   Root folder
  Ctrl+PgUp   Parent folder        Ctrl+H   Hidden files on/off
+ Ctrl+Q      Preview in the other panel; Tab there and back to scroll it
  Ctrl+S  Alt+letter   Quick find; Ctrl+S next, Ctrl+P previous
 
 Selection
@@ -107,7 +109,17 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     let halves: [Rect; 2] = Layout::horizontal([Constraint::Fill(1); 2]).areas(panels);
     app.page = halves[0].height.saturating_sub(4) as usize;
     for (i, area) in halves.into_iter().enumerate() {
-        draw_panel(f, &mut app.panels[i], i == app.active, area);
+        match &mut app.preview {
+            Some(view) if i != app.active => {
+                // Covered by the preview, so nothing there can be clicked.
+                app.panels[i].list = Rect::default();
+                draw_preview(f, view, area);
+            }
+            preview => {
+                let focused = i == app.active && !preview.as_ref().is_some_and(|v| v.focused);
+                draw_panel(f, &mut app.panels[i], i == app.active, focused, area);
+            }
+        }
     }
     if let Some(status) = status {
         f.render_widget(status, status_area);
@@ -190,12 +202,12 @@ fn percent(r: &RunningJob) -> Option<u16> {
     (!p.counting && total > 0).then(|| (done as f64 / total as f64 * 100.0).min(100.0) as u16)
 }
 
-fn draw_panel(f: &mut Frame, view: &mut PanelView, active: bool, area: Rect) {
+fn draw_panel(f: &mut Frame, view: &mut PanelView, active: bool, focused: bool, area: Rect) {
     let panel = &view.panel;
-    let border = if active { Style::new().fg(ACCENT) } else { DIM };
+    let border = if focused { Style::new().fg(ACCENT) } else { DIM };
     let inner_width = area.width.saturating_sub(2) as usize;
     let path = shorten(&display(panel.path().as_os_str()), inner_width.saturating_sub(4));
-    let title_style = if active { CURSOR.add_modifier(Modifier::BOLD) } else { Style::new() };
+    let title_style = if focused { CURSOR.add_modifier(Modifier::BOLD) } else { Style::new() };
     let sort = match panel.sort {
         SortKey::Name => "name",
         SortKey::Extension => "extension",
@@ -262,6 +274,129 @@ fn draw_panel(f: &mut Frame, view: &mut PanelView, active: bool, area: Rect) {
         Line::from(text.unwrap_or_default()).style(DIM)
     };
     f.render_widget(line, footer);
+}
+
+fn draw_preview(f: &mut Frame, view: &mut PreviewView, area: Rect) {
+    view.area = area;
+    let Some(preview) = &view.preview else { return };
+    let name = preview.path.file_name().unwrap_or(preview.path.as_os_str());
+    let room = (area.width as usize).saturating_sub(6);
+    let title = format!(" {} ", shorten(&display(name), room));
+    let (border, title_style) = if view.focused {
+        (Style::new().fg(ACCENT), CURSOR.add_modifier(Modifier::BOLD))
+    } else {
+        (DIM, Style::new())
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .padding(Padding::horizontal(1))
+        .title_top(Line::from(title).style(title_style).centered());
+    let inner = block.inner(area);
+    let (text, note) = preview.with(|content, done| {
+        let (lines, note) = match content {
+            Content::Text { lines, language, cut } => {
+                view.top = view.top.min(last_top(lines, inner));
+                let shown = lines.iter().skip(view.top).take(inner.height as usize);
+                let cut = if *cut { format!(", first {}", size(MAX_BYTES)) } else { String::new() };
+                (shown.map(|l| preview_line(l)).collect(), format!("{language}{cut}"))
+            }
+            Content::Folder(info) => {
+                let note = if done { "folder" } else { "counting…" };
+                (folder_lines(info, preview), note.into())
+            }
+            Content::Loading => (Vec::new(), "reading…".into()),
+            Content::Binary => {
+                let text = "No preview for this kind of file.\nF3 shows it byte by byte.";
+                let mut lines = file_lines(preview);
+                lines.extend(text.lines().map(|l| Line::from(l).style(DIM)));
+                (lines, "file".into())
+            }
+            Content::NotDownloaded => {
+                let text = "Only in the cloud. Open it to download it.";
+                let mut lines = file_lines(preview);
+                lines.push(Line::from(text).style(DIM));
+                (lines, "not downloaded".into())
+            }
+            Content::Error(e) => {
+                (e.lines().map(|l| Line::from(l.to_string())).collect(), "error".into())
+            }
+        };
+        (lines, note)
+    });
+    let block = block.title_bottom(Line::from(format!(" {note} ")).style(DIM).right_aligned());
+    f.render_widget(block, area);
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+}
+
+fn preview_line(pieces: &[Piece]) -> Line<'static> {
+    Line::from_iter(pieces.iter().map(|p| {
+        let mut style = Style::new();
+        style.fg = p.colour.map(Color::Indexed);
+        for (on, modifier) in [
+            (p.bold, Modifier::BOLD),
+            (p.italic, Modifier::ITALIC),
+            (p.underline, Modifier::UNDERLINED),
+        ] {
+            if on {
+                style = style.add_modifier(modifier);
+            }
+        }
+        Span::styled(p.text.clone(), style)
+    }))
+}
+
+/// The first line to show so that the last ones fill the area.
+fn last_top(lines: &[Vec<Piece>], area: Rect) -> usize {
+    let mut rows = 0;
+    for (i, line) in lines.iter().enumerate().rev() {
+        let wrapped = Paragraph::new(preview_line(line)).wrap(Wrap { trim: false });
+        rows += wrapped.line_count(area.width).max(1);
+        if rows > area.height as usize {
+            return (i + 1).min(lines.len() - 1);
+        }
+    }
+    0
+}
+
+fn detail(name: &str, value: String) -> Line<'static> {
+    Line::from(vec![Span::from(format!("{name:<10}")).style(DIM), value.into()])
+}
+
+fn bytes_text(bytes: u64) -> String {
+    match bytes {
+        0..1000 => format!("{bytes} bytes"),
+        _ => format!("{} ({} bytes)", size(bytes), group(bytes)),
+    }
+}
+
+fn file_lines(preview: &Preview) -> Vec<Line<'static>> {
+    let (bytes, modified) = preview.stamp;
+    let modified = modified.map(full_time).unwrap_or_default();
+    vec![detail("Size", bytes_text(bytes)), detail("Modified", modified), Line::default()]
+}
+
+fn folder_lines(info: &FolderInfo, preview: &Preview) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        detail("Size", bytes_text(info.bytes)),
+        detail("Files", group(info.files)),
+        detail("Folders", group(info.folders)),
+    ];
+    if let Some(time) = preview.stamp.1 {
+        lines.push(detail("Modified", full_time(time)));
+    }
+    let notes = [
+        (info.unreadable, "couldn't be read"),
+        (info.skipped, "not counted: on another volume or only in the cloud"),
+    ];
+    for (n, note) in notes {
+        if n > 0 {
+            let folders = if n == 1 { "folder" } else { "folders" };
+            lines.push(Line::default());
+            lines.push(Line::from(format!("{} {folders} {note}", group(n))).fg(Color::Yellow));
+        }
+    }
+    lines
 }
 
 fn entry_style(e: &Entry) -> Style {

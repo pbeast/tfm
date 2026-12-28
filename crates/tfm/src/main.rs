@@ -116,8 +116,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     loop {
         app.tick();
         terminal.draw(|f| draw::draw(f, app))?;
-        let wait = if app.jobs.is_empty() { 500 } else { 100 };
-        if !event::poll(Duration::from_millis(wait))? {
+        if !event::poll(app.refresh_interval())? {
             continue;
         }
         let effect = match event::read()? {

@@ -1,8 +1,9 @@
 //! Everything in tfm that doesn't draw: panels, masks, file operations, the viewer model,
-//! and the platform interface.
+//! previews, and the platform interface.
 
 pub mod mask;
 pub mod ops;
 pub mod panel;
 pub mod platform;
+pub mod preview;
 pub mod viewer;

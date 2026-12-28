@@ -232,6 +232,11 @@ impl Platform for MacOs {
         )
     }
 
+    fn is_offline(&self, meta: &Metadata) -> bool {
+        const SF_DATALESS: u32 = 0x4000_0000;
+        meta.st_flags() & SF_DATALESS != 0
+    }
+
     fn is_hidden(&self, name: &OsStr, meta: &Metadata) -> bool {
         name.as_bytes().starts_with(b".") || meta.st_flags() & libc::UF_HIDDEN != 0
     }
