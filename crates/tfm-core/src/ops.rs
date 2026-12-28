@@ -1,0 +1,597 @@
+//! Copy, move, Trash and delete on a worker thread.
+//!
+//! The worker publishes a [`Progress`] snapshot and sends a [`Question`] when it needs a decision;
+//! it then waits for the [`Answer`].
+
+use crate::platform::Platform;
+use std::ffi::OsString;
+use std::fs::{self, Metadata};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    Copy,
+    Move,
+    Trash,
+    Delete,
+}
+
+#[derive(Debug, Clone)]
+pub enum Destination {
+    /// Put the sources into this folder, creating it if needed.
+    Into(PathBuf),
+    /// Give the single source exactly this path.
+    Exact(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct Request {
+    pub kind: OpKind,
+    pub sources: Vec<PathBuf>,
+    /// Required for copying and moving, ignored otherwise.
+    pub destination: Option<Destination>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Progress {
+    /// Still counting what there is to do.
+    pub counting: bool,
+    pub items_done: u64,
+    pub items_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub current: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FileInfo {
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+impl From<&Metadata> for FileInfo {
+    fn from(m: &Metadata) -> Self {
+        FileInfo { is_dir: m.is_dir(), size: m.len(), modified: m.modified().ok() }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Question {
+    /// The destination exists. `Overwrite` is only accepted when `can_overwrite` is set.
+    Conflict {
+        source: PathBuf,
+        source_info: FileInfo,
+        destination: PathBuf,
+        destination_info: FileInfo,
+        can_overwrite: bool,
+    },
+    Error {
+        path: PathBuf,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// Conflicts only.
+    Overwrite {
+        all: bool,
+    },
+    /// Conflicts only: use this name instead.
+    Rename(OsString),
+    /// Errors only.
+    Retry,
+    Skip {
+        all: bool,
+    },
+    Cancel,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub cancelled: bool,
+    pub skipped: u64,
+}
+
+struct Shared {
+    cancel: AtomicBool,
+    progress: Mutex<Progress>,
+}
+
+/// A running operation. Dropping it cancels the operation and waits for its cleanup.
+pub struct Job {
+    pub kind: OpKind,
+    pub sources: Vec<PathBuf>,
+    shared: Arc<Shared>,
+    questions: Receiver<Question>,
+    answers: Option<Sender<Answer>>,
+    thread: Option<JoinHandle<Summary>>,
+}
+
+pub enum Event {
+    Question(Question),
+    Finished(Summary),
+}
+
+impl Job {
+    pub fn start(platform: Arc<dyn Platform>, request: Request) -> Job {
+        let shared = Arc::new(Shared {
+            cancel: AtomicBool::new(false),
+            progress: Mutex::new(Progress { counting: true, ..Progress::default() }),
+        });
+        let (question_tx, questions) = mpsc::channel();
+        let (answers, answer_rx) = mpsc::channel();
+        let (kind, sources) = (request.kind, request.sources.clone());
+        let mut worker = Worker {
+            platform,
+            shared: shared.clone(),
+            questions: question_tx,
+            answers: answer_rx,
+            overwrite_all: false,
+            skip_conflicts: false,
+            skip_errors: false,
+            skipped: 0,
+        };
+        let thread = thread::spawn(move || {
+            let cancelled = worker.run(request).is_err();
+            Summary { cancelled, skipped: worker.skipped }
+        });
+        Job { kind, sources, shared, questions, answers: Some(answers), thread: Some(thread) }
+    }
+
+    pub fn progress(&self) -> Progress {
+        self.shared.progress.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn cancel(&mut self) {
+        self.shared.cancel.store(true, Ordering::Relaxed);
+        // Closing the channel wakes a worker that is waiting for an answer.
+        self.answers = None;
+    }
+
+    pub fn answer(&self, answer: Answer) {
+        if let Some(tx) = &self.answers {
+            let _ = tx.send(answer);
+        }
+    }
+
+    /// Returns the next question, or the result once the worker is done. Doesn't block.
+    pub fn poll(&mut self) -> Option<Event> {
+        match self.questions.try_recv() {
+            Ok(q) => Some(Event::Question(q)),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                let summary = self.thread.take()?.join();
+                // A panicking worker didn't finish its work.
+                Some(Event::Finished(summary.unwrap_or(Summary { cancelled: true, skipped: 0 })))
+            }
+        }
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct Cancelled;
+
+/// `Ok(true)`: completely done. `Ok(false)`: something in it was skipped.
+type Step = Result<bool, Cancelled>;
+
+struct Worker {
+    platform: Arc<dyn Platform>,
+    shared: Arc<Shared>,
+    questions: Sender<Question>,
+    answers: Receiver<Answer>,
+    overwrite_all: bool,
+    skip_conflicts: bool,
+    skip_errors: bool,
+    skipped: u64,
+}
+
+impl Worker {
+    fn run(&mut self, request: Request) -> Result<(), Cancelled> {
+        let Request { kind, mut sources, destination } = request;
+        match (kind, destination) {
+            (OpKind::Trash, _) => {
+                self.update(|p| {
+                    p.counting = false;
+                    p.items_total = sources.len() as u64;
+                });
+                for path in &sources {
+                    self.enter(path)?;
+                    self.attempt(path, |w| w.platform.trash(path))?;
+                    self.update(|p| p.items_done += 1);
+                }
+            }
+            (OpKind::Delete, _) => {
+                self.count(&sources)?;
+                for path in &sources {
+                    self.delete(path)?;
+                }
+            }
+            (OpKind::Copy | OpKind::Move, None) => {}
+            (OpKind::Copy | OpKind::Move, Some(destination)) => {
+                let folder = match &destination {
+                    Destination::Into(dir) => Some(dir.as_path()),
+                    Destination::Exact(path) => path.parent(),
+                };
+                if let Some(dir) = folder
+                    && self.attempt(dir, |_| fs::create_dir_all(dir))?.is_none()
+                {
+                    return Ok(());
+                }
+                let target = |src: &Path| match &destination {
+                    Destination::Into(dir) => dir.join(src.file_name().unwrap_or_default()),
+                    Destination::Exact(path) => path.clone(),
+                };
+                let moving = kind == OpKind::Move;
+                if moving {
+                    // Most moves are a plain rename; only count what is left.
+                    let mut rest = Vec::new();
+                    for src in sources {
+                        self.enter(&src)?;
+                        if self.platform.rename(&src, &target(&src), false).is_err() {
+                            rest.push(src);
+                        }
+                    }
+                    sources = rest;
+                }
+                self.count(&sources)?;
+                for src in &sources {
+                    self.transfer(src, target(src), moving)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- Talking to the UI ---
+
+    fn update(&self, f: impl FnOnce(&mut Progress)) {
+        f(&mut self.shared.progress.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn check(&self) -> Result<(), Cancelled> {
+        if self.shared.cancel.load(Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) }
+    }
+
+    fn enter(&self, path: &Path) -> Result<(), Cancelled> {
+        self.check()?;
+        self.update(|p| p.current = path.to_path_buf());
+        Ok(())
+    }
+
+    fn ask(&self, question: Question) -> Result<Answer, Cancelled> {
+        self.check()?;
+        self.questions.send(question).map_err(|_| Cancelled)?;
+        match self.answers.recv() {
+            Ok(Answer::Cancel) | Err(_) => Err(Cancelled),
+            Ok(answer) => Ok(answer),
+        }
+    }
+
+    /// Reports an error. Returns true to retry, false to skip.
+    fn failed(&mut self, path: &Path, message: String) -> Step {
+        self.check()?;
+        if !self.skip_errors {
+            match self.ask(Question::Error { path: path.to_path_buf(), message })? {
+                Answer::Retry => return Ok(true),
+                Answer::Skip { all } => self.skip_errors = all,
+                _ => {}
+            }
+        }
+        self.skipped += 1;
+        Ok(false)
+    }
+
+    /// Runs `f` until it succeeds or the user skips it (`None`).
+    fn attempt<T>(
+        &mut self,
+        path: &Path,
+        mut f: impl FnMut(&mut Self) -> io::Result<T>,
+    ) -> Result<Option<T>, Cancelled> {
+        loop {
+            match f(self) {
+                Ok(value) => return Ok(Some(value)),
+                Err(e) => {
+                    let message = self.platform.explain_error(path, &e);
+                    if !self.failed(path, message)? {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Counting ---
+
+    fn count(&self, sources: &[PathBuf]) -> Result<(), Cancelled> {
+        let mut stack = sources.to_vec();
+        self.update(|p| p.counting = true);
+        while let Some(path) = stack.pop() {
+            self.check()?;
+            // Errors are reported when the item is processed.
+            let Ok(meta) = path.symlink_metadata() else { continue };
+            self.update(|p| {
+                p.items_total += 1;
+                if !meta.is_dir() {
+                    p.bytes_total += meta.len();
+                }
+            });
+            if meta.is_dir()
+                && let Ok(children) = children(&path)
+            {
+                stack.extend(children);
+            }
+        }
+        self.update(|p| p.counting = false);
+        Ok(())
+    }
+
+    fn item_done(&self, meta: &Metadata) {
+        self.update(|p| {
+            p.items_done += 1;
+            if !meta.is_dir() {
+                p.bytes_done += meta.len();
+            }
+        });
+    }
+
+    // --- Deleting ---
+
+    fn delete(&mut self, path: &Path) -> Step {
+        self.enter(path)?;
+        let Some(meta) = self.attempt(path, |_| path.symlink_metadata())? else {
+            return Ok(false);
+        };
+        let done = if meta.is_dir() {
+            let Some(children) = self.attempt(path, |_| children(path))? else {
+                return Ok(false);
+            };
+            let mut complete = true;
+            for child in children {
+                complete &= self.delete(&child)?;
+            }
+            // A folder with skipped items stays; that isn't another error.
+            complete && self.attempt(path, |_| fs::remove_dir(path))?.is_some()
+        } else {
+            self.attempt(path, |_| remove_file(path, &meta))?.is_some()
+        };
+        self.item_done(&meta);
+        Ok(done)
+    }
+
+    // --- Copying and moving ---
+
+    fn transfer(&mut self, src: &Path, mut dst: PathBuf, moving: bool) -> Step {
+        self.enter(src)?;
+        let Some(meta) = self.attempt(src, |_| src.symlink_metadata())? else {
+            return Ok(false);
+        };
+        if meta.is_dir() && contains(src, &dst) {
+            let message = "A folder can't be copied or moved into itself.".to_string();
+            while self.failed(src, message.clone())? {}
+            return Ok(false);
+        }
+        let mut replace = false;
+        loop {
+            if !replace && let Ok(existing) = dst.symlink_metadata() {
+                if self.platform.same_file(src, &dst) {
+                    // Changing only the case of a name finds the source itself on macOS and Windows.
+                    if moving && src != dst && differs_in_case_only(src, &dst) {
+                        let renamed = self.attempt(src, |_| fs::rename(src, &dst))?;
+                        self.item_done(&meta);
+                        return Ok(renamed.is_some());
+                    }
+                    let message = "The source and the destination are the same file.".to_string();
+                    while self.failed(src, message.clone())? {}
+                    return Ok(false);
+                }
+                if meta.is_dir() && existing.is_dir() {
+                    return self.transfer_dir(src, &dst, &meta, moving, true);
+                }
+                let can_overwrite = !meta.is_dir() && !existing.is_dir();
+                if can_overwrite && self.overwrite_all {
+                    replace = true;
+                } else if self.skip_conflicts {
+                    return Ok(self.skip(&meta));
+                } else {
+                    let answer = self.ask(Question::Conflict {
+                        source: src.to_path_buf(),
+                        source_info: (&meta).into(),
+                        destination: dst.clone(),
+                        destination_info: (&existing).into(),
+                        can_overwrite,
+                    })?;
+                    match answer {
+                        Answer::Overwrite { all } if can_overwrite => {
+                            self.overwrite_all |= all;
+                            replace = true;
+                        }
+                        Answer::Rename(name) => {
+                            dst.set_file_name(name);
+                            continue;
+                        }
+                        Answer::Skip { all } => {
+                            self.skip_conflicts |= all;
+                            return Ok(self.skip(&meta));
+                        }
+                        _ => continue,
+                    }
+                }
+            }
+
+            if moving {
+                match self.platform.rename(src, &dst, replace) {
+                    Ok(()) => {
+                        self.item_done(&meta);
+                        return Ok(true);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && !replace => continue,
+                    Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+                    Err(e) => {
+                        let message = self.platform.explain_error(src, &e);
+                        if self.failed(src, message)? {
+                            continue;
+                        }
+                        return Ok(false);
+                    }
+                }
+            }
+            if meta.is_dir() {
+                return self.transfer_dir(src, &dst, &meta, moving, false);
+            }
+            // None: the destination appeared in the meantime, so ask about it.
+            if let Some(done) = self.transfer_file(src, &dst, &meta, moving, replace)? {
+                return Ok(done);
+            }
+        }
+    }
+
+    fn skip(&mut self, meta: &Metadata) -> bool {
+        self.skipped += 1;
+        self.item_done(meta);
+        false
+    }
+
+    fn transfer_dir(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        meta: &Metadata,
+        moving: bool,
+        merge: bool,
+    ) -> Step {
+        let Some(children) = self.attempt(src, |_| children(src))? else {
+            return Ok(false);
+        };
+        if !merge && self.attempt(dst, |_| create_private_dir(dst))?.is_none() {
+            return Ok(false);
+        }
+        let mut complete = true;
+        for child in children {
+            let target = dst.join(child.file_name().unwrap_or_default());
+            complete &= self.transfer(&child, target, moving)?;
+        }
+        // Last, because the folder may be read-only and because adding files changes its date.
+        if !merge {
+            complete &= self.attempt(dst, |w| w.platform.copy_dir_metadata(src, dst))?.is_some();
+        }
+        if moving && complete {
+            complete = self.attempt(src, |_| fs::remove_dir(src))?.is_some();
+        }
+        self.item_done(meta);
+        Ok(complete)
+    }
+
+    fn transfer_file(
+        &mut self,
+        src: &Path,
+        dst: &Path,
+        meta: &Metadata,
+        moving: bool,
+        replace: bool,
+    ) -> Result<Option<bool>, Cancelled> {
+        if !meta.is_file() && !meta.is_symlink() {
+            let message = "Pipes, sockets and devices can't be copied.".to_string();
+            while self.failed(src, message.clone())? {}
+            return Ok(Some(false));
+        }
+        let before = self.shared.progress.lock().unwrap_or_else(|e| e.into_inner()).bytes_done;
+        let published = self.attempt(src, |w| {
+            let tmp = temporary_name(dst);
+            let shared = w.shared.clone();
+            let result = w
+                .platform
+                .copy_file(src, &tmp, &mut |copied| {
+                    let mut p = shared.progress.lock().unwrap_or_else(|e| e.into_inner());
+                    p.bytes_done = before + copied;
+                    !shared.cancel.load(Ordering::Relaxed)
+                })
+                .and_then(|()| {
+                    if shared.cancel.load(Ordering::Relaxed) {
+                        return Err(io::Error::other("cancelled"));
+                    }
+                    w.platform.publish(&tmp, dst, replace)
+                });
+            // After a successful rename there is nothing left at the temporary name.
+            if result.is_err() {
+                w.platform.discard(&tmp);
+            }
+            w.update(|p| p.bytes_done = before);
+            match result {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && !replace => Ok(false),
+                Err(e) => Err(e),
+            }
+        })?;
+        match published {
+            Some(false) => return Ok(None),
+            None => {
+                self.item_done(meta);
+                return Ok(Some(false));
+            }
+            Some(true) => {}
+        }
+        let done = !moving || self.attempt(src, |_| remove_file(src, meta))?.is_some();
+        self.item_done(meta);
+        Ok(Some(done))
+    }
+}
+
+fn children(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    fs::read_dir(dir)?.map(|e| e.map(|e| e.path())).collect()
+}
+
+fn remove_file(path: &Path, _meta: &Metadata) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if _meta.file_type().is_symlink_dir() {
+            return fs::remove_dir(path);
+        }
+    }
+    fs::remove_file(path)
+}
+
+/// Creates a folder only the user can read, until the source's permissions are copied to it.
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    #[allow(unused_mut)]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+fn temporary_name(dst: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dst.with_file_name(format!(".tfm-{}-{n}.partial", std::process::id()))
+}
+
+fn differs_in_case_only(a: &Path, b: &Path) -> bool {
+    let fold = |p: &Path| p.file_name().map(|n| crate::mask::fold(&n.to_string_lossy()));
+    fold(a) == fold(b)
+}
+
+/// Whether `dst` is inside the folder `src`. `dst` itself needn't exist.
+fn contains(src: &Path, dst: &Path) -> bool {
+    let (Ok(src), Some(Ok(parent))) = (src.canonicalize(), dst.parent().map(Path::canonicalize))
+    else {
+        return false;
+    };
+    parent.starts_with(src)
+}

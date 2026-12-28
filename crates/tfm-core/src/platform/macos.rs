@@ -1,0 +1,315 @@
+use super::{CopyProgress, Platform, unix};
+use objc2_foundation::{NSFileManager, NSURL};
+use std::ffi::{CString, OsStr, c_char, c_int, c_void};
+use std::fs::Metadata;
+use std::io;
+use std::os::macos::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::process::Command;
+use std::ptr;
+
+pub struct MacOs;
+
+// From <copyfile.h>.
+type CopyState = *mut c_void;
+type CopyCallback =
+    extern "C" fn(c_int, c_int, CopyState, *const c_char, *const c_char, *mut c_void) -> c_int;
+
+unsafe extern "C" {
+    fn copyfile(from: *const c_char, to: *const c_char, state: CopyState, flags: u32) -> c_int;
+    fn copyfile_state_alloc() -> CopyState;
+    fn copyfile_state_free(state: CopyState) -> c_int;
+    fn copyfile_state_set(state: CopyState, flag: u32, value: *const c_void) -> c_int;
+    fn copyfile_state_get(state: CopyState, flag: u32, value: *mut c_void) -> c_int;
+}
+
+const COPYFILE_METADATA: u32 = 0b111; // ACL | STAT | XATTR
+const COPYFILE_NOFOLLOW: u32 = (1 << 18) | (1 << 19);
+const COPYFILE_CLONE: u32 = 1 << 24;
+const COPYFILE_STATE_STATUS_CB: u32 = 6;
+const COPYFILE_STATE_STATUS_CTX: u32 = 7;
+const COPYFILE_STATE_COPIED: u32 = 8;
+const COPYFILE_CONTINUE: c_int = 0;
+const COPYFILE_QUIT: c_int = 2;
+
+const LOCKED: u32 = libc::UF_IMMUTABLE | libc::SF_IMMUTABLE;
+
+struct State(CopyState);
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // SAFETY: the state came from copyfile_state_alloc and is freed once.
+        unsafe { copyfile_state_free(self.0) };
+    }
+}
+
+struct Context<'a, 'b> {
+    progress: &'a mut CopyProgress<'b>,
+}
+
+extern "C" fn on_progress(
+    _what: c_int,
+    _stage: c_int,
+    state: CopyState,
+    _src: *const c_char,
+    _dst: *const c_char,
+    context: *mut c_void,
+) -> c_int {
+    let mut copied: libc::off_t = 0;
+    // SAFETY: copyfile passes the state and the context set in copy_file, which outlive the call.
+    let context = unsafe {
+        copyfile_state_get(state, COPYFILE_STATE_COPIED, (&raw mut copied).cast());
+        &mut *context.cast::<Context>()
+    };
+    if (context.progress)(copied as u64) { COPYFILE_CONTINUE } else { COPYFILE_QUIT }
+}
+
+fn cstr(path: &Path) -> io::Result<CString> {
+    CString::new(path.as_os_str().as_bytes()).map_err(io::Error::from)
+}
+
+fn check(result: c_int) -> io::Result<()> {
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+fn set_flags(path: &Path, flags: u32) -> io::Result<()> {
+    let path = cstr(path)?;
+    // SAFETY: the path is a valid C string.
+    check(unsafe { libc::lchflags(path.as_ptr(), flags) })
+}
+
+fn flags(path: &Path) -> u32 {
+    path.symlink_metadata().map_or(0, |m| m.st_flags())
+}
+
+impl Platform for MacOs {
+    fn copy_file(&self, src: &Path, dst: &Path, progress: &mut CopyProgress) -> io::Result<()> {
+        let (src, dst) = (cstr(src)?, cstr(dst)?);
+        let mut context = Context { progress };
+        // SAFETY: the strings, the state and the context all outlive the copyfile call, and the
+        // callback has the signature <copyfile.h> asks for.
+        unsafe {
+            let state = State(copyfile_state_alloc());
+            if state.0.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let callback: CopyCallback = on_progress;
+            check(copyfile_state_set(
+                state.0,
+                COPYFILE_STATE_STATUS_CB,
+                callback as *const c_void,
+            ))?;
+            check(copyfile_state_set(
+                state.0,
+                COPYFILE_STATE_STATUS_CTX,
+                (&raw mut context).cast(),
+            ))?;
+            // CLONE falls back to a full copy, and implies "don't replace" and "don't follow links".
+            check(copyfile(src.as_ptr(), dst.as_ptr(), state.0, COPYFILE_CLONE))
+        }
+    }
+
+    fn copy_dir_metadata(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        let (src, dst) = (cstr(src)?, cstr(dst)?);
+        // SAFETY: both paths are valid C strings, and a null state is allowed.
+        check(unsafe {
+            copyfile(
+                src.as_ptr(),
+                dst.as_ptr(),
+                ptr::null_mut(),
+                COPYFILE_METADATA | COPYFILE_NOFOLLOW,
+            )
+        })
+    }
+
+    fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
+        if replace {
+            return std::fs::rename(src, dst);
+        }
+        let (from, to) = (cstr(src)?, cstr(dst)?);
+        // SAFETY: both paths are valid C strings.
+        let result =
+            check(unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) });
+        match result {
+            // FAT and some network volumes don't support an exclusive rename.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => {
+                if dst.symlink_metadata().is_ok() {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                std::fs::rename(src, dst)
+            }
+            other => other,
+        }
+    }
+
+    fn publish(&self, tmp: &Path, dst: &Path, replace: bool) -> io::Result<()> {
+        let flags = flags(tmp);
+        if flags & LOCKED == 0 {
+            return self.rename(tmp, dst, replace);
+        }
+        // A locked file can't be renamed: unlock the copy, and lock it again in place.
+        set_flags(tmp, flags & !LOCKED)?;
+        self.rename(tmp, dst, replace)?;
+        set_flags(dst, flags)
+    }
+
+    fn discard(&self, tmp: &Path) {
+        let flags = flags(tmp);
+        if flags & LOCKED != 0 {
+            let _ = set_flags(tmp, flags & !LOCKED);
+        }
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        let url = NSURL::from_file_path(path)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a valid file path"))?;
+        NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None).map_err(
+            |e| {
+                const NO_PERMISSION: isize = 513;
+                const UNSUPPORTED: isize = 3328;
+                let text = e.localizedDescription().to_string();
+                match e.code() {
+                    NO_PERMISSION => io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{text} {FULL_DISK_ACCESS}"),
+                    ),
+                    UNSUPPORTED => io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "This volume has no Trash. Use Shift+F8 (or Ctrl+W) to delete permanently.",
+                    ),
+                    _ => io::Error::other(text),
+                }
+            },
+        )
+    }
+
+    fn is_hidden(&self, name: &OsStr, meta: &Metadata) -> bool {
+        name.as_bytes().starts_with(b".") || meta.st_flags() & libc::UF_HIDDEN != 0
+    }
+
+    fn same_file(&self, a: &Path, b: &Path) -> bool {
+        unix::same_file(a, b)
+    }
+
+    fn is_program(&self, path: &Path) -> bool {
+        unix::is_program(path)
+    }
+
+    fn explain_error(&self, path: &Path, error: &io::Error) -> String {
+        const SF_RESTRICTED: u32 = 0x0008_0000;
+        match error.raw_os_error() {
+            // EPERM is macOS refusing by policy; ordinary permission problems are EACCES.
+            Some(libc::EPERM) => {
+                let parent = path.parent().map_or(0, flags);
+                let all = flags(path) | parent;
+                if all & SF_RESTRICTED != 0 {
+                    "This item is protected by macOS (System Integrity Protection) \
+                     and can't be changed."
+                        .into()
+                } else if all & LOCKED != 0 {
+                    "The item or its folder is locked. Clear \"Locked\" in Finder's Get Info, \
+                     or run: chflags nouchg <name>"
+                        .into()
+                } else {
+                    format!("macOS didn't allow this. {FULL_DISK_ACCESS}")
+                }
+            }
+            Some(libc::EACCES) => "You don't have permission for this item.".into(),
+            Some(libc::ENOSPC) => "There isn't enough free space on the disk.".into(),
+            Some(libc::EROFS) => "The volume is read-only.".into(),
+            _ => error.to_string(),
+        }
+    }
+
+    fn shell_command(&self, command: &str) -> Command {
+        unix::shell_command(command)
+    }
+
+    fn editor_command(&self, file: &Path) -> Command {
+        unix::editor_command(file)
+    }
+
+    fn open_command(&self, file: &Path) -> Command {
+        let mut c = Command::new("/usr/bin/open");
+        c.arg(file);
+        c
+    }
+
+    fn quote(&self, name: &str) -> String {
+        unix::quote(name)
+    }
+}
+
+const FULL_DISK_ACCESS: &str = "Your terminal app may need Full Disk Access: open System Settings > \
+     Privacy & Security > Full Disk Access, turn it on for the terminal app, and restart that app.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn xattr(path: &Path, args: &[&str]) -> String {
+        let out = Command::new("/usr/bin/xattr").args(args).arg(path).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn copy_keeps_tags_and_dates() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&a, "data").unwrap();
+        let tag = "com.apple.metadata:_kMDItemUserTags";
+        let ok = Command::new("/usr/bin/xattr").args(["-w", tag, "Red"]).arg(&a).status();
+        assert!(ok.unwrap().success());
+        MacOs.copy_file(&a, &b, &mut |_| true).unwrap();
+        assert_eq!(fs::read(&b).unwrap(), b"data");
+        assert_eq!(xattr(&b, &["-p", tag]).trim(), "Red");
+        assert_eq!(
+            a.metadata().unwrap().modified().unwrap(),
+            b.metadata().unwrap().modified().unwrap()
+        );
+    }
+
+    #[test]
+    fn locked_copy_is_published_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let [a, tmp, b] = ["a", "tmp", "b"].map(|n| dir.path().join(n));
+        fs::write(&a, "data").unwrap();
+        set_flags(&a, libc::UF_IMMUTABLE).unwrap();
+        MacOs.copy_file(&a, &tmp, &mut |_| true).unwrap();
+        set_flags(&tmp, libc::UF_IMMUTABLE).unwrap();
+        let published = MacOs.publish(&tmp, &b, false);
+        let locked = flags(&b);
+        for p in [&a, &tmp, &b] {
+            let _ = set_flags(p, 0);
+        }
+        published.unwrap();
+        assert_ne!(locked & libc::UF_IMMUTABLE, 0);
+    }
+
+    #[test]
+    fn exclusive_rename_refuses_to_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::write(&a, "a").unwrap();
+        fs::write(&b, "b").unwrap();
+        let e = MacOs.rename(&a, &b, false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&b).unwrap(), b"b");
+    }
+
+    #[test]
+    fn explains_full_disk_access() {
+        let e = io::Error::from_raw_os_error(libc::EPERM);
+        let text = MacOs.explain_error(Path::new("/nonexistent/x"), &e);
+        assert!(text.contains("Full Disk Access"));
+    }
+
+    #[test]
+    fn quotes_only_when_needed() {
+        assert_eq!(MacOs.quote("a-b.txt"), "a-b.txt");
+        assert_eq!(MacOs.quote("it's a"), r"'it'\''s a'");
+    }
+}

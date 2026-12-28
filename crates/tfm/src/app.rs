@@ -1,0 +1,1054 @@
+//! Application state and what every key does. Knows nothing about drawing, and hands work that
+//! needs the real terminal back to `main` as an [`Effect`].
+
+use crate::dialog::{Choice, Dialog, InputDialog, JobId, Purpose, Reply, button};
+use crate::input::TextInput;
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use std::io;
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tfm_core::mask::{Mask, MaskMode};
+use tfm_core::ops::{self, Answer, Destination, Job, OpKind, Question, Request, Summary};
+use tfm_core::panel::{Kind, Panel, SortKey, display};
+use tfm_core::platform::Platform;
+use tfm_core::viewer::Viewer;
+
+const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Something only the owner of the terminal can do.
+pub enum Effect {
+    Quit,
+    /// Run a command on the normal screen and wait for a key.
+    Run {
+        title: String,
+        command: Command,
+    },
+    /// Run the editor, without waiting for a key afterwards.
+    Edit(Command),
+    ShowOutput,
+}
+
+pub struct PanelView {
+    pub panel: Panel,
+    /// First visible row; kept up to date by drawing.
+    pub top: usize,
+}
+
+pub struct RunningJob {
+    pub id: JobId,
+    pub job: Job,
+    pub question: Option<Question>,
+    pub cancelling: bool,
+}
+
+pub struct ViewerState {
+    pub viewer: Viewer,
+    pub path: PathBuf,
+    pub last_search: String,
+    pub notice: Option<String>,
+}
+
+pub struct App {
+    pub platform: Arc<dyn Platform>,
+    pub panels: [PanelView; 2],
+    pub active: usize,
+    pub command: TextInput,
+    history: Vec<String>,
+    history_pos: usize,
+    previous_dir: Option<PathBuf>,
+    pub dialog: Option<Dialog>,
+    pub viewer: Option<ViewerState>,
+    pub quick_find: Option<String>,
+    pub jobs: Vec<RunningJob>,
+    next_job: JobId,
+    /// A short message above the command line, until the next key.
+    pub notice: Option<String>,
+    /// Size of the file list and of the viewer; kept up to date by drawing.
+    pub page: usize,
+    pub view_size: (usize, usize),
+    last_check: Instant,
+    check_interval: Duration,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Help,
+    View,
+    Edit,
+    Copy,
+    Move,
+    Rename,
+    MakeDir,
+    Trash,
+    Delete,
+    SortMenu,
+    Quit,
+    Sort(SortKey),
+    Mask,
+    Hidden,
+}
+
+fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
+    let shift = mods == KeyModifiers::SHIFT;
+    let ctrl = mods == KeyModifiers::CONTROL;
+    Some(match n {
+        3 if ctrl => Action::Sort(SortKey::Name),
+        4 if ctrl => Action::Sort(SortKey::Extension),
+        5 if ctrl => Action::Sort(SortKey::Modified),
+        6 if ctrl => Action::Sort(SortKey::Size),
+        7 if ctrl => Action::Sort(SortKey::Unsorted),
+        12 if ctrl => Action::SortMenu,
+        6 if shift => Action::Rename,
+        8 if shift => Action::Delete,
+        _ if !mods.is_empty() => return None,
+        1 => Action::Help,
+        3 => Action::View,
+        4 => Action::Edit,
+        5 => Action::Copy,
+        6 => Action::Move,
+        7 => Action::MakeDir,
+        8 => Action::Trash,
+        9 => Action::SortMenu,
+        10 => Action::Quit,
+        _ => return None,
+    })
+}
+
+/// The shortcuts that work where macOS or the terminal keeps the F-keys for itself.
+fn ctrl_action(c: char) -> Option<Action> {
+    Some(match c {
+        'g' => Action::Help,
+        'v' => Action::View,
+        'e' => Action::Edit,
+        'c' => Action::Copy,
+        'x' => Action::Move,
+        'r' => Action::Rename,
+        'k' => Action::MakeDir,
+        'd' => Action::Trash,
+        'w' => Action::Delete,
+        'l' => Action::SortMenu,
+        'q' => Action::Quit,
+        'a' => Action::Mask,
+        'h' => Action::Hidden,
+        _ => return None,
+    })
+}
+
+impl App {
+    pub fn new(platform: Arc<dyn Platform>, left: &Path, right: &Path) -> io::Result<App> {
+        let view = |p: &Path| {
+            Ok::<_, io::Error>(PanelView { panel: Panel::new(platform.clone(), p)?, top: 0 })
+        };
+        Ok(App {
+            panels: [view(left)?, view(right)?],
+            platform,
+            active: 0,
+            command: TextInput::default(),
+            history: Vec::new(),
+            history_pos: 0,
+            previous_dir: None,
+            dialog: None,
+            viewer: None,
+            quick_find: None,
+            jobs: Vec::new(),
+            next_job: 1,
+            notice: None,
+            page: 20,
+            view_size: (80, 24),
+            last_check: Instant::now(),
+            check_interval: MIN_CHECK_INTERVAL,
+        })
+    }
+
+    pub fn panel(&self) -> &Panel {
+        &self.panels[self.active].panel
+    }
+
+    fn panel_mut(&mut self) -> &mut Panel {
+        &mut self.panels[self.active].panel
+    }
+
+    fn message(&mut self, title: &str, text: impl Into<String>) {
+        self.dialog = Some(Dialog::Choice(Choice::message(title, text.into())));
+    }
+
+    pub fn error(&mut self, path: &Path, e: &io::Error) {
+        let text = self.platform.explain_error(path, e);
+        self.message("Error", format!("{}\n{text}", display(path.as_os_str())));
+    }
+
+    pub fn reload(&mut self) {
+        for i in 0..2 {
+            let p = &mut self.panels[i].panel;
+            let path = p.path().to_path_buf();
+            if let Err(e) = p.reload() {
+                self.notice = Some(self.platform.explain_error(&path, &e));
+            }
+        }
+    }
+
+    // --- Time passing ---
+
+    /// Collects news from running jobs and rereads changed folders.
+    pub fn tick(&mut self) {
+        self.poll_jobs();
+        if self.last_check.elapsed() > self.check_interval {
+            let start = Instant::now();
+            if self.panels.iter().any(|v| v.panel.is_stale()) {
+                self.reload();
+            }
+            // Huge or slow folders are checked less often, to take at most 5% of the time.
+            self.check_interval = MIN_CHECK_INTERVAL.max(start.elapsed() * 20);
+            self.last_check = Instant::now();
+        }
+    }
+
+    fn poll_jobs(&mut self) {
+        let mut finished = Vec::new();
+        for (i, r) in self.jobs.iter_mut().enumerate() {
+            if r.question.is_some() {
+                continue;
+            }
+            match r.job.poll() {
+                // A question that crossed with the cancellation needs no answer.
+                Some(ops::Event::Question(q)) if !r.cancelling => r.question = Some(q),
+                Some(ops::Event::Finished(s)) => finished.push((i, s)),
+                _ => {}
+            }
+        }
+        for (i, summary) in finished.into_iter().rev() {
+            let r = self.jobs.remove(i);
+            self.job_finished(&r, &summary);
+        }
+        // Only a dialog the user is already looking at may turn into a question.
+        if let Some(Dialog::Progress(id)) = self.dialog {
+            self.show_job(id);
+        }
+    }
+
+    fn job_finished(&mut self, r: &RunningJob, s: &Summary) {
+        if matches!(self.dialog, Some(Dialog::Progress(id)) if id == r.id) {
+            self.dialog = None;
+        }
+        if !s.cancelled && s.skipped == 0 {
+            for v in &mut self.panels {
+                v.panel.deselect(&r.job.sources);
+            }
+        }
+        self.reload();
+        let what = match r.job.kind {
+            OpKind::Copy => "Copy",
+            OpKind::Move => "Move",
+            OpKind::Trash => "Move to Trash",
+            OpKind::Delete => "Delete",
+        };
+        self.notice = Some(match s {
+            Summary { cancelled: true, .. } => format!("{what}: cancelled"),
+            Summary { skipped: 0, .. } => format!("{what}: done"),
+            Summary { skipped, .. } => format!("{what}: done, {skipped} skipped"),
+        });
+    }
+
+    pub fn job(&self, id: JobId) -> Option<&RunningJob> {
+        self.jobs.iter().find(|r| r.id == id)
+    }
+
+    fn start_job(&mut self, request: Request) {
+        let id = self.next_job;
+        self.next_job += 1;
+        let job = Job::start(self.platform.clone(), request);
+        self.jobs.push(RunningJob { id, job, question: None, cancelling: false });
+        self.follow(id);
+    }
+
+    /// Shows a job's dialog, unless it ends within a moment.
+    fn follow(&mut self, id: JobId) {
+        self.dialog = None;
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(150) {
+            self.poll_jobs();
+            match self.job(id) {
+                None => return,
+                Some(r) if r.question.is_some() => break,
+                Some(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        self.show_job(id);
+    }
+
+    fn show_job(&mut self, id: JobId) {
+        let Some(r) = self.job(id) else {
+            self.dialog = None;
+            return;
+        };
+        let Some(q) = &r.question else {
+            self.dialog = Some(Dialog::Progress(id));
+            return;
+        };
+        let answer = |a| Reply::Answer(id, a);
+        let choice = match q {
+            Question::Conflict {
+                source,
+                source_info,
+                destination,
+                destination_info,
+                can_overwrite,
+            } => {
+                let mut buttons = Vec::new();
+                if *can_overwrite {
+                    buttons.push(button(
+                        "Overwrite",
+                        'o',
+                        answer(Answer::Overwrite { all: false }),
+                    ));
+                    buttons.push(button("All", 'a', answer(Answer::Overwrite { all: true })));
+                }
+                buttons.push(button("Skip", 's', answer(Answer::Skip { all: false })));
+                buttons.push(button("Skip all", 'k', answer(Answer::Skip { all: true })));
+                buttons.push(button("Rename", 'r', Reply::AskName(id)));
+                buttons.push(button("Cancel", 'c', answer(Answer::Cancel)));
+                let describe = |i: &ops::FileInfo| {
+                    let size = if i.is_dir { "folder".into() } else { crate::format::size(i.size) };
+                    let time = i.modified.map(crate::format::full_time).unwrap_or_default();
+                    format!("{size}, {time}")
+                };
+                Choice {
+                    title: "Already exists".into(),
+                    lines: vec![
+                        display(destination.as_os_str()),
+                        String::new(),
+                        format!("Existing: {}", describe(destination_info)),
+                        format!("New:      {}", describe(source_info)),
+                        format!("From:     {}", display(source.as_os_str())),
+                    ],
+                    buttons,
+                    focus: 0,
+                    vertical: false,
+                    danger: false,
+                }
+            }
+            Question::Error { path, message } => Choice {
+                title: "Error".into(),
+                lines: vec![display(path.as_os_str()), String::new(), message.clone()],
+                buttons: vec![
+                    button("Retry", 'r', answer(Answer::Retry)),
+                    button("Skip", 's', answer(Answer::Skip { all: false })),
+                    button("Skip all", 'k', answer(Answer::Skip { all: true })),
+                    button("Cancel", 'c', answer(Answer::Cancel)),
+                ],
+                focus: 0,
+                vertical: false,
+                danger: true,
+            },
+        };
+        self.dialog = Some(Dialog::Choice(choice));
+    }
+
+    fn answer(&mut self, id: JobId, answer: Answer) {
+        if let Some(r) = self.jobs.iter_mut().find(|r| r.id == id) {
+            r.question = None;
+            if answer == Answer::Cancel {
+                r.cancelling = true;
+                r.job.cancel();
+            } else {
+                r.job.answer(answer);
+            }
+        }
+        self.follow(id);
+    }
+
+    fn cancel_job(&mut self, id: JobId) {
+        if let Some(r) = self.jobs.iter_mut().find(|r| r.id == id) {
+            r.question = None;
+            r.cancelling = true;
+            r.job.cancel();
+        }
+    }
+
+    // --- Keys ---
+
+    pub fn paste(&mut self, text: &str) {
+        match &mut self.dialog {
+            Some(Dialog::Input(d)) => d.input.insert(text),
+            None if self.viewer.is_none() => self.command.insert(text),
+            _ => {}
+        }
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Option<Effect> {
+        self.notice = None;
+        if self.dialog.is_some() {
+            return self.dialog_key(key);
+        }
+        if self.viewer.is_some() {
+            self.viewer_key(key);
+            return None;
+        }
+        if self.quick_find.is_some() && self.quick_find_key(key) {
+            return None;
+        }
+        self.panel_key(key)
+    }
+
+    fn panel_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let page = self.page.max(2) as isize - 1;
+        match key.code {
+            KeyCode::Esc => self.command.set(""),
+            KeyCode::F(n) => return function_key(n, key.modifiers).and_then(|a| self.act(a)),
+            KeyCode::Char(c) if alt && !ctrl => {
+                self.quick_find = Some(String::new());
+                self.quick_find_type(c);
+            }
+            KeyCode::Char(c) if ctrl && !alt => return self.ctrl_key(c.to_ascii_lowercase()),
+            KeyCode::PageUp if ctrl => self.go_up(),
+            KeyCode::PageDown if ctrl => return self.enter_dir_only(),
+            KeyCode::Tab => self.active = 1 - self.active,
+            KeyCode::Enter => return self.enter(),
+            KeyCode::Up if shift => {
+                self.panel_mut().toggle_current();
+                self.panel_mut().move_by(-1);
+            }
+            KeyCode::Down if shift => self.select_down(),
+            KeyCode::Insert => self.select_down(),
+            KeyCode::Up => self.panel_mut().move_by(-1),
+            KeyCode::Down => self.panel_mut().move_by(1),
+            KeyCode::PageUp => self.panel_mut().move_by(-page),
+            KeyCode::PageDown => self.panel_mut().move_by(page),
+            // With text on the command line these edit it; otherwise they move in the panel.
+            KeyCode::Left if self.command.is_empty() => self.panel_mut().move_by(-page),
+            KeyCode::Right if self.command.is_empty() => self.panel_mut().move_by(page),
+            KeyCode::Home if self.command.is_empty() => self.panel_mut().move_to(0),
+            KeyCode::End if self.command.is_empty() => self.panel_mut().move_to(usize::MAX),
+            _ => {
+                self.command.key(key);
+            }
+        }
+        None
+    }
+
+    fn ctrl_key(&mut self, c: char) -> Option<Effect> {
+        match c {
+            'o' => return Some(Effect::ShowOutput),
+            'u' => self.panels.swap(0, 1),
+            't' => self.select_down(),
+            's' => self.quick_find = Some(String::new()),
+            'y' => self.command.set(""),
+            'p' => self.browse_history(-1),
+            'n' => self.browse_history(1),
+            'b' => self.next_job_dialog(),
+            'j' | 'f' => {
+                let text = if c == 'j' {
+                    self.panel().current().map(|e| e.name.to_string_lossy().into_owned())
+                } else {
+                    self.panel().current_path().map(|p| p.to_string_lossy().into_owned())
+                };
+                if let Some(text) = text {
+                    let quoted = self.platform.quote(&text);
+                    self.command.insert(&format!("{quoted} "));
+                }
+            }
+            '\\' | '4' => {
+                let root = self.panel().path().ancestors().last().map(Path::to_path_buf);
+                if let Some(root) = root {
+                    self.open_dir(&root);
+                }
+            }
+            c => return ctrl_action(c).and_then(|a| self.act(a)),
+        }
+        None
+    }
+
+    fn select_down(&mut self) {
+        self.panel_mut().toggle_current();
+        self.panel_mut().move_by(1);
+    }
+
+    fn browse_history(&mut self, delta: isize) {
+        self.history_pos = self.history_pos.saturating_add_signed(delta).min(self.history.len());
+        let text = self.history.get(self.history_pos).cloned().unwrap_or_default();
+        self.command.set(text);
+    }
+
+    /// Opens the job that needs an answer, or else the oldest one.
+    fn next_job_dialog(&mut self) {
+        let waiting = self.jobs.iter().find(|r| r.question.is_some());
+        match waiting.or(self.jobs.first()).map(|r| r.id) {
+            Some(id) => self.show_job(id),
+            None => self.notice = Some("No background operations".into()),
+        }
+    }
+
+    // --- Quick find ---
+
+    fn quick_find_type(&mut self, c: char) {
+        let mut typed = self.quick_find.clone().unwrap_or_default();
+        typed.push(c);
+        let from = self.panel().cursor();
+        // As in FAR, a character that matches nothing isn't accepted.
+        if self.panel_mut().find(&typed, from, false) {
+            self.quick_find = Some(typed);
+        }
+    }
+
+    /// Returns false if the key ends quick find and should be handled as usual.
+    fn quick_find_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let typed = self.quick_find.clone().unwrap_or_default();
+        let cursor = self.panel().cursor();
+        match key.code {
+            KeyCode::Char('s') if ctrl => {
+                self.panel_mut().find(&typed, cursor + 1, false);
+            }
+            KeyCode::Char('p') if ctrl => {
+                let from = cursor + self.panel().len() - 1;
+                self.panel_mut().find(&typed, from, true);
+            }
+            KeyCode::Char(c) if !ctrl => self.quick_find_type(c),
+            KeyCode::Backspace => {
+                let mut typed = typed;
+                typed.pop();
+                self.quick_find = Some(typed);
+            }
+            KeyCode::Esc => self.quick_find = None,
+            _ => {
+                self.quick_find = None;
+                return false;
+            }
+        }
+        true
+    }
+
+    // --- Opening things ---
+
+    fn open_dir(&mut self, path: &Path) {
+        let old = self.panel().path().to_path_buf();
+        match self.panel_mut().open(path) {
+            Ok(()) => {
+                if old != path {
+                    self.previous_dir = Some(old);
+                }
+            }
+            Err(e) => self.error(path, &e),
+        }
+    }
+
+    fn go_up(&mut self) {
+        if let Some(parent) = self.panel().path().parent().map(Path::to_path_buf) {
+            self.open_dir(&parent);
+        }
+    }
+
+    fn enter_dir_only(&mut self) -> Option<Effect> {
+        if self.panel().current().is_some_and(|e| e.is_dir()) { self.open_current() } else { None }
+    }
+
+    fn enter(&mut self) -> Option<Effect> {
+        if self.command.text().trim().is_empty() {
+            self.command.set("");
+            self.open_current()
+        } else {
+            self.run_command_line()
+        }
+    }
+
+    fn open_current(&mut self) -> Option<Effect> {
+        let kind = self.panel().current()?.kind;
+        if kind == Kind::Parent {
+            self.go_up();
+            return None;
+        }
+        let path = self.panel().current_path()?;
+        match kind {
+            Kind::Dir | Kind::LinkToDir => self.open_dir(&path),
+            Kind::File | Kind::LinkToFile if self.platform.is_program(&path) => {
+                let mut command = Command::new(&path);
+                command.current_dir(self.panel().path());
+                return Some(Effect::Run { title: display(path.as_os_str()), command });
+            }
+            Kind::File | Kind::LinkToFile => {
+                match self.platform.open_command(&path).output() {
+                    Ok(out) if out.status.success() => {}
+                    // Explorer reports failure even when it worked.
+                    Ok(_) if cfg!(windows) => {}
+                    Ok(out) => {
+                        let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        self.message("Can't open", text);
+                    }
+                    Err(e) => self.error(&path, &e),
+                }
+            }
+            Kind::BrokenLink => self.message("Error", "The link's target doesn't exist."),
+            Kind::Special | Kind::Parent => {}
+        }
+        None
+    }
+
+    fn run_command_line(&mut self) -> Option<Effect> {
+        let line = self.command.text().trim().to_string();
+        self.command.set("");
+        if self.history.last() != Some(&line) {
+            self.history.push(line.clone());
+        }
+        self.history_pos = self.history.len();
+        if let Some(target) = parse_cd(&line) {
+            let path = match target.as_str() {
+                "-" => self.previous_dir.clone()?,
+                t => normalize(&self.panel().path().join(expand_home(t))),
+            };
+            self.open_dir(&path);
+            return None;
+        }
+        let mut command = self.platform.shell_command(&line);
+        command.current_dir(self.panel().path());
+        Some(Effect::Run { title: line, command })
+    }
+
+    // --- Actions ---
+
+    fn act(&mut self, action: Action) -> Option<Effect> {
+        match action {
+            Action::Help => self.dialog = Some(Dialog::Help { scroll: 0 }),
+            Action::View => self.view(),
+            Action::Edit => return self.edit(),
+            Action::Copy => self.ask_transfer(OpKind::Copy),
+            Action::Move => self.ask_transfer(OpKind::Move),
+            Action::Rename => {
+                if let Some(path) = self.panel().current_path() {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    let purpose = Purpose::Transfer { kind: OpKind::Move, sources: vec![path] };
+                    self.ask("Rename", "New name:".into(), &name, purpose);
+                }
+            }
+            Action::MakeDir => self.ask("Make folder", "Name:".into(), "", Purpose::MakeDir),
+            Action::Trash => self.confirm_delete(OpKind::Trash),
+            Action::Delete => self.confirm_delete(OpKind::Delete),
+            Action::SortMenu => self.sort_menu(),
+            Action::Sort(key) => self.panel_mut().sort_by(key),
+            Action::Mask => {
+                let purpose = Purpose::Mask(MaskMode::Select);
+                self.ask("Select", "Mask, e.g. *.jpg,*.png|draft*:".into(), "*", purpose);
+            }
+            Action::Hidden => {
+                let show = !self.panel().show_hidden();
+                self.panel_mut().set_show_hidden(show);
+            }
+            Action::Quit => {
+                if self.jobs.is_empty() {
+                    return Some(Effect::Quit);
+                }
+                self.dialog = Some(Dialog::Choice(Choice {
+                    title: "Quit".into(),
+                    lines: vec!["Operations are still running. Cancel them and quit?".into()],
+                    buttons: vec![
+                        button("Keep running", 'k', Reply::Close),
+                        button("Cancel them and quit", 'q', Reply::Quit),
+                    ],
+                    focus: 0,
+                    vertical: false,
+                    danger: true,
+                }));
+            }
+        }
+        None
+    }
+
+    fn ask(&mut self, title: &str, label: String, text: &str, purpose: Purpose) {
+        let input = TextInput::prefilled(text);
+        self.dialog =
+            Some(Dialog::Input(InputDialog { title: title.into(), label, input, purpose }));
+    }
+
+    fn current_file(&mut self) -> Option<PathBuf> {
+        match self.panel().current()?.kind {
+            Kind::File | Kind::LinkToFile => self.panel().current_path(),
+            _ => {
+                self.notice = Some("This works on files only".into());
+                None
+            }
+        }
+    }
+
+    fn view(&mut self) {
+        let Some(path) = self.current_file() else { return };
+        match Viewer::open(&path) {
+            Ok(viewer) => {
+                self.viewer =
+                    Some(ViewerState { viewer, path, last_search: String::new(), notice: None });
+            }
+            Err(e) => self.error(&path, &e),
+        }
+    }
+
+    fn edit(&mut self) -> Option<Effect> {
+        let path = self.current_file()?;
+        let mut command = self.platform.editor_command(&path);
+        command.current_dir(self.panel().path());
+        Some(Effect::Edit(command))
+    }
+
+    fn ask_transfer(&mut self, kind: OpKind) {
+        let sources = self.panel().targets();
+        if sources.is_empty() {
+            return;
+        }
+        let (title, verb) = match kind {
+            OpKind::Copy => ("Copy", "Copy"),
+            _ => ("Move or rename", "Move"),
+        };
+        let mut target = self.panels[1 - self.active].panel.path().to_string_lossy().into_owned();
+        if !target.ends_with(MAIN_SEPARATOR) {
+            target.push(MAIN_SEPARATOR);
+        }
+        let label = format!("{verb} {} to:", describe(&sources));
+        self.ask(title, label, &target, Purpose::Transfer { kind, sources });
+    }
+
+    fn confirm_delete(&mut self, kind: OpKind) {
+        let sources = self.panel().targets();
+        if sources.is_empty() {
+            return;
+        }
+        const SHOWN: usize = 6;
+        let mut lines = vec![if kind == OpKind::Trash {
+            format!("Move {} to the Trash?", describe(&sources))
+        } else {
+            format!("Permanently delete {}? This can't be undone.", describe(&sources))
+        }];
+        if sources.len() > 1 {
+            lines.push(String::new());
+            let name = |p: &PathBuf| display(p.file_name().unwrap_or_default());
+            lines.extend(sources.iter().take(SHOWN).map(name));
+            if sources.len() > SHOWN {
+                lines.push(format!("… and {} more", sources.len() - SHOWN));
+            }
+        }
+        let permanent = kind == OpKind::Delete;
+        let label = if permanent { "Delete permanently" } else { "Move to Trash" };
+        let hotkey = if permanent { 'd' } else { 't' };
+        self.dialog = Some(Dialog::Choice(Choice {
+            title: if permanent { "Delete permanently" } else { "Trash" }.into(),
+            lines,
+            buttons: vec![
+                button(label, hotkey, Reply::Start(kind, sources)),
+                button("Cancel", 'c', Reply::Close),
+            ],
+            // Enter alone must not delete anything for good.
+            focus: usize::from(permanent),
+            vertical: false,
+            danger: permanent,
+        }));
+    }
+
+    fn sort_menu(&mut self) {
+        let item = |label, key, sort| button(label, key, Reply::Sort(sort));
+        let buttons = vec![
+            item("Name", 'n', SortKey::Name),
+            item("Extension", 'e', SortKey::Extension),
+            item("Modified", 'm', SortKey::Modified),
+            item("Size", 's', SortKey::Size),
+            item("Unsorted", 'u', SortKey::Unsorted),
+        ];
+        let sort = self.panel().sort;
+        let current = |b: &crate::dialog::Button| matches!(b.reply, Reply::Sort(k) if k == sort);
+        self.dialog = Some(Dialog::Choice(Choice {
+            title: "Sort by".into(),
+            lines: vec!["Choose the current order again to reverse it.".into()],
+            focus: buttons.iter().position(current).unwrap_or(0),
+            buttons,
+            vertical: true,
+            danger: false,
+        }));
+    }
+
+    // --- Dialogs ---
+
+    fn dialog_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        match self.dialog.as_mut()? {
+            Dialog::Help { scroll } => match key.code {
+                KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down => *scroll += 1,
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll += 10,
+                _ => self.dialog = None,
+            },
+            Dialog::Progress(id) => {
+                let id = *id;
+                match key.code {
+                    KeyCode::Char('c') => self.cancel_job(id),
+                    KeyCode::Enter | KeyCode::Esc | KeyCode::Char('b') => self.dialog = None,
+                    KeyCode::Tab => {
+                        let i = self.jobs.iter().position(|r| r.id == id).unwrap_or(0);
+                        let next = self.jobs.get((i + 1) % self.jobs.len().max(1)).map(|r| r.id);
+                        if let Some(next) = next {
+                            self.show_job(next);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Dialog::Choice(choice) => {
+                if let Some(reply) = choice.key(key) {
+                    self.dialog = None;
+                    return self.reply(reply);
+                }
+            }
+            Dialog::Input(d) => match key.code {
+                KeyCode::Esc => self.dialog = None,
+                KeyCode::Enter => {
+                    if let Some(Dialog::Input(d)) = self.dialog.take() {
+                        self.submit(d);
+                    }
+                }
+                KeyCode::Tab => {
+                    if let Purpose::Mask(mode) = &mut d.purpose {
+                        *mode = mode.next();
+                        d.title = mode.title().into();
+                    }
+                }
+                _ => {
+                    d.input.key(key);
+                }
+            },
+        }
+        None
+    }
+
+    fn reply(&mut self, reply: Reply) -> Option<Effect> {
+        match reply {
+            // For a job's question this means "later": it stays in the background.
+            Reply::Close => {}
+            Reply::Quit => return Some(Effect::Quit),
+            Reply::Sort(key) => self.panel_mut().sort_by(key),
+            Reply::Start(kind, sources) => {
+                self.start_job(Request { kind, sources, destination: None });
+            }
+            Reply::Answer(id, answer) => self.answer(id, answer),
+            Reply::AskName(id) => {
+                let question = self.job(id).and_then(|r| r.question.as_ref());
+                if let Some(Question::Conflict { destination, .. }) = question {
+                    let name = free_name(destination);
+                    self.ask("Rename", "New name:".into(), &name, Purpose::ConflictName(id));
+                }
+            }
+        }
+        None
+    }
+
+    fn submit(&mut self, d: InputDialog) {
+        let text = d.input.text().to_string();
+        match d.purpose {
+            Purpose::ViewerSearch => return self.viewer_search(text),
+            Purpose::ConflictName(id) => {
+                let one_name = Path::new(&text).file_name().is_some_and(|n| n == text.as_str());
+                if one_name {
+                    self.answer(id, Answer::Rename(text.into()));
+                } else {
+                    // Not a usable name: ask the question again.
+                    self.show_job(id);
+                }
+                return;
+            }
+            _ if text.is_empty() => return,
+            _ => {}
+        }
+        let base = self.panel().path().to_path_buf();
+        match d.purpose {
+            Purpose::Transfer { kind, sources } => {
+                let destination = self.destination(&text, &base, &sources);
+                self.start_job(Request { kind, sources, destination: Some(destination) });
+            }
+            Purpose::MakeDir => {
+                let path = base.join(expand_home(&text));
+                let result = if path.symlink_metadata().is_ok() {
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, "This name already exists."))
+                } else {
+                    std::fs::create_dir_all(&path)
+                };
+                if let Err(e) = result {
+                    self.error(&path, &e);
+                    return;
+                }
+                self.reload();
+                let first = path.strip_prefix(&base).ok().and_then(|p| p.iter().next());
+                if let Some(name) = first {
+                    self.panel_mut().move_to_name(name);
+                }
+            }
+            Purpose::Mask(mode) => {
+                if let Some(mask) = Mask::parse(&text) {
+                    let n = self.panel_mut().select_mask(&mask, mode);
+                    let what = match mode {
+                        MaskMode::Select => "selected",
+                        MaskMode::Deselect => "deselected",
+                        MaskMode::Invert => "inverted",
+                    };
+                    self.notice = Some(format!("{n} {what}"));
+                }
+            }
+            Purpose::ViewerSearch | Purpose::ConflictName(_) => {}
+        }
+    }
+
+    /// Decides whether the typed destination is a folder to put things in or a new name.
+    fn destination(&self, text: &str, base: &Path, sources: &[PathBuf]) -> Destination {
+        let path = base.join(expand_home(text));
+        let single = match sources {
+            // "photos" to "Photos" finds the folder itself, but means its new name.
+            [one] if self.platform.same_file(one, &path) => return Destination::Exact(path),
+            [_] => true,
+            _ => false,
+        };
+        let folder = text.ends_with(std::path::is_separator) || path.is_dir();
+        if single && !folder { Destination::Exact(path) } else { Destination::Into(path) }
+    }
+
+    // --- Viewer ---
+
+    fn viewer_key(&mut self, key: KeyEvent) {
+        let (width, height) = self.view_size;
+        let Some(state) = self.viewer.as_mut() else { return };
+        state.notice = None;
+        let v = &mut state.viewer;
+        let page = height.max(2) as isize - 1;
+        match key.code {
+            KeyCode::Up => v.scroll(-1, width, height),
+            KeyCode::Down => v.scroll(1, width, height),
+            KeyCode::PageUp => v.scroll(-page, width, height),
+            KeyCode::PageDown | KeyCode::Char(' ') => v.scroll(page, width, height),
+            KeyCode::Home => v.to_start(),
+            KeyCode::End => v.to_end(width, height),
+            KeyCode::Left => v.left = v.left.saturating_sub(8),
+            KeyCode::Right if !v.wrap && !v.hex => v.left += 8,
+            KeyCode::F(2) | KeyCode::Char('2' | 'w') => v.toggle_wrap(),
+            KeyCode::F(4) | KeyCode::Char('4' | 'h') => v.toggle_hex(),
+            KeyCode::F(7) | KeyCode::Char('7' | '/') => {
+                let last = state.last_search.clone();
+                self.ask("Search", "Find text:".into(), &last, Purpose::ViewerSearch);
+            }
+            KeyCode::Char('n') => {
+                let last = state.last_search.clone();
+                self.viewer_search(last);
+            }
+            KeyCode::F(3 | 10) | KeyCode::Esc | KeyCode::Char('q' | '3' | '0') => {
+                self.viewer = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn viewer_search(&mut self, text: String) {
+        let width = self.view_size.0;
+        let Some(state) = self.viewer.as_mut() else { return };
+        if text.is_empty() {
+            return;
+        }
+        if text != state.last_search {
+            state.viewer.found = None;
+        }
+        // Between blocks of a long search, look whether the user pressed Esc.
+        let mut stopped = false;
+        let found = state.viewer.search(&text, width, |_| {
+            while event::poll(Duration::ZERO).unwrap_or(false) {
+                if let Ok(Event::Key(k)) = event::read() {
+                    stopped |= k.code == KeyCode::Esc;
+                }
+            }
+            !stopped
+        });
+        state.notice = match found {
+            Ok(true) => None,
+            Ok(false) if stopped => Some("Search stopped".into()),
+            Ok(false) => Some("Not found".into()),
+            Err(e) => Some(e.to_string()),
+        };
+        state.last_search = text;
+    }
+}
+
+fn describe(sources: &[PathBuf]) -> String {
+    match sources {
+        [one] => format!("\"{}\"", display(one.file_name().unwrap_or_default())),
+        many => format!("{} items", many.len()),
+    }
+}
+
+/// "name (2).ext", with the first number that isn't taken.
+fn free_name(path: &Path) -> String {
+    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+    let stem = part(path.file_stem());
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (2u32..)
+        .map(|n| format!("{stem} ({n}){ext}"))
+        .find(|name| path.with_file_name(name).symlink_metadata().is_err())
+        .unwrap_or(stem)
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::home_dir()
+}
+
+pub fn expand_home(text: &str) -> PathBuf {
+    match (text.strip_prefix('~'), home()) {
+        (Some(""), Some(home)) => home,
+        (Some(rest), Some(home)) if rest.starts_with(std::path::is_separator) => {
+            home.join(&rest[1..])
+        }
+        _ => text.into(),
+    }
+}
+
+/// Resolves "." and ".." by text, as the shell's `cd` does.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Recognizes a plain `cd`. Anything with shell syntax goes to the shell instead.
+fn parse_cd(line: &str) -> Option<String> {
+    let rest = line.strip_prefix("cd")?;
+    if rest.is_empty() {
+        return Some("~".into());
+    }
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let rest = rest.trim();
+    for quote in ['"', '\''] {
+        if let Some(inner) = rest.strip_prefix(quote).and_then(|r| r.strip_suffix(quote))
+            && !inner.contains([quote, '$', '`'])
+        {
+            return Some(inner.into());
+        }
+    }
+    if rest.contains(['&', '|', ';', '<', '>', '$', '`', '"', '\'', '*', '?', '(']) {
+        return None;
+    }
+    if cfg!(windows) {
+        return Some(rest.into());
+    }
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        out.extend(if c == '\\' { chars.next() } else { Some(c) });
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;

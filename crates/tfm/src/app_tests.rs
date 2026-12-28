@@ -1,0 +1,297 @@
+use super::*;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use std::fs;
+
+struct Test {
+    dir: tempfile::TempDir,
+    app: App,
+}
+
+impl Test {
+    /// left/{one.txt, two.rs, sub/} and an empty right.
+    fn new() -> Test {
+        let dir = tempfile::tempdir().unwrap();
+        let (l, r) = (dir.path().join("left"), dir.path().join("right"));
+        fs::create_dir_all(l.join("sub")).unwrap();
+        fs::create_dir(&r).unwrap();
+        fs::write(l.join("one.txt"), "one").unwrap();
+        fs::write(l.join("two.rs"), "two").unwrap();
+        let app = App::new(tfm_core::platform::native(), &l, &r).unwrap();
+        Test { dir, app }
+    }
+
+    fn path(&self, p: &str) -> PathBuf {
+        self.dir.path().join(p)
+    }
+
+    fn press(&mut self, code: KeyCode) -> Option<Effect> {
+        self.app.key(code.into())
+    }
+
+    fn ctrl(&mut self, c: char) -> Option<Effect> {
+        self.app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.press(KeyCode::Char(c));
+        }
+    }
+
+    fn on(&mut self, name: &str) {
+        assert!(self.app.panel_mut().move_to_name(name.as_ref()), "no {name}");
+    }
+
+    fn finish_jobs(&mut self) {
+        let start = Instant::now();
+        while !self.app.jobs.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20), "job hangs");
+            self.app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn screen(&mut self, width: u16, height: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+        t.draw(|f| crate::draw::draw(f, &mut self.app)).unwrap();
+        t.backend().to_string()
+    }
+
+    fn choice(&self) -> &Choice {
+        match &self.app.dialog {
+            Some(Dialog::Choice(c)) => c,
+            _ => panic!("no choice dialog"),
+        }
+    }
+}
+
+#[test]
+fn typing_goes_to_the_command_line() {
+    let mut t = Test::new();
+    t.text("ls -l *+");
+    assert_eq!(t.app.command.text(), "ls -l *+");
+    match t.press(KeyCode::Enter) {
+        Some(Effect::Run { title, command }) => {
+            assert_eq!(title, "ls -l *+");
+            assert_eq!(command.get_current_dir(), Some(t.path("left").as_path()));
+        }
+        _ => panic!("not run"),
+    }
+    assert!(t.app.command.is_empty());
+    t.ctrl('p');
+    assert_eq!(t.app.command.text(), "ls -l *+");
+    t.press(KeyCode::Esc);
+    assert!(t.app.command.is_empty());
+}
+
+#[test]
+fn every_f_key_action_has_a_ctrl_letter() {
+    let plain = KeyModifiers::NONE;
+    let shift = KeyModifiers::SHIFT;
+    let keys = [
+        (1, plain, 'g'),
+        (3, plain, 'v'),
+        (4, plain, 'e'),
+        (5, plain, 'c'),
+        (6, plain, 'x'),
+        (7, plain, 'k'),
+        (8, plain, 'd'),
+        (9, plain, 'l'),
+        (10, plain, 'q'),
+        (6, shift, 'r'),
+        (8, shift, 'w'),
+    ];
+    for (n, mods, letter) in keys {
+        let shown = |ctrl: bool| {
+            let mut t = Test::new();
+            t.on("one.txt");
+            let effect =
+                if ctrl { t.ctrl(letter) } else { t.app.key(KeyEvent::new(KeyCode::F(n), mods)) };
+            let effect = effect.map(|e| std::mem::discriminant(&e));
+            let dialog = t.app.dialog.as_ref().map(|d| match d {
+                Dialog::Input(d) => d.title.clone(),
+                Dialog::Choice(c) => c.title.clone(),
+                Dialog::Help { .. } => "help".into(),
+                Dialog::Progress(_) => "progress".into(),
+            });
+            let viewer = t.app.viewer.is_some();
+            assert!(effect.is_some() || dialog.is_some() || viewer, "F{n} does nothing");
+            (effect, dialog, viewer)
+        };
+        assert_eq!(shown(false), shown(true), "F{n}");
+    }
+}
+
+#[test]
+fn copies_to_the_other_panel() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(fs::read(t.path("right/one.txt")).unwrap(), b"one");
+    assert!(t.app.panels[1].panel.entries().any(|e| e.name == "one.txt"));
+}
+
+#[test]
+fn conflict_can_be_renamed() {
+    let mut t = Test::new();
+    fs::write(t.path("right/one.txt"), "old").unwrap();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.press(KeyCode::Enter);
+    let start = Instant::now();
+    while !matches!(t.app.dialog, Some(Dialog::Choice(_))) {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        t.app.tick();
+    }
+    assert!(t.screen(100, 30).contains("Already exists"));
+    t.press(KeyCode::Char('r'));
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(fs::read(t.path("right/one.txt")).unwrap(), b"old");
+    assert_eq!(fs::read(t.path("right/one (2).txt")).unwrap(), b"one");
+}
+
+#[test]
+fn a_background_question_doesnt_take_the_keyboard() {
+    let mut t = Test::new();
+    fs::write(t.path("right/one.txt"), "old").unwrap();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.press(KeyCode::Enter);
+    let start = Instant::now();
+    while t.app.jobs[0].question.is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        t.app.tick();
+    }
+    t.press(KeyCode::Esc); // later
+    t.app.tick();
+    assert!(t.app.dialog.is_none());
+    t.text("o");
+    assert_eq!(t.app.command.text(), "o");
+    assert!(t.screen(100, 30).contains("needs an answer"));
+    t.ctrl('b');
+    t.press(KeyCode::Char('o'));
+    t.finish_jobs();
+    assert_eq!(fs::read(t.path("right/one.txt")).unwrap(), b"one");
+}
+
+#[test]
+fn renames_in_place_even_only_by_case() {
+    let mut t = Test::new();
+    t.on("sub");
+    t.ctrl('r');
+    t.text("SUB");
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    let names: Vec<_> =
+        t.app.panel().entries().map(|e| e.name.to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["..", "SUB", "one.txt", "two.rs"]);
+}
+
+#[test]
+fn enter_alone_never_deletes_permanently() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.app.key(KeyEvent::new(KeyCode::F(8), KeyModifiers::SHIFT));
+    assert_eq!(t.choice().title, "Delete permanently");
+    t.press(KeyCode::Enter);
+    assert!(t.path("left/one.txt").exists());
+
+    // Pressing the shortcut twice doesn't confirm either.
+    t.ctrl('w');
+    t.ctrl('d');
+    assert!(t.app.dialog.is_some());
+    t.press(KeyCode::Char('d'));
+    t.finish_jobs();
+    assert!(!t.path("left/one.txt").exists());
+}
+
+#[test]
+fn makes_nested_folders() {
+    let mut t = Test::new();
+    t.press(KeyCode::F(7));
+    t.text("new/deep");
+    t.press(KeyCode::Enter);
+    assert!(t.path("left/new/deep").is_dir());
+    assert_eq!(t.app.panel().current().unwrap().name, "new");
+}
+
+#[test]
+fn selects_by_mask() {
+    let mut t = Test::new();
+    t.ctrl('a');
+    t.text("*.rs");
+    t.press(KeyCode::Enter);
+    assert_eq!(t.app.panel().targets(), [t.path("left/two.rs")]);
+
+    t.ctrl('a');
+    t.press(KeyCode::Tab);
+    t.press(KeyCode::Tab);
+    assert!(t.screen(100, 30).contains("Invert selection"));
+    t.press(KeyCode::Enter);
+    assert_eq!(t.app.panel().targets(), [t.path("left/one.txt")]);
+}
+
+#[test]
+fn quick_find_moves_and_ignores_misses() {
+    let mut t = Test::new();
+    t.ctrl('s');
+    t.text("tx");
+    assert_eq!(t.app.quick_find.as_deref(), Some("t"));
+    assert_eq!(t.app.panel().current().unwrap().name, "two.rs");
+    t.press(KeyCode::Up);
+    assert!(t.app.quick_find.is_none());
+    assert_eq!(t.app.panel().current().unwrap().name, "one.txt");
+}
+
+#[test]
+fn cd_changes_the_panel() {
+    let mut t = Test::new();
+    for (line, dir) in [("cd sub", "left/sub"), ("cd ../../right", "right"), ("cd -", "left/sub")] {
+        t.text(line);
+        assert!(t.press(KeyCode::Enter).is_none());
+        assert_eq!(t.app.panel().path(), t.path(dir), "{line}");
+    }
+}
+
+#[test]
+fn cd_with_shell_syntax_goes_to_the_shell() {
+    assert_eq!(parse_cd("cd"), Some("~".into()));
+    assert_eq!(parse_cd("cd 'a b'"), Some("a b".into()));
+    assert_eq!(parse_cd("cd a && ls"), None);
+    assert_eq!(parse_cd("cdrecord"), None);
+    #[cfg(unix)]
+    assert_eq!(parse_cd(r"cd a\ b"), Some("a b".into()));
+}
+
+#[test]
+fn views_a_file() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(3));
+    let s = t.screen(80, 10);
+    assert!(s.contains("one.txt") && s.contains("100%") || s.contains("0%"), "{s}");
+    t.press(KeyCode::F(4));
+    assert!(t.screen(80, 10).contains("6F 6E 65"));
+    t.press(KeyCode::Esc);
+    assert!(t.app.viewer.is_none());
+}
+
+#[test]
+fn draws_at_any_size() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    for key in [None, Some(1), Some(3), Some(5), Some(8), Some(9)] {
+        t.app.dialog = None;
+        t.app.viewer = None;
+        if let Some(n) = key {
+            t.press(KeyCode::F(n));
+        }
+        for (w, h) in [(1, 1), (5, 3), (20, 6), (40, 10), (80, 24), (250, 80)] {
+            t.screen(w, h);
+        }
+    }
+}

@@ -1,0 +1,458 @@
+//! Drawing. Uses the terminal's own colours, so it follows light and dark themes.
+
+use crate::app::{App, PanelView, RunningJob};
+use crate::dialog::{Choice, Dialog, InputDialog, Purpose};
+use crate::format::{fit, full_time, short_time, shorten, size};
+use crate::input::TextInput;
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::text::{Line, Span, Text};
+use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
+use tfm_core::ops::OpKind;
+use tfm_core::panel::{Entry, Kind, SortKey, display};
+use unicode_width::UnicodeWidthStr;
+
+const ACCENT: Color = Color::Cyan;
+const CURSOR: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
+const DIM: Style = Style::new().fg(Color::DarkGray);
+
+const SIZE_WIDTH: usize = 6;
+const TIME_WIDTH: usize = 12;
+
+const HELP: &str = "\
+ F1   Ctrl+G   This help
+ F3   Ctrl+V   View
+ F4   Ctrl+E   Edit in $EDITOR
+ F5   Ctrl+C   Copy
+ F6   Ctrl+X   Move or rename
+ F7   Ctrl+K   Make folder
+ F8   Ctrl+D   Move to Trash
+ F9   Ctrl+L   Sort menu
+ F10  Ctrl+Q   Quit
+ Shift+F6   Ctrl+R   Rename in place
+ Shift+F8   Ctrl+W   Delete permanently
+ Ctrl+F3…F7          Sort: name, extension, modified, size, none
+
+Panels
+ Tab         Other panel          Ctrl+U   Swap panels
+ Enter       Open, run            Ctrl+\\   Root folder
+ Ctrl+PgUp   Parent folder        Ctrl+H   Hidden files on/off
+ Ctrl+S  Alt+letter   Quick find; Ctrl+S next, Ctrl+P previous
+
+Selection
+ Ctrl+T  Ins  Shift+↑↓   Select
+ Ctrl+A   By mask; Tab there switches to deselect and invert
+ Masks: *.jpg,*.png|draft*  (after | come exclusions)
+
+Command line
+ Enter    Run               Esc  Ctrl+Y      Clear
+ Ctrl+O   Show output       Ctrl+P  Ctrl+N   Earlier, later command
+ Ctrl+J   Insert name       Ctrl+F           Insert full path
+
+Background operations
+ Ctrl+B   Show progress, answer questions, cancel
+
+Viewer
+ F2 w  Wrap    F4 h  Hex    F7 /  Search    n  Next    Esc q  Close";
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    if app.viewer.is_some() {
+        draw_viewer(f, app);
+    } else {
+        draw_main(f, app);
+    }
+    match &app.dialog {
+        None => {}
+        Some(Dialog::Input(d)) => draw_input(f, d),
+        Some(Dialog::Choice(c)) => draw_choice(f, c),
+        Some(Dialog::Help { scroll }) => draw_help(f, *scroll),
+        Some(Dialog::Progress(id)) => {
+            if let Some(r) = app.job(*id) {
+                draw_progress(f, r, app.jobs.len());
+            }
+        }
+    }
+}
+
+fn draw_main(f: &mut Frame, app: &mut App) {
+    let status = status_line(app);
+    let [panels, status_area, command, keys] = Layout::vertical([
+        Constraint::Min(3),
+        Constraint::Length(u16::from(status.is_some())),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    let halves: [Rect; 2] = Layout::horizontal([Constraint::Fill(1); 2]).areas(panels);
+    app.page = halves[0].height.saturating_sub(4) as usize;
+    for (i, area) in halves.into_iter().enumerate() {
+        draw_panel(f, &mut app.panels[i], i == app.active, area);
+    }
+    if let Some(status) = status {
+        f.render_widget(status, status_area);
+    }
+    draw_command_line(f, app, command);
+    let labels = [
+        (1, "Help"),
+        (3, "View"),
+        (4, "Edit"),
+        (5, "Copy"),
+        (6, "Move"),
+        (7, "Folder"),
+        (8, "Trash"),
+        (9, "Sort"),
+        (10, "Quit"),
+    ];
+    draw_keys(f, &labels, keys);
+}
+
+fn draw_keys(f: &mut Frame, labels: &[(u8, &'static str)], area: Rect) {
+    let spans = labels.iter().flat_map(|(n, label)| {
+        [Span::from(format!(" F{n} ")).fg(ACCENT).bold(), Span::from(*label), Span::from(" ")]
+    });
+    f.render_widget(Line::from_iter(spans), area);
+}
+
+fn status_line(app: &App) -> Option<Line<'static>> {
+    if let Some(text) = &app.quick_find {
+        return Some(Line::from(vec![" Find: ".fg(ACCENT).bold(), format!("{text}▏").into()]));
+    }
+    if let Some(r) = app.jobs.iter().find(|r| r.question.is_some()) {
+        let text = format!(" {} needs an answer: press Ctrl+B ", title(r.job.kind));
+        return Some(Line::from(text).style(Style::new().fg(Color::Black).bg(Color::Yellow)));
+    }
+    if let Some(n) = &app.notice {
+        return Some(Line::from(format!(" {n}")).fg(ACCENT));
+    }
+    let r = app.jobs.first()?;
+    let more = match app.jobs.len() {
+        1 => String::new(),
+        n => format!(" and {} more", n - 1),
+    };
+    let percent = percent(r).map(|p| format!(" {p}%")).unwrap_or_default();
+    Some(Line::from(format!(" {}{percent}{more} · Ctrl+B to show", title(r.job.kind))).fg(ACCENT))
+}
+
+fn title(kind: OpKind) -> &'static str {
+    match kind {
+        OpKind::Copy => "Copying",
+        OpKind::Move => "Moving",
+        OpKind::Trash => "Moving to Trash",
+        OpKind::Delete => "Deleting",
+    }
+}
+
+fn percent(r: &RunningJob) -> Option<u16> {
+    let p = r.job.progress();
+    let by_items = r.job.kind == OpKind::Delete || p.bytes_total == 0;
+    let (done, total) =
+        if by_items { (p.items_done, p.items_total) } else { (p.bytes_done, p.bytes_total) };
+    (!p.counting && total > 0).then(|| (done as f64 / total as f64 * 100.0).min(100.0) as u16)
+}
+
+fn draw_panel(f: &mut Frame, view: &mut PanelView, active: bool, area: Rect) {
+    let panel = &view.panel;
+    let border = if active { Style::new().fg(ACCENT) } else { DIM };
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let path = shorten(&display(panel.path().as_os_str()), inner_width.saturating_sub(4));
+    let title_style = if active { CURSOR.add_modifier(Modifier::BOLD) } else { Style::new() };
+    let sort = match panel.sort {
+        SortKey::Name => "name",
+        SortKey::Extension => "extension",
+        SortKey::Modified => "modified",
+        SortKey::Size => "size",
+        SortKey::Unsorted => "unsorted",
+    };
+    let arrow = if panel.reverse { "↑" } else { "↓" };
+    let hidden = if panel.show_hidden() { " · hidden shown" } else { "" };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title_top(Line::from(format!(" {path} ")).style(title_style).centered())
+        .title_bottom(Line::from(format!(" {sort} {arrow}{hidden} ")).style(DIM).right_aligned());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [list, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+
+    let height = list.height as usize;
+    view.top = view.top.min(panel.cursor());
+    if height > 0 && panel.cursor() >= view.top + height {
+        view.top = panel.cursor() + 1 - height;
+    }
+    view.top = view.top.min(panel.len().saturating_sub(height));
+
+    let width = list.width as usize;
+    let lines = panel.entries().enumerate().skip(view.top).take(height).map(|(i, e)| {
+        let selected = panel.is_selected(e);
+        let on_cursor = active && i == panel.cursor();
+        let mut style = entry_style(e);
+        if selected {
+            style = Style::new().fg(Color::Yellow).bold();
+        }
+        if on_cursor {
+            style = CURSOR;
+            if selected {
+                style = style.bg(Color::Yellow);
+            }
+        }
+        Line::from(entry_row(e, selected, width)).style(style)
+    });
+    f.render_widget(Text::from_iter(lines), list);
+
+    let (count, bytes) = panel.selection_summary();
+    let line = if count > 0 {
+        Line::from(format!(" {count} selected, {} bytes", group(bytes))).fg(Color::Yellow)
+    } else {
+        let text = panel.current().map(|e| {
+            let time = e.modified.map(full_time).unwrap_or_default();
+            let what = match e.kind {
+                Kind::Parent => return String::new(),
+                Kind::Dir => "folder".into(),
+                Kind::LinkToDir => "link to folder".into(),
+                Kind::LinkToFile => "link".into(),
+                Kind::BrokenLink => "broken link".into(),
+                Kind::Special => "special file".into(),
+                Kind::File => format!("{} bytes", group(e.size)),
+            };
+            let details = format!("{what}, {time}");
+            let room = width.saturating_sub(details.width() + 3);
+            format!(" {}  {details}", fit(&e.display_name(), room))
+        });
+        Line::from(text.unwrap_or_default()).style(DIM)
+    };
+    f.render_widget(line, footer);
+}
+
+fn entry_style(e: &Entry) -> Style {
+    let style = match e.kind {
+        Kind::Parent | Kind::Dir => Style::new().bold(),
+        Kind::LinkToDir => Style::new().fg(Color::Magenta).bold(),
+        Kind::LinkToFile => Style::new().fg(Color::Magenta),
+        Kind::BrokenLink => Style::new().fg(Color::Red),
+        Kind::Special => Style::new().fg(Color::Green),
+        Kind::File => Style::new(),
+    };
+    if e.hidden { style.fg(Color::DarkGray) } else { style }
+}
+
+fn entry_row(e: &Entry, selected: bool, width: usize) -> String {
+    let mark = if selected { '✓' } else { ' ' };
+    let name = e.display_name();
+    let details = 1 + SIZE_WIDTH + 2 + TIME_WIDTH + 1;
+    // In a narrow panel the name matters most.
+    if width < details + 14 {
+        return format!("{mark}{}", fit(&name, width.saturating_sub(1)));
+    }
+    let size = match e.kind {
+        Kind::Parent => "up".into(),
+        Kind::Dir | Kind::LinkToDir => "folder".into(),
+        _ => size(e.size),
+    };
+    let time = e.modified.map(short_time).unwrap_or_default();
+    format!("{mark}{} {size:>SIZE_WIDTH$}  {time:>TIME_WIDTH$} ", fit(&name, width - details - 1))
+}
+
+/// 1234567 as "1 234 567".
+fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Draws a text field, scrolled so that the cursor is visible, and places the cursor.
+fn draw_text_input(f: &mut Frame, input: &TextInput, area: Rect, style: Style) {
+    let width = area.width.max(1) as usize;
+    let cursor = input.before_cursor().width();
+    let scroll = (cursor + 1).saturating_sub(width);
+    let text = Paragraph::new(input.text()).style(style).scroll((0, scroll as u16));
+    f.render_widget(text, area);
+    f.set_cursor_position(Position::new(area.x + (cursor - scroll) as u16, area.y));
+}
+
+fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
+    let path = display(app.panel().path().as_os_str());
+    let prompt = format!("{}> ", shorten(&path, area.width as usize / 3));
+    let [left, right] =
+        Layout::horizontal([Constraint::Length(prompt.width() as u16), Constraint::Min(1)])
+            .areas(area);
+    f.render_widget(Span::from(prompt).style(DIM), left);
+    draw_text_input(f, &app.command, right, Style::new());
+}
+
+// --- Dialogs ---
+
+fn dialog_area(f: &Frame, width: u16, height: u16) -> Rect {
+    f.area().centered(
+        Constraint::Length(width.min(f.area().width)),
+        Constraint::Length(height.min(f.area().height)),
+    )
+}
+
+/// Draws an empty dialog and returns the area inside.
+fn frame(f: &mut Frame, title: &str, colour: Color, width: u16, height: u16) -> Rect {
+    let area = dialog_area(f, width, height + 2);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(colour))
+        .title_top(Line::from(format!(" {title} ")).bold().centered())
+        .padding(Padding::horizontal(1));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    inner
+}
+
+fn dialog_width(f: &Frame) -> u16 {
+    (f.area().width * 3 / 4).clamp(40, 90)
+}
+
+fn draw_input(f: &mut Frame, d: &InputDialog) {
+    let inner = frame(f, &d.title, ACCENT, dialog_width(f), 4);
+    let [label, field, _, hint] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
+    f.render_widget(Line::from(shorten(&d.label, label.width as usize)), label);
+    let style = if d.input.is_fresh() { CURSOR } else { Style::new().underlined() };
+    draw_text_input(f, &d.input, field, style);
+    let keys = match d.purpose {
+        Purpose::Mask(_) => "Enter OK · Tab select/deselect/invert · Esc cancel",
+        _ => "Enter OK · Esc cancel",
+    };
+    f.render_widget(Line::from(keys).style(DIM), hint);
+}
+
+fn draw_choice(f: &mut Frame, c: &Choice) {
+    let width = if c.vertical { 50 } else { dialog_width(f) };
+    let text = Paragraph::new(c.lines.join("\n")).wrap(Wrap { trim: false });
+    let buttons: Vec<Span> = c
+        .buttons
+        .iter()
+        .enumerate()
+        .map(|(i, b)| {
+            let label = format!(" {} [{}] ", b.label, b.hotkey.to_ascii_uppercase());
+            let style = match (i == c.focus, c.danger) {
+                (true, true) => Style::new().fg(Color::White).bg(Color::Red).bold(),
+                (true, false) => CURSOR,
+                (false, _) => Style::new(),
+            };
+            Span::styled(label, style)
+        })
+        .collect();
+    // Buttons that don't fit on one row continue on the next.
+    let mut rows: Vec<Line> = vec![Line::default()];
+    let room = width.min(f.area().width).saturating_sub(4) as usize;
+    for (i, b) in buttons.into_iter().enumerate() {
+        let full = rows.last().is_some_and(|r| r.width() + b.width() > room);
+        if i > 0 && (c.vertical || full) {
+            rows.push(Line::default());
+        }
+        if let Some(row) = rows.last_mut() {
+            row.push_span(b);
+        }
+    }
+    let text_height = text.line_count(room as u16) as u16;
+    let height = text_height + 1 + rows.len() as u16;
+    let colour = if c.danger { Color::Red } else { ACCENT };
+    let inner = frame(f, &c.title, colour, width, height);
+    // On a tiny screen, the buttons matter more than the text.
+    let [text_area, _, button_area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(rows.len() as u16),
+    ])
+    .areas(inner);
+    f.render_widget(text, text_area);
+    let align = if c.vertical { Alignment::Left } else { Alignment::Center };
+    f.render_widget(Paragraph::new(rows).alignment(align), button_area);
+}
+
+fn draw_help(f: &mut Frame, scroll: u16) {
+    let lines = HELP.lines().count() as u16;
+    let cut_off = lines + 2 > f.area().height;
+    let title = if cut_off { "Help · ↑↓ scroll" } else { "Help" };
+    let inner = frame(f, title, ACCENT, 76, lines);
+    let scroll = scroll.min(lines.saturating_sub(inner.height));
+    f.render_widget(Paragraph::new(HELP).scroll((scroll, 0)), inner);
+}
+
+fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) {
+    let p = r.job.progress();
+    let inner = frame(f, title(r.job.kind), ACCENT, dialog_width(f), 5);
+    let [name, gauge, numbers, _, hint] = Layout::vertical([Constraint::Length(1); 5]).areas(inner);
+    let width = inner.width as usize;
+    f.render_widget(Line::from(shorten(&display(p.current.as_os_str()), width)), name);
+    let percent = percent(r).unwrap_or(0);
+    f.render_widget(
+        Gauge::default().percent(percent).gauge_style(Style::new().fg(ACCENT).bg(Color::DarkGray)),
+        gauge,
+    );
+    let text = if r.cancelling {
+        "Cancelling…".into()
+    } else if p.counting {
+        format!("Counting: {} items, {}", group(p.items_total), size(p.bytes_total))
+    } else if matches!(r.job.kind, OpKind::Copy | OpKind::Move) {
+        format!(
+            "{} of {} · {} of {} items",
+            size(p.bytes_done),
+            size(p.bytes_total),
+            group(p.items_done),
+            group(p.items_total)
+        )
+    } else {
+        format!("{} of {} items", group(p.items_done), group(p.items_total))
+    };
+    f.render_widget(Line::from(text), numbers);
+    let next = if jobs > 1 { " · Tab next operation" } else { "" };
+    let text = format!("Enter continue in background · C cancel{next}");
+    f.render_widget(Line::from(text).style(DIM), hint);
+}
+
+// --- Viewer ---
+
+fn draw_viewer(f: &mut Frame, app: &mut App) {
+    let [header, body, footer] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
+            .areas(f.area());
+    app.view_size = (body.width as usize, body.height as usize);
+    let Some(state) = app.viewer.as_mut() else { return };
+    let v = &mut state.viewer;
+    let rows = v.rows(body.width as usize, body.height as usize);
+
+    let mode = match (v.hex, v.wrap) {
+        (true, _) => "hex",
+        (false, true) => "wrap",
+        (false, false) => "no wrap",
+    };
+    let percent = (v.top() * 100).checked_div(v.size()).unwrap_or(100);
+    let right = format!(" {mode} · {} · {percent}% ", size(v.size()));
+    let room = (header.width as usize).saturating_sub(right.width() + 1);
+    let left = fit(&display(state.path.as_os_str()), room);
+    f.render_widget(Line::from(format!(" {left}{right}")).style(CURSOR), header);
+
+    let left = if v.wrap || v.hex { 0 } else { v.left };
+    let lines = rows.into_iter().map(|row| {
+        let part = |from: usize, to: usize| -> String {
+            row.text.chars().skip(from.max(left)).take(to.saturating_sub(from.max(left))).collect()
+        };
+        match row.highlight {
+            None => Line::from(part(0, usize::MAX)),
+            Some((from, to)) => Line::from(vec![
+                part(0, from).into(),
+                part(from, to).fg(Color::Black).bg(Color::Yellow),
+                part(to, usize::MAX).into(),
+            ]),
+        }
+    });
+    f.render_widget(Text::from_iter(lines), body);
+
+    if let Some(n) = &state.notice {
+        f.render_widget(Line::from(format!(" {n}")).fg(ACCENT), footer);
+    } else {
+        draw_keys(f, &[(2, "Wrap"), (4, "Hex"), (7, "Search"), (10, "Close")], footer);
+    }
+}

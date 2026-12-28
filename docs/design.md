@@ -1,0 +1,98 @@
+# tfm design
+
+tfm (Terminal File Manager) is a two-panel terminal file manager in the spirit of FAR, with a cleaner look.
+It targets macOS first; Windows support comes later.
+
+## Goals for v1
+
+- Two panels, sorting, hidden files, selection, masks, quick find.
+- View, edit, copy, move/rename, make folder, Trash, permanent delete.
+- Copying in the background with progress, cancel, and overwrite/skip/rename prompts.
+- Never lose data silently: nothing is overwritten or permanently deleted without an explicit answer.
+
+Not in v1: mouse, configuration file, plugins, Windows Recycle Bin.
+After v1: extended Git support, file previews, fuzzy search, remote files.
+
+## Structure
+
+| Part | Contents |
+|------|----------|
+| `crates/tfm-core` | Panels, masks, file operations, viewer model. No terminal code. |
+| `crates/tfm-core/src/platform` | The `Platform` trait and one implementation per system. All OS-specific file code is here. |
+| `crates/tfm` | The `tfm` program: ratatui + crossterm drawing, keys, dialogs, running commands. |
+
+Approaches considered: one crate with modules (simpler, but nothing stops UI code leaking into file operations);
+an async runtime (no benefit, since file calls block anyway). Chosen: two crates, and one thread per operation.
+
+## Keys
+
+FAR's F-keys, with typing always going to the command line. Every F-key action also has one direct Ctrl+letter
+shortcut, for when macOS or the terminal takes the F-keys. Ctrl+digit isn't used, because traditional terminals can't
+send it. There is no prefix key: a single `Esc` clears the command line, as in FAR.
+
+| Key | Second shortcut | Action |
+|-----|-----------------|--------|
+| F1 | Ctrl+G | Help |
+| F3 | Ctrl+V | View |
+| F4 | Ctrl+E | Edit in `$EDITOR` |
+| F5 | Ctrl+C | Copy |
+| F6 | Ctrl+X | Move/rename |
+| Shift+F6 | Ctrl+R | Rename in place |
+| F7 | Ctrl+K | Make folder |
+| F8 | Ctrl+D | Move to Trash |
+| Shift+F8 | Ctrl+W | Delete permanently |
+| F9 | Ctrl+L | Sort menu |
+| F10 | Ctrl+Q | Quit |
+| Ctrl+F3…Ctrl+F7 | Ctrl+L, then n/e/m/s/u | Sort by name, extension, modified, size, unsorted |
+| Ins, Shift+↑/↓ | Ctrl+T | Select |
+| Ctrl+A | | Select by mask; Tab in the dialog switches to deselect and invert |
+| Alt+letter | Ctrl+S | Quick find; then Ctrl+S next, Ctrl+P previous |
+| Ctrl+H | | Hidden files |
+
+Also from FAR: Tab, Ctrl+U (swap), Ctrl+O (output), Ctrl+J and Ctrl+F (insert name, full path), Ctrl+Y (clear line).
+Different from FAR: Ctrl+P and Ctrl+N browse the command history, as in the shell. Ctrl+B shows background operations.
+
+There is no reread key. tfm checks the panels every second for added, removed and changed files, and less often when a
+folder is so large or slow that checking takes noticeable time.
+
+Masks use `*` and `?`, are separated by `,` or `;`, and exclude after `|`: `*.rs,*.toml|test*`.
+
+## Commands
+
+There is no live shell. A command leaves the alternate screen, runs as `$SHELL -c` in the active panel's folder
+with the real terminal, and waits for a key. The terminal's normal screen keeps the output, so Ctrl+O only has to
+switch back to it. `cd` is handled by tfm itself, since a child process can't change the panel's folder.
+Shell aliases aren't available, because the shell isn't interactive.
+
+## File operations
+
+Each operation runs on its own thread. The UI reads a shared progress record; questions (conflict, error) go over a
+channel and the worker waits for the reply. A question from a background operation is announced in the status
+line and never takes the keyboard, so a key typed for the command line can't answer it.
+
+- Files are copied to a temporary name in the destination folder and then renamed into place. Cancelling or failing
+  leaves an existing destination file untouched.
+- The final rename refuses to replace a file that appeared in the meantime, unless overwriting was chosen.
+- Folders merge; conflicts are asked per file. A file never replaces a folder, or the reverse.
+- Symbolic links are copied as links and never followed when deleting.
+- Moves use rename, and fall back to copy and delete between volumes. A source is deleted only after its copy
+  is complete.
+- Copying a file onto itself or a folder into itself is refused.
+
+## macOS
+
+- `copyfile(3)` with `COPYFILE_CLONE`: an APFS clone when possible, otherwise a normal copy with progress. Both keep
+  extended attributes, Finder tags, ACLs, and dates.
+- Trash calls `NSFileManager trashItemAtURL:` through `objc2-foundation`; the `trash` crate is unmaintained.
+  If a volume has no Trash, tfm says so and never deletes permanently instead.
+- "Operation not permitted" is explained: a locked file, or missing Full Disk Access with the steps to grant it.
+
+## Windows
+
+The code builds and its tests run on Windows in CI, using the standard library's copy. Trash reports that
+it isn't supported yet.
+
+## Testing
+
+Unit tests in the core against temporary folders, key and drawing tests against ratatui's test backend, and CI on
+macOS and Windows (format, clippy, tests).

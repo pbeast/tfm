@@ -1,0 +1,417 @@
+//! The file viewer's model. It reads only the part of the file that is on screen, so size
+//! doesn't matter.
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
+
+const BLOCK: u64 = 64 * 1024;
+/// Longer lines are broken, so that a file without line ends stays usable.
+const MAX_LINE: u64 = 16 * 1024;
+const TAB: usize = 8;
+pub const HEX_BYTES: u64 = 16;
+
+pub struct Viewer {
+    file: File,
+    size: u64,
+    block: Vec<u8>,
+    block_start: u64,
+    pub hex: bool,
+    pub wrap: bool,
+    /// Offset of the first row on screen.
+    top: u64,
+    /// First column on screen when not wrapping.
+    pub left: usize,
+    /// The last search match: offset and length.
+    pub found: Option<(u64, u64)>,
+}
+
+/// One row on screen.
+pub struct Row {
+    pub offset: u64,
+    pub text: String,
+    /// Character range of the search match in `text`.
+    pub highlight: Option<(usize, usize)>,
+}
+
+impl Viewer {
+    pub fn open(path: &Path) -> io::Result<Viewer> {
+        // Opening a pipe would wait forever.
+        if !path.metadata()?.is_file() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Only files can be viewed."));
+        }
+        let mut file = File::open(path)?;
+        let size = file.seek(SeekFrom::End(0))?;
+        let mut viewer = Viewer {
+            file,
+            size,
+            block: Vec::new(),
+            block_start: 0,
+            hex: false,
+            wrap: true,
+            top: 0,
+            left: 0,
+            found: None,
+        };
+        viewer.load(0)?;
+        viewer.hex = viewer.block.iter().take(8192).any(|&b| b == 0);
+        Ok(viewer)
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn top(&self) -> u64 {
+        self.top
+    }
+
+    fn load(&mut self, offset: u64) -> io::Result<()> {
+        let start = offset / BLOCK * BLOCK;
+        self.file.seek(SeekFrom::Start(start))?;
+        let mut block = Vec::new();
+        // Two blocks, so that rows crossing a boundary don't reload back and forth.
+        (&self.file).take(2 * BLOCK).read_to_end(&mut block)?;
+        self.block = block;
+        self.block_start = start;
+        Ok(())
+    }
+
+    fn byte(&mut self, offset: u64) -> Option<u8> {
+        if offset >= self.size {
+            return None;
+        }
+        let cached = |v: &Self| {
+            let i = offset.checked_sub(v.block_start)?;
+            v.block.get(i as usize).copied()
+        };
+        cached(self).or_else(|| {
+            self.load(offset).ok()?;
+            cached(self)
+        })
+    }
+
+    fn slice(&mut self, start: u64, end: u64) -> Vec<u8> {
+        (start..end).map_while(|o| self.byte(o)).collect()
+    }
+
+    /// Decodes the character at `offset`: the character and its length in bytes.
+    fn char_at(&mut self, offset: u64) -> Option<(char, u64)> {
+        let first = self.byte(offset)?;
+        let len = match first {
+            0..0x80 => return Some((first as char, 1)),
+            0xc2..0xe0 => 2,
+            0xe0..0xf0 => 3,
+            0xf0..0xf5 => 4,
+            _ => return Some(('\u{fffd}', 1)),
+        };
+        let bytes = self.slice(offset, offset + len);
+        match std::str::from_utf8(&bytes).ok().and_then(|s| s.chars().next()) {
+            Some(c) => Some((c, len)),
+            None => Some(('\u{fffd}', 1)),
+        }
+    }
+
+    /// Lays out one text row. Returns its text, the start of the next row, and the highlight.
+    fn text_row(&mut self, start: u64, width: usize) -> (String, u64, Option<(usize, usize)>) {
+        let mut text = String::new();
+        let (mut offset, mut column, mut count) = (start, 0, 0);
+        let mut mark: Option<(usize, usize)> = None;
+        while let Some((c, len)) = self.char_at(offset) {
+            if c == '\n' {
+                offset += 1;
+                break;
+            }
+            let w = match c {
+                '\r' => 0,
+                '\t' => TAB - column % TAB,
+                c if c.is_control() => 1,
+                c => unicode_width(c),
+            };
+            let too_wide = self.wrap && column + w > width && column > 0;
+            if too_wide || offset - start >= MAX_LINE {
+                break;
+            }
+            let before = count;
+            match c {
+                '\r' => {}
+                '\t' => {
+                    text.extend(std::iter::repeat_n(' ', w));
+                    count += w;
+                }
+                c => {
+                    text.push(if c.is_control() { '\u{b7}' } else { c });
+                    count += 1;
+                }
+            }
+            if let Some((f, n)) = self.found
+                && offset < f + n
+                && offset + len > f
+            {
+                mark = Some((mark.map_or(before, |m| m.0), count));
+            }
+            column += w;
+            offset += len;
+        }
+        (text, offset, mark)
+    }
+
+    fn hex_row(&mut self, start: u64) -> Row {
+        let bytes = self.slice(start, start + HEX_BYTES);
+        let mut text = format!("{start:010X}  ");
+        for i in 0..HEX_BYTES as usize {
+            match bytes.get(i) {
+                Some(b) => text.push_str(&format!("{b:02X} ")),
+                None => text.push_str("   "),
+            }
+            if i == 7 {
+                text.push(' ');
+            }
+        }
+        text.push(' ');
+        text.extend(bytes.iter().map(|&b| match b {
+            0x20..0x7f => b as char,
+            _ => '\u{b7}',
+        }));
+        let highlight = self.found.and_then(|(f, n)| {
+            let from = f.max(start);
+            let to = (f + n).min(start + HEX_BYTES);
+            let column = |i: u64| 12 + i as usize * 3 + usize::from(i > 7);
+            (from < to).then(|| (column(from - start), column(to - start - 1) + 2))
+        });
+        Row { offset: start, text, highlight }
+    }
+
+    pub fn rows(&mut self, width: usize, height: usize) -> Vec<Row> {
+        let mut rows = Vec::new();
+        let mut offset = self.top;
+        while rows.len() < height && offset < self.size {
+            if self.hex {
+                rows.push(self.hex_row(offset));
+                offset += HEX_BYTES;
+            } else {
+                let (text, next, highlight) = self.text_row(offset, width);
+                rows.push(Row { offset, text, highlight });
+                offset = next.max(offset + 1);
+            }
+        }
+        rows
+    }
+
+    /// Start of the line containing `offset`, looking back at most [`MAX_LINE`].
+    fn line_start(&mut self, offset: u64) -> u64 {
+        let limit = offset.saturating_sub(MAX_LINE);
+        let mut o = offset;
+        while o > limit {
+            if self.byte(o - 1) == Some(b'\n') {
+                return o;
+            }
+            o -= 1;
+        }
+        // In the middle of a very long line: don't start inside a character.
+        while o < offset && self.byte(o).is_some_and(|b| b & 0xc0 == 0x80) {
+            o += 1;
+        }
+        o
+    }
+
+    fn previous_row(&mut self, offset: u64, width: usize) -> u64 {
+        if offset == 0 {
+            return 0;
+        }
+        let mut row = self.line_start(offset - 1);
+        loop {
+            let next = self.text_row(row, width).1.max(row + 1);
+            if next >= offset {
+                return row;
+            }
+            row = next;
+        }
+    }
+
+    pub fn scroll(&mut self, rows: isize, width: usize, height: usize) {
+        if self.hex {
+            let delta = rows as i64 * HEX_BYTES as i64;
+            self.top = self.top.saturating_add_signed(delta).min(self.last_top(width, height));
+            return;
+        }
+        for _ in 0..rows.unsigned_abs() {
+            if rows < 0 {
+                self.top = self.previous_row(self.top, width);
+            } else {
+                if self.top >= self.last_top(width, height) {
+                    break;
+                }
+                self.top = self.text_row(self.top, width).1;
+            }
+        }
+    }
+
+    /// The top offset that shows the end of the file at the bottom of the screen.
+    fn last_top(&mut self, width: usize, height: usize) -> u64 {
+        if self.hex {
+            let rows = self.size.div_ceil(HEX_BYTES);
+            return rows.saturating_sub(height as u64) * HEX_BYTES;
+        }
+        let mut top = self.size;
+        for _ in 0..height {
+            top = self.previous_row(top, width);
+        }
+        top
+    }
+
+    pub fn to_start(&mut self) {
+        self.top = 0;
+        self.left = 0;
+    }
+
+    pub fn to_end(&mut self, width: usize, height: usize) {
+        self.top = self.last_top(width, height);
+    }
+
+    pub fn toggle_hex(&mut self) {
+        self.hex = !self.hex;
+        self.left = 0;
+        self.realign();
+    }
+
+    pub fn toggle_wrap(&mut self) {
+        self.wrap = !self.wrap;
+        self.left = 0;
+        self.realign();
+    }
+
+    fn realign(&mut self) {
+        self.top =
+            if self.hex { self.top / HEX_BYTES * HEX_BYTES } else { self.line_start(self.top) };
+    }
+
+    /// Finds text after the last match, or from the top of the screen, ignoring ASCII case.
+    /// `keep_going` is called between blocks with the current offset; returning false stops.
+    pub fn search(
+        &mut self,
+        text: &str,
+        width: usize,
+        mut keep_going: impl FnMut(u64) -> bool,
+    ) -> io::Result<bool> {
+        let needle = text.as_bytes().to_ascii_lowercase();
+        if needle.is_empty() {
+            return Ok(false);
+        }
+        const CHUNK: usize = 4 * 1024 * 1024;
+        let mut start = self.found.map_or(self.top, |(f, _)| f + 1);
+        let mut buffer = Vec::new();
+        loop {
+            self.file.seek(SeekFrom::Start(start))?;
+            buffer.clear();
+            (&self.file).take((CHUNK + needle.len()) as u64).read_to_end(&mut buffer)?;
+            buffer.make_ascii_lowercase();
+            let first = needle[0];
+            let hit =
+                buffer.windows(needle.len()).position(|w| w[0] == first && w == needle.as_slice());
+            if let Some(i) = hit {
+                let offset = start + i as u64;
+                self.found = Some((offset, needle.len() as u64));
+                self.top = if self.hex {
+                    offset / HEX_BYTES * HEX_BYTES
+                } else {
+                    // The row containing the match, not just its line.
+                    self.previous_row(offset + 1, width)
+                };
+                return Ok(true);
+            }
+            if buffer.len() < CHUNK + needle.len() || !keep_going(start) {
+                return Ok(false);
+            }
+            start += CHUNK as u64;
+        }
+    }
+}
+
+/// A rough column width: wide East Asian characters and emoji take two columns.
+fn unicode_width(c: char) -> usize {
+    match c as u32 {
+        0x300..=0x36f | 0x200b..=0x200f | 0xfe00..=0xfe0f => 0,
+        0x1100..=0x115f
+        | 0x2e80..=0xa4cf
+        | 0xac00..=0xd7a3
+        | 0xf900..=0xfaff
+        | 0xfe30..=0xfe6f
+        | 0xff00..=0xff60
+        | 0xffe0..=0xffe6
+        | 0x1f300..=0x1faff
+        | 0x20000..=0x3fffd => 2,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(data: &[u8]) -> (tempfile::TempDir, Viewer) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        std::fs::write(&path, data).unwrap();
+        let v = Viewer::open(&path).unwrap();
+        (dir, v)
+    }
+
+    fn texts(v: &mut Viewer, w: usize, h: usize) -> Vec<String> {
+        v.rows(w, h).into_iter().map(|r| r.text).collect()
+    }
+
+    #[test]
+    fn wraps_and_scrolls_both_ways() {
+        let (_d, mut v) = view(b"abcdefgh\n\nxy\n");
+        assert_eq!(texts(&mut v, 3, 9), ["abc", "def", "gh", "", "xy"]);
+        v.scroll(3, 3, 2);
+        assert_eq!(texts(&mut v, 3, 2), ["", "xy"]);
+        v.scroll(5, 3, 2); // already at the end
+        assert_eq!(texts(&mut v, 3, 2), ["", "xy"]);
+        v.scroll(-1, 3, 2);
+        assert_eq!(texts(&mut v, 3, 2), ["gh", ""]);
+        v.scroll(-9, 3, 2);
+        assert_eq!(v.top(), 0);
+    }
+
+    #[test]
+    fn exact_width_lines_have_no_empty_row() {
+        let (_d, mut v) = view(b"abc\ndef\n");
+        assert_eq!(texts(&mut v, 3, 9), ["abc", "def"]);
+    }
+
+    #[test]
+    fn invalid_and_control_bytes_are_harmless() {
+        let (_d, mut v) = view(b"a\x1b[2J\xffb\tc\r\n");
+        assert_eq!(texts(&mut v, 80, 1), ["a\u{b7}[2J\u{fffd}b c"]);
+    }
+
+    #[test]
+    fn binary_opens_as_hex() {
+        let (_d, mut v) = view(b"\0AB");
+        assert!(v.hex);
+        assert!(texts(&mut v, 80, 1)[0].starts_with("0000000000  00 41 42 "));
+        assert!(texts(&mut v, 80, 1)[0].ends_with("\u{b7}AB"));
+    }
+
+    #[test]
+    fn search_finds_next_and_highlights() {
+        let (_d, mut v) = view(b"one Two\nthree two\n");
+        assert!(v.search("two", 80, |_| true).unwrap());
+        assert_eq!(v.found, Some((4, 3)));
+        assert_eq!(v.rows(80, 1)[0].highlight, Some((4, 7)));
+        assert!(v.search("two", 80, |_| true).unwrap());
+        assert_eq!(v.top(), 8);
+        assert!(!v.search("two", 80, |_| true).unwrap());
+    }
+
+    #[test]
+    fn huge_line_terminates() {
+        let (_d, mut v) = view(&vec![b'x'; 200_000]);
+        v.wrap = false;
+        v.to_end(80, 10);
+        v.scroll(-20, 80, 10);
+        assert!(!v.rows(80, 10).is_empty());
+    }
+}

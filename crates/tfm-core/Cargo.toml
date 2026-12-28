@@ -1,0 +1,19 @@
+[package]
+name = "tfm-core"
+description = "Panels, file operations and platform code of tfm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+unicode-normalization = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = "0.3"
+
+[dev-dependencies]
+tempfile = "3"

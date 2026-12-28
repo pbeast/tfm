@@ -1,0 +1,132 @@
+//! The one interface to operating-system specific behaviour.
+
+use std::ffi::OsStr;
+use std::fs::Metadata;
+use std::io;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(not(target_os = "macos"))]
+mod other;
+
+/// Receives the bytes copied so far in the current file; returns false to cancel.
+pub type CopyProgress<'a> = dyn FnMut(u64) -> bool + 'a;
+
+pub trait Platform: Send + Sync {
+    /// Copies a regular file or a symbolic link (as a link) with its metadata. `dst` must not exist.
+    fn copy_file(&self, src: &Path, dst: &Path, progress: &mut CopyProgress) -> io::Result<()>;
+
+    /// Copies permissions, dates and extended attributes of a folder.
+    fn copy_dir_metadata(&self, src: &Path, dst: &Path) -> io::Result<()>;
+
+    /// Renames within a volume. Without `replace`, fails with `AlreadyExists` if `dst` exists.
+    fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()>;
+
+    /// Renames a finished temporary copy into place. Unlike [`Platform::rename`], this has to
+    /// work for a copy that inherited a "locked" flag from its source.
+    fn publish(&self, tmp: &Path, dst: &Path, replace: bool) -> io::Result<()> {
+        self.rename(tmp, dst, replace)
+    }
+
+    /// Removes an unfinished temporary copy, ignoring errors.
+    fn discard(&self, tmp: &Path) {
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    /// Moves an item to the Trash. Never deletes permanently.
+    fn trash(&self, path: &Path) -> io::Result<()>;
+
+    fn is_hidden(&self, name: &OsStr, meta: &Metadata) -> bool;
+
+    /// Whether two paths are the same file on disk (not following links).
+    fn same_file(&self, a: &Path, b: &Path) -> bool;
+
+    /// Whether Enter should run the file rather than open it.
+    fn is_program(&self, path: &Path) -> bool;
+
+    /// Describes an error for the user, with what to do about it where that is known.
+    fn explain_error(&self, path: &Path, error: &io::Error) -> String;
+
+    /// Runs a command line in the user's shell.
+    fn shell_command(&self, command: &str) -> Command;
+
+    /// Opens a file in the user's editor.
+    fn editor_command(&self, file: &Path) -> Command;
+
+    /// Opens a file in its default application.
+    fn open_command(&self, file: &Path) -> Command;
+
+    /// Quotes a name for the command line if it needs it.
+    fn quote(&self, name: &str) -> String;
+}
+
+/// The implementation for the system tfm was built for.
+pub fn native() -> Arc<dyn Platform> {
+    #[cfg(target_os = "macos")]
+    return Arc::new(macos::MacOs);
+    #[cfg(not(target_os = "macos"))]
+    return Arc::new(other::Other);
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    pub fn same_file(a: &Path, b: &Path) -> bool {
+        match (a.symlink_metadata(), b.symlink_metadata()) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+
+    pub fn is_program(path: &Path) -> bool {
+        use std::io::Read;
+        let Ok(meta) = path.metadata() else {
+            return false;
+        };
+        if !meta.is_file() || meta.mode() & 0o111 == 0 {
+            return false;
+        }
+        // Some volumes mark every file executable, so look at the contents as well.
+        let mut magic = [0u8; 4];
+        let read = std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut magic));
+        read.is_ok()
+            && (magic.starts_with(b"#!")
+                || magic == *b"\x7fELF"
+                || matches!(
+                    u32::from_be_bytes(magic),
+                    0xcafe_babe | 0xcffa_edfe | 0xcefa_edfe | 0xfeed_face | 0xfeed_facf
+                ))
+    }
+
+    pub fn shell_command(command: &str) -> Command {
+        let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+        let mut c = Command::new(shell);
+        c.arg("-c").arg(command);
+        c
+    }
+
+    pub fn editor_command(file: &Path) -> Command {
+        let editor = std::env::var("EDITOR")
+            .ok()
+            .filter(|e| !e.trim().is_empty())
+            .unwrap_or_else(|| "vi".into());
+        // $EDITOR may contain arguments ("code -w"), so the shell has to split it.
+        let mut c = Command::new("/bin/sh");
+        c.arg("-c").arg(format!("{editor} \"$1\"")).arg("tfm").arg(file);
+        c
+    }
+
+    pub fn quote(name: &str) -> String {
+        let plain = |c: char| c.is_alphanumeric() || "_-./,+@%".contains(c);
+        if !name.is_empty() && name.chars().all(plain) {
+            name.into()
+        } else {
+            format!("'{}'", name.replace('\'', r"'\''"))
+        }
+    }
+}

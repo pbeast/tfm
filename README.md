@@ -1,0 +1,16 @@
+# tfm
+
+Terminal File Manager: a two-panel file manager for macOS in the spirit of FAR.
+
+```
+cargo install --path crates/tfm
+tfm [LEFT FOLDER] [RIGHT FOLDER]
+```
+
+Press **F1** (or **Ctrl+G**) for the keys. Every F-key action also has a Ctrl+letter shortcut, such as Ctrl+C for
+copy (F5).
+
+If folders such as Desktop, Documents or the Trash can't be read, give your terminal app Full Disk Access in
+System Settings > Privacy & Security.
+
+See [docs/design.md](docs/design.md) for the design. Windows builds, but isn't supported yet.

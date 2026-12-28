@@ -1,0 +1,184 @@
+//! tfm: a two-panel terminal file manager in the spirit of FAR.
+
+mod app;
+mod dialog;
+mod draw;
+mod format;
+mod input;
+
+use app::{App, Effect};
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::cursor::Show;
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use std::io::{self, Write, stdout};
+use std::path::PathBuf;
+use std::process::{Command, ExitCode};
+use std::time::Duration;
+
+const USAGE: &str = "Usage: tfm [LEFT FOLDER] [RIGHT FOLDER]";
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.first().and_then(|a| a.to_str()) {
+        Some("-h" | "--help") => {
+            println!("{USAGE}\n\nPress F1 or Ctrl+G in tfm for the keys.");
+            return ExitCode::SUCCESS;
+        }
+        Some("-V" | "--version") => {
+            println!("tfm {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+        _ if args.len() > 2 => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        _ => {}
+    }
+    match start(args.into_iter().map(PathBuf::from).collect()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("tfm: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn start(args: Vec<PathBuf>) -> io::Result<()> {
+    let platform = tfm_core::platform::native();
+    let cwd = std::env::current_dir()?;
+    let folder = |i: usize| match args.get(i) {
+        Some(p) => std::path::absolute(p),
+        None => Ok(cwd.clone()),
+    };
+    let (left, right) = (folder(0)?, folder(1)?);
+    let mut app = App::new(platform.clone(), &left, &right).map_err(|e| {
+        let paths = format!("{} or {}", left.display(), right.display());
+        io::Error::other(format!("can't open {paths}: {}", platform.explain_error(&left, &e)))
+    })?;
+
+    ignore_interrupts();
+    // Also restores the terminal if tfm panics.
+    let mut terminal = ratatui::try_init()?;
+    let result =
+        execute!(stdout(), EnableBracketedPaste).and_then(|()| run(&mut terminal, &mut app));
+    let _ = execute!(stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    if !app.jobs.is_empty() {
+        println!("Cancelling running operations…");
+    }
+    result
+}
+
+/// Ctrl+C during a command should end the command, not tfm. The signal goes to both, so tfm
+/// needs a handler that does nothing. Ignoring the signal instead would be inherited by the command.
+fn ignore_interrupts() {
+    #[cfg(unix)]
+    {
+        extern "C" fn nothing(_: libc::c_int) {}
+        let handler = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        // SAFETY: the handler does nothing, so it is safe to run at any point.
+        unsafe {
+            libc::signal(libc::SIGINT, handler);
+            libc::signal(libc::SIGQUIT, handler);
+        }
+    }
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+    loop {
+        app.tick();
+        terminal.draw(|f| draw::draw(f, app))?;
+        let wait = if app.jobs.is_empty() { 500 } else { 100 };
+        if !event::poll(Duration::from_millis(wait))? {
+            continue;
+        }
+        let effect = match event::read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
+            Event::Paste(text) => {
+                app.paste(&text);
+                None
+            }
+            _ => None,
+        };
+        match effect {
+            None => {}
+            Some(Effect::Quit) => return Ok(()),
+            Some(Effect::ShowOutput) => on_normal_screen(terminal, || {
+                enable_raw_mode()?;
+                wait_for_key()
+            })?,
+            Some(Effect::Run { title, command }) => {
+                let folder = app.panel().path().display().to_string();
+                on_normal_screen(terminal, || run_command(&folder, &title, command))?;
+                app.reload();
+            }
+            Some(Effect::Edit(mut command)) => {
+                let mut result = None;
+                on_normal_screen(terminal, || {
+                    print!("Waiting for the editor to close…");
+                    stdout().flush()?;
+                    result = Some(command.status());
+                    print!("\r\x1b[2K");
+                    stdout().flush()
+                })?;
+                app.reload();
+                match result {
+                    Some(Ok(s)) if !s.success() => {
+                        app.notice = Some(format!("The editor ended with an error ({s})"));
+                    }
+                    Some(Err(e)) => app.notice = Some(format!("Can't start the editor: {e}")),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Leaves tfm's screen for the terminal's normal one, runs `f`, and comes back.
+fn on_normal_screen(
+    terminal: &mut DefaultTerminal,
+    f: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen, Show)?;
+    disable_raw_mode()?;
+    let result = f();
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    terminal.clear()?;
+    result
+}
+
+fn run_command(folder: &str, title: &str, mut command: Command) -> io::Result<()> {
+    println!("{folder}> {title}");
+    let outcome = match command.status() {
+        Ok(s) if s.success() => "Done".to_string(),
+        Ok(s) => format!("Ended with {s}"),
+        Err(e) => format!("Can't run: {e}"),
+    };
+    print!("\n\x1b[7m {outcome} · press any key \x1b[0m");
+    stdout().flush()?;
+    enable_raw_mode()?;
+    // Keys typed while the command ran were meant for the command.
+    while event::poll(Duration::ZERO)? {
+        event::read()?;
+    }
+    wait_for_key()?;
+    print!("\r\x1b[2K");
+    stdout().flush()
+}
+
+fn wait_for_key() -> io::Result<()> {
+    loop {
+        if let Event::Key(k) = event::read()?
+            && k.kind == KeyEventKind::Press
+        {
+            return Ok(());
+        }
+    }
+}
