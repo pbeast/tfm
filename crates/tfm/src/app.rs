@@ -264,6 +264,9 @@ impl App {
 
     /// How long to wait for a key before looking for news again.
     pub fn refresh_interval(&self) -> Duration {
+        if self.viewer.as_ref().is_some_and(|v| v.viewer.is_highlighting()) {
+            return Duration::from_millis(50);
+        }
         let preview = self.preview.as_ref().and_then(|v| v.preview.as_ref());
         Duration::from_millis(match preview {
             Some(p) if !p.is_done() => 50,

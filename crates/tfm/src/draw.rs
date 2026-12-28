@@ -11,10 +11,12 @@ use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
+use tfm_core::highlight;
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::OpKind;
 use tfm_core::panel::{Entry, Kind, SortKey, display};
 use tfm_core::preview::{Content, FolderInfo, MAX_BYTES, Piece, Preview};
+use tfm_core::viewer::Row;
 use unicode_width::UnicodeWidthStr;
 
 const ACCENT: Color = Color::Cyan;
@@ -355,21 +357,23 @@ fn draw_preview(f: &mut Frame, view: &mut PreviewView, images: &Images, area: Re
     }
 }
 
-fn preview_line(pieces: &[Piece]) -> Line<'static> {
-    Line::from_iter(pieces.iter().map(|p| {
-        let mut style = Style::new();
-        style.fg = p.colour.map(Color::Indexed);
-        for (on, modifier) in [
-            (p.bold, Modifier::BOLD),
-            (p.italic, Modifier::ITALIC),
-            (p.underline, Modifier::UNDERLINED),
-        ] {
-            if on {
-                style = style.add_modifier(modifier);
-            }
+fn syntax_style(s: highlight::Style) -> Style {
+    let mut style = Style::new();
+    style.fg = s.colour.map(Color::Indexed);
+    for (on, modifier) in [
+        (s.bold, Modifier::BOLD),
+        (s.italic, Modifier::ITALIC),
+        (s.underline, Modifier::UNDERLINED),
+    ] {
+        if on {
+            style = style.add_modifier(modifier);
         }
-        Span::styled(p.text.clone(), style)
-    }))
+    }
+    style
+}
+
+fn preview_line(pieces: &[Piece]) -> Line<'static> {
+    Line::from_iter(pieces.iter().map(|p| Span::styled(p.text.clone(), syntax_style(p.style))))
 }
 
 /// The first line to show so that the last ones fill the area.
@@ -685,6 +689,29 @@ fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) -> Vec<(Rect, KeyEv
 
 // --- Viewer ---
 
+/// A row from column `left` on: the search match, and the syntax highlighting elsewhere.
+fn viewer_line(row: &Row, left: usize) -> Line<'static> {
+    let found = Style::new().fg(Color::Black).bg(Color::Yellow);
+    let mut spans: Vec<Span> = Vec::new();
+    let mut styles = row.styles.iter().peekable();
+    let mut syntax = Style::new();
+    for (i, c) in row.text.chars().enumerate() {
+        while let Some((_, s)) = styles.next_if(|(from, _)| *from <= i) {
+            syntax = syntax_style(*s);
+        }
+        if i < left {
+            continue;
+        }
+        let in_match = row.highlight.is_some_and(|(from, to)| (from..to).contains(&i));
+        let style = if in_match { found } else { syntax };
+        match spans.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push(c),
+            _ => spans.push(Span::styled(c.to_string(), style)),
+        }
+    }
+    Line::from(spans)
+}
+
 fn draw_viewer(f: &mut Frame, app: &mut App) {
     let [header, body, footer] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
@@ -707,19 +734,7 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
     f.render_widget(Line::from(format!(" {left}{right}")).style(CURSOR), header);
 
     let left = if v.wrap || v.hex { 0 } else { v.left };
-    let lines = rows.into_iter().map(|row| {
-        let part = |from: usize, to: usize| -> String {
-            row.text.chars().skip(from.max(left)).take(to.saturating_sub(from.max(left))).collect()
-        };
-        match row.highlight {
-            None => Line::from(part(0, usize::MAX)),
-            Some((from, to)) => Line::from(vec![
-                part(0, from).into(),
-                part(from, to).fg(Color::Black).bg(Color::Yellow),
-                part(to, usize::MAX).into(),
-            ]),
-        }
-    });
+    let lines = rows.into_iter().map(|row| viewer_line(&row, left));
     f.render_widget(Text::from_iter(lines), body);
 
     if let Some(n) = &state.notice {

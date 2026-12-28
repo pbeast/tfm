@@ -728,3 +728,30 @@ fn terminals_without_images_get_a_description() {
     let screen = t.preview();
     assert!(screen.contains("PNG, 20 × 10") && screen.contains("can't show images"), "{screen}");
 }
+
+#[test]
+fn viewer_shows_syntax_and_search_matches() {
+    use ratatui::style::Color;
+    let mut t = Test::new();
+    fs::write(t.path("left/two.rs"), "fn two() { return 22; }\n").unwrap();
+    t.on("two.rs");
+    t.press(KeyCode::F(3));
+    while t.app.viewer.as_ref().unwrap().viewer.is_highlighting() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let colours = |t: &mut Test| {
+        let mut terminal = Terminal::new(TestBackend::new(60, 6)).unwrap();
+        terminal.draw(|f| crate::draw::draw(f, &mut t.app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        // "fn", "return" and the space between "{" and "return".
+        [0, 11, 10].map(|x| (buffer[(x, 1)].fg, buffer[(x, 1)].bg))
+    };
+    let [keyword, ret, space] = colours(&mut t);
+    assert!(matches!(keyword.0, Color::Indexed(_)) && matches!(ret.0, Color::Indexed(_)));
+    assert_eq!(space.0, Color::Reset);
+    // A match is marked over the syntax colours.
+    t.press(KeyCode::F(7));
+    t.text("return");
+    t.press(KeyCode::Enter);
+    assert_eq!(colours(&mut t), [keyword, (Color::Black, Color::Yellow), space]);
+}

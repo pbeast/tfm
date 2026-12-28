@@ -1,6 +1,7 @@
 //! The file viewer's model. It reads only the part of the file that is on screen, so size
 //! doesn't matter.
 
+use crate::highlight::{Found, Highlights, Style};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -24,6 +25,8 @@ pub struct Viewer {
     pub left: usize,
     /// The last search match: offset and length.
     pub found: Option<(u64, u64)>,
+    /// `None` for files that aren't text.
+    highlights: Option<Highlights>,
 }
 
 /// One row on screen.
@@ -32,6 +35,8 @@ pub struct Row {
     pub text: String,
     /// Character range of the search match in `text`.
     pub highlight: Option<(usize, usize)>,
+    /// Where each style of the syntax highlighting starts, as a character position.
+    pub styles: Vec<(usize, Style)>,
 }
 
 impl Viewer {
@@ -52,14 +57,21 @@ impl Viewer {
             top: 0,
             left: 0,
             found: None,
+            highlights: None,
         };
         viewer.load(0)?;
         viewer.hex = viewer.block.iter().take(8192).any(|&b| b == 0);
+        viewer.highlights = (!viewer.hex).then(|| Highlights::start(path.to_path_buf()));
         Ok(viewer)
     }
 
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// Whether more colours may appear.
+    pub fn is_highlighting(&self) -> bool {
+        self.highlights.as_ref().is_some_and(|h| !h.is_done())
     }
 
     pub fn top(&self) -> u64 {
@@ -122,12 +134,7 @@ impl Viewer {
                 offset += 1;
                 break;
             }
-            let w = match c {
-                '\r' => 0,
-                '\t' => TAB - column % TAB,
-                c if c.is_control() => 1,
-                c => unicode_width(c),
-            };
+            let w = char_width(c, column);
             let too_wide = self.wrap && column + w > width && column > 0;
             if too_wide || offset - start >= MAX_LINE {
                 break;
@@ -179,10 +186,37 @@ impl Viewer {
             let column = |i: u64| 12 + i as usize * 3 + usize::from(i > 7);
             (from < to).then(|| (column(from - start), column(to - start - 1) + 2))
         });
-        Row { offset: start, text, highlight }
+        Row { offset: start, text, highlight, styles: Vec::new() }
+    }
+
+    /// The styles of a text row from `start` to `end`.
+    fn styles(&mut self, start: u64, end: u64, found: &Found) -> Vec<(usize, Style)> {
+        let mut styles = Vec::new();
+        let (mut offset, mut column, mut count) = (start, 0, 0);
+        let (mut last, mut hint) = (Style::default(), 0);
+        while offset < end
+            && let Some((c, len)) = self.char_at(offset)
+        {
+            let style = found.style_at(offset, &mut hint);
+            if style != last {
+                styles.push((count, style));
+                last = style;
+            }
+            let w = char_width(c, column);
+            count += match c {
+                '\r' | '\n' => 0,
+                '\t' => w,
+                _ => 1,
+            };
+            column += w;
+            offset += len;
+        }
+        styles
     }
 
     pub fn rows(&mut self, width: usize, height: usize) -> Vec<Row> {
+        let highlights = self.highlights.take();
+        let found = highlights.as_ref().map(Highlights::found);
         let mut rows = Vec::new();
         let mut offset = self.top;
         while rows.len() < height && offset < self.size {
@@ -191,10 +225,13 @@ impl Viewer {
                 offset += HEX_BYTES;
             } else {
                 let (text, next, highlight) = self.text_row(offset, width);
-                rows.push(Row { offset, text, highlight });
+                let styles = found.as_ref().map(|f| self.styles(offset, next, f));
+                rows.push(Row { offset, text, highlight, styles: styles.unwrap_or_default() });
                 offset = next.max(offset + 1);
             }
         }
+        drop(found);
+        self.highlights = highlights;
         rows
     }
 
@@ -328,6 +365,15 @@ impl Viewer {
     }
 }
 
+fn char_width(c: char, column: usize) -> usize {
+    match c {
+        '\r' => 0,
+        '\t' => TAB - column % TAB,
+        c if c.is_control() => 1,
+        c => unicode_width(c),
+    }
+}
+
 /// A rough column width: wide East Asian characters and emoji take two columns.
 fn unicode_width(c: char) -> usize {
     match c as u32 {
@@ -413,5 +459,63 @@ mod tests {
         v.to_end(80, 10);
         v.scroll(-20, 80, 10);
         assert!(!v.rows(80, 10).is_empty());
+    }
+
+    /// Rows as pieces of text with their colours, once highlighting is complete.
+    fn coloured(v: &mut Viewer, width: usize) -> Vec<Vec<(String, Option<u8>)>> {
+        let start = std::time::Instant::now();
+        while v.is_highlighting() {
+            assert!(start.elapsed().as_secs() < 20, "highlighting hangs");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let rows = v.rows(width, 10).into_iter().map(|r| {
+            let chars: Vec<char> = r.text.chars().collect();
+            let mut pieces = Vec::new();
+            for (i, &(from, style)) in r.styles.iter().enumerate() {
+                let to = r.styles.get(i + 1).map_or(chars.len(), |s| s.0);
+                pieces.push((chars[from..to].iter().collect(), style.colour));
+            }
+            pieces
+        });
+        rows.collect()
+    }
+
+    fn colour_of(row: &[(String, Option<u8>)], text: &str) -> Option<u8> {
+        row.iter().find(|(t, _)| t.contains(text)).unwrap_or_else(|| panic!("{text}: {row:?}")).1
+    }
+
+    #[test]
+    fn highlights_syntax_at_the_right_places() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        // A byte order mark, a tab, wide characters, a line that isn't UTF-8, and a comment over
+        // several lines.
+        let mut text = "\u{feff}\tlet a = \"日本\"; // é\n".as_bytes().to_vec();
+        text.extend(b"x \xff\n/* one\ntwo */ fn f() {}\n");
+        std::fs::write(&path, text).unwrap();
+        let mut v = Viewer::open(&path).unwrap();
+        let rows = coloured(&mut v, 80);
+        let (string, comment) = (colour_of(&rows[0], "日本"), colour_of(&rows[0], "// é"));
+        assert!(string.is_some() && comment.is_some(), "{rows:?}");
+        assert!(!rows[0].iter().any(|(t, c)| t.trim() == "a" && c.is_some()));
+        assert_eq!(colour_of(&rows[2], "/* one"), comment);
+        assert_eq!(colour_of(&rows[3], "two */"), comment);
+        assert!(colour_of(&rows[3], "fn").is_some_and(|c| Some(c) != comment));
+        // The same when a row starts in the middle of a line.
+        v.scroll(2, 80, 1);
+        v.wrap = true;
+        let rows = coloured(&mut v, 4);
+        assert_eq!(colour_of(&rows[1], "ne"), comment, "{rows:?}");
+    }
+
+    #[test]
+    fn plain_text_and_binary_files_have_no_colours() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in [("a.txt", "fn a() {}\n"), ("a.rs", "fn a() {}\0\n")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            let mut v = Viewer::open(&path).unwrap();
+            assert!(coloured(&mut v, 80).iter().all(Vec::is_empty), "{name}");
+        }
     }
 }

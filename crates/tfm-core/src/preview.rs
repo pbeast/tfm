@@ -1,6 +1,7 @@
 //! Previews of files and folders, prepared on a thread of their own so that a slow disk or a
 //! huge folder never holds up the user.
 
+use crate::highlight::{Highlighter, Style};
 use crate::platform::Platform;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader};
@@ -8,13 +9,9 @@ use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Theme};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
-use two_face::theme::EmbeddedThemeName;
 
 /// Only the start of a file is previewed; the viewer shows the rest.
 pub const MAX_BYTES: u64 = 256 * 1024;
@@ -29,22 +26,13 @@ const MAX_PIXELS: u32 = 1600;
 /// Decoding a photo can take hundreds of megabytes for a moment, so do one at a time.
 static DECODING: Mutex<()> = Mutex::new(());
 
-static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
-/// Uses the terminal's own colours, so it fits light and dark ones.
-static THEME: LazyLock<Theme> =
-    LazyLock::new(|| two_face::theme::extra().get(EmbeddedThemeName::Ansi).clone());
-
 pub type Picture = DynamicImage;
 
 /// A piece of text in one style.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Piece {
     pub text: String,
-    /// A colour of the terminal's palette; `None` is its normal text colour.
-    pub colour: Option<u8>,
-    pub bold: bool,
-    pub italic: bool,
-    pub underline: bool,
+    pub style: Style,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -249,29 +237,20 @@ impl Worker {
         }
         let text = String::from_utf8_lossy(&bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        let syntax = syntax_for(path, text);
-        let language = syntax.name.clone();
-        let plain = || text.split_inclusive('\n').map(|l| clean([(l, plain_piece())])).collect();
-        if syntax.name == SYNTAXES.find_syntax_plain_text().name {
+        let mut highlighter = Highlighter::new(path, text.lines().next().unwrap_or_default());
+        let language = highlighter.language().to_string();
+        let plain = || text.split_inclusive('\n').map(|l| clean([(Style::default(), l)])).collect();
+        if highlighter.is_plain() {
             return Ok(Content::Text { lines: plain(), language, cut });
         }
         // Highlighting takes a moment, so show the text first.
         self.show(Content::Text { lines: plain(), language: language.clone(), cut });
-        let mut highlighter = HighlightLines::new(syntax, &THEME);
         let mut lines = Vec::new();
         for line in text.split_inclusive('\n') {
             if self.shared.cancelled() {
                 return Ok(Content::Loading);
             }
-            // Very long lines are usually generated, and slow to highlight.
-            let parts = match line.len() {
-                0..=MAX_LINE => highlighter.highlight_line(line, &SYNTAXES).ok(),
-                _ => None,
-            };
-            lines.push(match parts {
-                Some(parts) => clean(parts.into_iter().map(|(style, text)| (text, piece(style)))),
-                None => clean([(line, plain_piece())]),
-            });
+            lines.push(clean(highlighter.line(line)));
         }
         Ok(Content::Text { lines, language, cut })
     }
@@ -337,37 +316,12 @@ fn same_volume(_: &Metadata, _: &Metadata) -> bool {
     true
 }
 
-fn syntax_for(path: &Path, text: &str) -> &'static SyntaxReference {
-    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
-    // The whole name first, for files such as "Makefile".
-    SYNTAXES
-        .find_syntax_by_extension(&part(path.file_name()))
-        .or_else(|| SYNTAXES.find_syntax_by_extension(&part(path.extension())))
-        .or_else(|| SYNTAXES.find_syntax_by_first_line(text.lines().next().unwrap_or_default()))
-        .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text())
-}
-
-fn plain_piece() -> Piece {
-    Piece { text: String::new(), colour: None, bold: false, italic: false, underline: false }
-}
-
-fn piece(style: syntect::highlighting::Style) -> Piece {
-    let has = |f| style.font_style.contains(f);
-    Piece {
-        text: String::new(),
-        // In this theme an alpha of 0 means that "red" is the number of a palette colour.
-        colour: (style.foreground.a == 0).then_some(style.foreground.r),
-        bold: has(FontStyle::BOLD),
-        italic: has(FontStyle::ITALIC),
-        underline: has(FontStyle::UNDERLINE),
-    }
-}
-
 /// Makes a line safe to draw: no line end, no tabs, no control characters, not too long.
-fn clean<'a>(parts: impl IntoIterator<Item = (&'a str, Piece)>) -> Vec<Piece> {
+fn clean<'a>(parts: impl IntoIterator<Item = (Style, &'a str)>) -> Vec<Piece> {
     let mut column = 0;
     let mut line = Vec::new();
-    for (text, mut piece) in parts {
+    for (style, text) in parts {
+        let mut piece = Piece { text: String::new(), style };
         for c in text.trim_end_matches(['\r', '\n']).chars() {
             if column >= MAX_LINE {
                 piece.text.push('…');
@@ -430,7 +384,10 @@ mod tests {
             let content = preview(&path);
             assert_eq!(text(&content).1, language, "{name}");
             let Content::Text { lines, .. } = content else { unreachable!() };
-            assert!(lines.iter().flatten().any(|p| p.colour.is_some()), "{name} has no colour");
+            assert!(
+                lines.iter().flatten().any(|p| p.style.colour.is_some()),
+                "{name} has no colour"
+            );
         }
     }
 
