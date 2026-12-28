@@ -495,3 +495,56 @@ fn right_drag_selects_and_deselects() {
     t.mouse(MouseEventKind::Drag(MouseButton::Left), list.x, list.y + 6);
     assert_eq!(count(&t), shown - 1);
 }
+
+#[test]
+fn dialog_buttons_can_be_clicked() {
+    let mut t = Test::new();
+    // A question with buttons.
+    t.on("one.txt");
+    t.ctrl('w');
+    t.click_text("Cancel [C]");
+    assert!(t.app.dialog.is_none() && t.path("left/one.txt").exists());
+    t.ctrl('w');
+    t.click_text("Delete permanently [D]");
+    t.finish_jobs();
+    assert!(!t.path("left/one.txt").exists());
+    // A vertical menu.
+    t.ctrl('l');
+    t.click_text("Size [S]");
+    assert_eq!(t.app.panel().sort, SortKey::Size);
+    // The keys named in a text dialog.
+    t.ctrl('k');
+    t.click_text("Esc cancel");
+    assert!(t.app.dialog.is_none());
+    t.ctrl('k');
+    t.text("new");
+    t.click_text("Enter OK");
+    assert!(t.path("left/new").is_dir());
+    // The help.
+    t.ctrl('g');
+    t.click_text("Copy");
+    assert!(t.app.dialog.is_none());
+}
+
+#[test]
+fn a_double_click_answers_only_one_question() {
+    let mut t = Test::new();
+    for name in ["one.txt", "two.rs"] {
+        fs::write(t.path("right").join(name), "old").unwrap();
+    }
+    t.ctrl('a');
+    t.press(KeyCode::Enter);
+    t.press(KeyCode::F(5));
+    t.press(KeyCode::Enter);
+    let old = |t: &Test| {
+        let names = ["one.txt", "two.rs"].iter();
+        names.filter(|n| fs::read(t.path("right").join(n)).unwrap() == b"old").count()
+    };
+    t.click_text("Overwrite [O]");
+    t.click_text("Overwrite [O]");
+    assert_eq!((t.choice().title.as_str(), old(&t)), ("Already exists", 1));
+    t.app.last_press.as_mut().unwrap().0 -= DOUBLE_CLICK;
+    t.click_text("Overwrite [O]");
+    t.finish_jobs();
+    assert_eq!(old(&t), 0);
+}

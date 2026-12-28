@@ -81,6 +81,8 @@ pub struct App {
     pub buttons: Vec<(Rect, KeyEvent)>,
     /// When and on what the last left click was, to recognize a double click.
     last_click: Option<(Instant, PathBuf)>,
+    /// When and where a button was last clicked.
+    last_press: Option<(Instant, Position)>,
     drag: Option<Drag>,
     pub jobs: Vec<RunningJob>,
     next_job: JobId,
@@ -175,6 +177,7 @@ impl App {
             viewer: None,
             quick_find: None,
             last_click: None,
+            last_press: None,
             drag: None,
             buttons: Vec::new(),
             jobs: Vec::new(),
@@ -430,6 +433,17 @@ impl App {
                 let hit = self.buttons.iter().find(|(area, _)| area.contains(at));
                 if let (MouseButton::Left, Some(&(_, key))) = (button, hit) {
                     self.last_click = None;
+                    // The second half of a double click must not answer the question that
+                    // appeared after the first half.
+                    let again = self.last_press.is_some_and(|(time, p)| {
+                        time.elapsed() < DOUBLE_CLICK
+                            && p.x.abs_diff(at.x) <= 1
+                            && p.y.abs_diff(at.y) <= 1
+                    });
+                    if again && matches!(self.dialog, Some(Dialog::Choice(_))) {
+                        return None;
+                    }
+                    self.last_press = Some((Instant::now(), at));
                     return self.key(key);
                 }
                 if self.dialog.is_none() && self.viewer.is_none() {

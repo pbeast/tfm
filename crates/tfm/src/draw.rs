@@ -6,7 +6,7 @@ use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::input::TextInput;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
@@ -52,7 +52,7 @@ Mouse
  Click   Move there      Right click    Select, deselect
  Wheel   Scroll          Double click   Open, run
  Drag with the right button to select or deselect several
- The F-keys in the bottom line can be clicked too
+ The F-keys in the bottom line and dialog buttons can be clicked
  To select text, hold Shift, Option or Fn (depends on the terminal)
 
 Command line
@@ -78,12 +78,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     match &app.dialog {
         None => {}
-        Some(Dialog::Input(d)) => app.buttons.extend(draw_input(f, d)),
-        Some(Dialog::Choice(c)) => draw_choice(f, c),
-        Some(Dialog::Help { scroll }) => draw_help(f, *scroll),
+        Some(Dialog::Input(d)) => app.buttons = draw_input(f, d),
+        Some(Dialog::Choice(c)) => app.buttons = draw_choice(f, c),
+        Some(Dialog::Help { scroll }) => {
+            draw_help(f, *scroll);
+            // Any key closes the help, and so does a click anywhere.
+            app.buttons.push((f.area(), KeyCode::Esc.into()));
+        }
         Some(Dialog::Progress(id)) => {
             if let Some(r) = app.job(*id) {
-                draw_progress(f, r, app.jobs.len());
+                app.buttons = draw_progress(f, r, app.jobs.len());
             }
         }
     }
@@ -338,8 +342,32 @@ fn dialog_width(f: &Frame) -> u16 {
     (f.area().width * 3 / 4).clamp(40, 90)
 }
 
-/// Returns where the checkbox can be clicked, if there is one.
-fn draw_input(f: &mut Frame, d: &InputDialog) -> Option<(Rect, KeyEvent)> {
+/// Draws a dialog's keys, and returns where each one can be clicked.
+fn draw_hints(f: &mut Frame, hints: &[(&str, KeyCode)], area: Rect) -> Vec<(Rect, KeyEvent)> {
+    let mut x = 0;
+    let mut buttons = Vec::new();
+    for (i, (text, key)) in hints.iter().enumerate() {
+        if i > 0 {
+            f.render_widget(Span::from(" · ").style(DIM), part(area, x, 3));
+            x += 3;
+        }
+        let width = text.width() as u16;
+        let place = part(area, x, width);
+        f.render_widget(Span::from(*text).style(DIM), place);
+        buttons.push((place, (*key).into()));
+        x += width;
+    }
+    buttons
+}
+
+/// The part of a line that starts at `x` and is `width` wide, as far as it fits.
+fn part(line: Rect, x: u16, width: u16) -> Rect {
+    let x = x.min(line.width);
+    Rect { x: line.x + x, width: width.min(line.width - x), ..line }
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_input(f: &mut Frame, d: &InputDialog) -> Vec<(Rect, KeyEvent)> {
     let checkbox = match d.purpose {
         Purpose::Mask { mode, folders } => {
             let mark = if folders { 'x' } else { ' ' };
@@ -359,21 +387,25 @@ fn draw_input(f: &mut Frame, d: &InputDialog) -> Option<(Rect, KeyEvent)> {
     f.render_widget(Line::from(shorten(&d.label, label.width as usize)), label);
     let style = if d.input.is_fresh() { CURSOR } else { Style::new().underlined() };
     draw_text_input(f, &d.input, field, style);
-    let keys = match d.purpose {
-        Purpose::Mask { .. } => "Enter OK · Tab select/deselect/invert · Esc cancel",
-        _ => "Enter OK · Esc cancel",
-    };
-    f.render_widget(Line::from(keys).style(DIM), hint);
-    let line = Line::from(vec![checkbox?.into(), Span::from("  Ctrl+F").style(DIM)]);
-    let place = Rect { width: (line.width() as u16).min(option.width), ..option };
-    f.render_widget(line, place);
-    Some((place, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)))
+    let mut keys = vec![("Enter OK", KeyCode::Enter), ("Esc cancel", KeyCode::Esc)];
+    if checkbox.is_some() {
+        keys.insert(1, ("Tab select/deselect/invert", KeyCode::Tab));
+    }
+    let mut buttons = draw_hints(f, &keys, hint);
+    if let Some(checkbox) = checkbox {
+        let line = Line::from(vec![checkbox.into(), Span::from("  Ctrl+F").style(DIM)]);
+        let place = part(option, 0, line.width() as u16);
+        f.render_widget(line, place);
+        buttons.push((place, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
+    }
+    buttons
 }
 
-fn draw_choice(f: &mut Frame, c: &Choice) {
+/// Returns where each button can be clicked.
+fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
     let width = if c.vertical { 50 } else { dialog_width(f) };
     let text = Paragraph::new(c.lines.join("\n")).wrap(Wrap { trim: false });
-    let buttons: Vec<Span> = c
+    let buttons: Vec<(Span, KeyEvent)> = c
         .buttons
         .iter()
         .enumerate()
@@ -384,19 +416,20 @@ fn draw_choice(f: &mut Frame, c: &Choice) {
                 (true, false) => CURSOR,
                 (false, _) => Style::new(),
             };
-            Span::styled(label, style)
+            (Span::styled(label, style), KeyCode::Char(b.hotkey).into())
         })
         .collect();
     // Buttons that don't fit on one row continue on the next.
-    let mut rows: Vec<Line> = vec![Line::default()];
+    let mut rows: Vec<Vec<(Span, KeyEvent)>> = vec![Vec::new()];
+    let row_width = |row: &[(Span, KeyEvent)]| row.iter().map(|(b, _)| b.width()).sum::<usize>();
     let room = width.min(f.area().width).saturating_sub(4) as usize;
     for (i, b) in buttons.into_iter().enumerate() {
-        let full = rows.last().is_some_and(|r| r.width() + b.width() > room);
+        let full = rows.last().is_some_and(|r| row_width(r) + b.0.width() > room);
         if i > 0 && (c.vertical || full) {
-            rows.push(Line::default());
+            rows.push(Vec::new());
         }
         if let Some(row) = rows.last_mut() {
-            row.push_span(b);
+            row.push(b);
         }
     }
     let text_height = text.line_count(room as u16) as u16;
@@ -411,8 +444,18 @@ fn draw_choice(f: &mut Frame, c: &Choice) {
     ])
     .areas(inner);
     f.render_widget(text, text_area);
-    let align = if c.vertical { Alignment::Left } else { Alignment::Center };
-    f.render_widget(Paragraph::new(rows).alignment(align), button_area);
+    let mut places = Vec::new();
+    for (row, line) in rows.into_iter().zip(button_area.rows()) {
+        let spare = line.width.saturating_sub(row_width(&row) as u16);
+        let mut x = if c.vertical { 0 } else { spare / 2 };
+        for (button, key) in row {
+            let place = part(line, x, button.width() as u16);
+            x += place.width;
+            f.render_widget(button, place);
+            places.push((place, key));
+        }
+    }
+    places
 }
 
 fn draw_help(f: &mut Frame, scroll: u16) {
@@ -424,7 +467,8 @@ fn draw_help(f: &mut Frame, scroll: u16) {
     f.render_widget(Paragraph::new(HELP).scroll((scroll, 0)), inner);
 }
 
-fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) {
+/// Returns where the dialog can be clicked.
+fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) -> Vec<(Rect, KeyEvent)> {
     let p = r.job.progress();
     let inner = frame(f, title(r.job.kind), ACCENT, dialog_width(f), 5);
     let [name, gauge, numbers, _, hint] = Layout::vertical([Constraint::Length(1); 5]).areas(inner);
@@ -451,9 +495,15 @@ fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) {
         format!("{} of {} items", group(p.items_done), group(p.items_total))
     };
     f.render_widget(Line::from(text), numbers);
-    let next = if jobs > 1 { " · Tab next operation" } else { "" };
-    let text = format!("Enter continue in background · C cancel{next}");
-    f.render_widget(Line::from(text).style(DIM), hint);
+    let mut keys = vec![
+        ("Enter continue in background", KeyCode::Enter),
+        ("C cancel", KeyCode::Char('c')),
+        ("Tab next operation", KeyCode::Tab),
+    ];
+    if jobs < 2 {
+        keys.pop();
+    }
+    draw_hints(f, &keys, hint)
 }
 
 // --- Viewer ---
