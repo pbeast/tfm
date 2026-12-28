@@ -45,16 +45,18 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | F10 | Ctrl+Q | Quit |
 | Ctrl+F3…Ctrl+F7 | Ctrl+L, then n/e/m/s/u | Sort by name, extension, modified, size, unsorted |
 | Ins, Shift+↑/↓ | Ctrl+T | Select |
-| Ctrl+A | | Select by mask; Tab in the dialog switches to deselect and invert |
+| Ctrl+A | | Select by mask; in the dialog Tab switches to deselect and invert, and Ctrl+F includes folders |
 | Alt+letter | Ctrl+S | Quick find; then Ctrl+S next, Ctrl+P previous |
 | Ctrl+H | | Hidden files |
 
 Also from FAR: Tab, Ctrl+U (swap), Ctrl+O (output), Ctrl+J and Ctrl+F (insert name, full path), Ctrl+Y (clear line).
 Different from FAR: Ctrl+P and Ctrl+N browse the command history, as in the shell. Ctrl+B shows background operations.
 
-Mouse: a click activates the panel and moves the cursor, a right click selects or deselects, a double click opens as
-Enter does (whatever is on the command line), and the wheel scrolls like the arrow keys. Dialogs are keyboard only.
-tfm asks for clicks and the wheel, not for mouse movement, and turns reporting off while a command or editor runs.
+Mouse: a click activates the panel and moves the cursor, a right click selects or deselects (dragging
+continues that over more entries, and scrolls past the edge), a double click opens as
+Enter does (whatever is on the command line), and the wheel scrolls like the arrow keys. The F-keys in the
+bottom line and the folders checkbox of the mask dialog can be clicked; dialogs are otherwise keyboard only.
+tfm asks for clicks and the wheel, and for movement only while a button is held, and turns reporting off while a command or editor runs.
 
 There is no reread key. tfm checks the panels every second for added, removed and changed files, and less often when a
 folder is so large or slow that checking takes noticeable time.

@@ -5,10 +5,12 @@ use crate::dialog::{Choice, Dialog, InputDialog, Purpose};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::input::TextInput;
 use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
+use tfm_core::mask::MaskMode;
 use tfm_core::ops::OpKind;
 use tfm_core::panel::{Entry, Kind, SortKey, display};
 use unicode_width::UnicodeWidthStr;
@@ -42,12 +44,15 @@ Panels
 
 Selection
  Ctrl+T  Ins  Shift+↑↓   Select
- Ctrl+A   By mask; Tab there switches to deselect and invert
+ Ctrl+A   By mask; there Tab switches to deselect and invert,
+          and Ctrl+F includes folders
  Masks: *.jpg,*.png|draft*  (after | come exclusions)
 
 Mouse
  Click   Move there      Right click    Select, deselect
  Wheel   Scroll          Double click   Open, run
+ Drag with the right button to select or deselect several
+ The F-keys in the bottom line can be clicked too
  To select text, hold Shift, Option or Fn (depends on the terminal)
 
 Command line
@@ -67,9 +72,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         draw_main(f, app);
     }
+    if app.dialog.is_some() {
+        // Nothing under a dialog can be clicked.
+        app.buttons.clear();
+    }
     match &app.dialog {
         None => {}
-        Some(Dialog::Input(d)) => draw_input(f, d),
+        Some(Dialog::Input(d)) => app.buttons.extend(draw_input(f, d)),
         Some(Dialog::Choice(c)) => draw_choice(f, c),
         Some(Dialog::Help { scroll }) => draw_help(f, *scroll),
         Some(Dialog::Progress(id)) => {
@@ -109,14 +118,24 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         (9, "Sort"),
         (10, "Quit"),
     ];
-    draw_keys(f, &labels, keys);
+    app.buttons = draw_keys(f, &labels, keys);
 }
 
-fn draw_keys(f: &mut Frame, labels: &[(u8, &'static str)], area: Rect) {
-    let spans = labels.iter().flat_map(|(n, label)| {
-        [Span::from(format!(" F{n} ")).fg(ACCENT).bold(), Span::from(*label), Span::from(" ")]
-    });
-    f.render_widget(Line::from_iter(spans), area);
+/// Draws the F-keys and returns where each one can be clicked.
+fn draw_keys(f: &mut Frame, labels: &[(u8, &'static str)], area: Rect) -> Vec<(Rect, KeyEvent)> {
+    let mut rest = area;
+    let mut buttons = Vec::new();
+    for (n, label) in labels {
+        let key = Span::from(format!(" F{n} ")).fg(ACCENT).bold();
+        let line = Line::from(vec![key, Span::from(*label), Span::from(" ")]);
+        let width = (line.width() as u16).min(rest.width);
+        let place = Rect { width, ..rest };
+        f.render_widget(line, place);
+        buttons.push((place, KeyCode::F(*n).into()));
+        rest.x += width;
+        rest.width -= width;
+    }
+    buttons
 }
 
 fn status_line(app: &App) -> Option<Line<'static>> {
@@ -319,17 +338,36 @@ fn dialog_width(f: &Frame) -> u16 {
     (f.area().width * 3 / 4).clamp(40, 90)
 }
 
-fn draw_input(f: &mut Frame, d: &InputDialog) {
-    let inner = frame(f, &d.title, ACCENT, dialog_width(f), 4);
-    let [label, field, _, hint] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
+/// Returns where the checkbox can be clicked, if there is one.
+fn draw_input(f: &mut Frame, d: &InputDialog) -> Option<(Rect, KeyEvent)> {
+    let checkbox = match d.purpose {
+        Purpose::Mask { mode, folders } => {
+            let mark = if folders { 'x' } else { ' ' };
+            let verb = match mode {
+                MaskMode::Select => "Select",
+                MaskMode::Deselect => "Deselect",
+                MaskMode::Invert => "Invert",
+            };
+            Some(format!("[{mark}] {verb} folders"))
+        }
+        _ => None,
+    };
+    let extra = u16::from(checkbox.is_some());
+    let inner = frame(f, &d.title, ACCENT, dialog_width(f), 4 + extra);
+    let [label, field, option, _, hint] =
+        Layout::vertical([1, 1, extra, 1, 1].map(Constraint::Length)).areas(inner);
     f.render_widget(Line::from(shorten(&d.label, label.width as usize)), label);
     let style = if d.input.is_fresh() { CURSOR } else { Style::new().underlined() };
     draw_text_input(f, &d.input, field, style);
     let keys = match d.purpose {
-        Purpose::Mask(_) => "Enter OK · Tab select/deselect/invert · Esc cancel",
+        Purpose::Mask { .. } => "Enter OK · Tab select/deselect/invert · Esc cancel",
         _ => "Enter OK · Esc cancel",
     };
     f.render_widget(Line::from(keys).style(DIM), hint);
+    let line = Line::from(vec![checkbox?.into(), Span::from("  Ctrl+F").style(DIM)]);
+    let place = Rect { width: (line.width() as u16).min(option.width), ..option };
+    f.render_widget(line, place);
+    Some((place, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)))
 }
 
 fn draw_choice(f: &mut Frame, c: &Choice) {
@@ -425,6 +463,7 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
         Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
             .areas(f.area());
     app.view_size = (body.width as usize, body.height as usize);
+    app.buttons.clear();
     let Some(state) = app.viewer.as_mut() else { return };
     let v = &mut state.viewer;
     let rows = v.rows(body.width as usize, body.height as usize);
@@ -459,6 +498,7 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
     if let Some(n) = &state.notice {
         f.render_widget(Line::from(format!(" {n}")).fg(ACCENT), footer);
     } else {
-        draw_keys(f, &[(2, "Wrap"), (4, "Hex"), (7, "Search"), (10, "Close")], footer);
+        let labels = [(2, "Wrap"), (4, "Hex"), (7, "Search"), (10, "Close")];
+        app.buttons = draw_keys(f, &labels, footer);
     }
 }

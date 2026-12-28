@@ -29,7 +29,10 @@ pub enum Purpose {
         sources: Vec<PathBuf>,
     },
     MakeDir,
-    Mask(MaskMode),
+    Mask {
+        mode: MaskMode,
+        folders: bool,
+    },
     /// A new name for the destination of a conflict.
     ConflictName(JobId),
     ViewerSearch,

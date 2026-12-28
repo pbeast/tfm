@@ -10,7 +10,7 @@ tfm [LEFT FOLDER] [RIGHT FOLDER]
 Press **F1** (or **Ctrl+G**) for the keys. Every F-key action also has a Ctrl+letter shortcut, such as Ctrl+C for
 copy (F5).
 
-With the mouse, right click selects a file and double click opens a file or folder.
+With the mouse, right click selects a file, dragging with the right button selects several, and double click opens a file or folder.
 
 If folders such as Desktop, Documents or the Trash can't be read, give your terminal app Full Disk Access in
 System Settings > Privacy & Security.

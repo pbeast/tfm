@@ -403,3 +403,95 @@ fn wheel_scrolls_and_dialogs_ignore_clicks() {
     assert_eq!(t.choice().focus, focus);
     assert_eq!(t.current(), "one.txt");
 }
+
+impl Test {
+    /// Clicks a text where it is on the screen.
+    fn click_text(&mut self, text: &str) -> Option<Effect> {
+        let screen = self.screen(100, 20);
+        let (row, line) = screen.lines().enumerate().find(|(_, l)| l.contains(text)).expect(text);
+        // The test backend puts a quote before every line.
+        let column = line.split(text).next().unwrap().chars().count() - 1;
+        self.mouse(MouseEventKind::Down(MouseButton::Left), column as u16, row as u16)
+    }
+}
+
+#[test]
+fn footer_keys_can_be_clicked() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    assert!(matches!(t.click_text("Edit"), Some(Effect::Edit(_))));
+    t.click_text("Trash");
+    assert_eq!(t.choice().title, "Trash");
+    // The footer is still visible under the dialog, but doesn't react.
+    assert!(t.click_text("Quit").is_none());
+    assert_eq!(t.choice().title, "Trash");
+    t.press(KeyCode::Esc);
+    t.click_text("View");
+    assert!(t.app.viewer.is_some());
+    t.click_text("Hex");
+    assert!(t.app.viewer.as_ref().unwrap().viewer.hex);
+    t.click_text("Close");
+    assert!(t.app.viewer.is_none());
+    assert!(matches!(t.click_text("F10"), Some(Effect::Quit)));
+}
+
+#[test]
+fn mask_dialog_can_include_folders() {
+    let mut t = Test::new();
+    let count = |t: &Test| t.app.panel().selection_summary().0;
+    t.ctrl('a');
+    t.press(KeyCode::Enter);
+    assert_eq!(count(&t), 2);
+    t.ctrl('a');
+    t.click_text("[ ] Select folders");
+    assert!(t.screen(100, 20).contains("[x] Select folders"));
+    t.press(KeyCode::Enter);
+    assert_eq!(count(&t), 3);
+    // The same from the keyboard, deselecting.
+    t.ctrl('a');
+    t.press(KeyCode::Tab);
+    t.ctrl('f');
+    assert!(t.screen(100, 20).contains("[x] Deselect folders"));
+    t.press(KeyCode::Enter);
+    assert_eq!(count(&t), 0);
+}
+
+#[test]
+fn right_drag_selects_and_deselects() {
+    let mut t = Test::new();
+    for i in 10..60 {
+        fs::write(t.path(&format!("right/f{i}")), "").unwrap();
+    }
+    t.app.reload();
+    let count = |t: &Test| t.app.panels[1].panel.selection_summary().0;
+    let drag = MouseEventKind::Drag(MouseButton::Right);
+
+    t.click(MouseButton::Right, 1, "f10");
+    let list = t.app.panels[1].list;
+    // Skipping rows, and over the other panel.
+    t.mouse(drag, 2, list.y + 5);
+    assert_eq!((count(&t), t.current().as_str(), t.app.active), (5, "f14", 1));
+    // Past the bottom edge it scrolls, one entry for each movement.
+    let shown = usize::from(list.height);
+    for _ in 0..3 {
+        t.mouse(drag, list.x, list.bottom() + 1);
+        t.screen(80, 20);
+    }
+    assert_eq!(count(&t), shown + 2);
+    assert_eq!(t.app.panels[1].top, 3);
+    // After the button is up, movement does nothing.
+    t.mouse(MouseEventKind::Up(MouseButton::Right), list.x, list.y);
+    t.mouse(drag, list.x, list.y);
+    assert_eq!(count(&t), shown + 2);
+
+    // Starting on a selected entry deselects; dragging up to ".." is harmless.
+    t.app.panels[1].panel.move_to(0);
+    t.click(MouseButton::Right, 1, "f12");
+    t.mouse(drag, list.x, list.y);
+    assert_eq!((count(&t), t.current().as_str()), (shown - 1, ".."));
+
+    // Dragging with the left button selects nothing.
+    t.click(MouseButton::Left, 1, "f10");
+    t.mouse(MouseEventKind::Drag(MouseButton::Left), list.x, list.y + 6);
+    assert_eq!(count(&t), shown - 1);
+}

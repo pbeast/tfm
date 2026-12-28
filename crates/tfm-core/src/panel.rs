@@ -325,11 +325,28 @@ impl Panel {
         }
     }
 
-    /// Changes the selection of files (not folders) by mask. Returns how many changed.
-    pub fn select_mask(&mut self, mask: &Mask, mode: MaskMode) -> usize {
+    /// Selects or deselects the entries at these positions, except "..".
+    pub fn set_selected(&mut self, rows: std::ops::RangeInclusive<usize>, select: bool) {
+        for row in rows {
+            let Some(&i) = self.visible.get(row) else { break };
+            let e = &self.all[i];
+            if e.kind == Kind::Parent {
+                continue;
+            }
+            if select {
+                self.selected.insert(e.name.clone());
+            } else {
+                self.selected.remove(&e.name);
+            }
+        }
+    }
+
+    /// Changes the selection by mask, of files and optionally folders. Returns how many changed.
+    pub fn select_mask(&mut self, mask: &Mask, mode: MaskMode, folders: bool) -> usize {
         let names: Vec<OsString> = self
             .entries()
-            .filter(|e| !e.is_dir() && mask.matches(&e.name.to_string_lossy()))
+            .filter(|e| e.kind != Kind::Parent && (folders || !e.is_dir()))
+            .filter(|e| mask.matches(&e.name.to_string_lossy()))
             .map(|e| e.name.clone())
             .collect();
         let mut changed = 0;
@@ -434,9 +451,14 @@ mod tests {
     fn masks_invert_and_targets() {
         let (dir, mut p) = setup();
         assert_eq!(p.targets(), Vec::<PathBuf>::new()); // on ".."
-        assert_eq!(p.select_mask(&Mask::parse("*.rs").unwrap(), MaskMode::Select), 2);
+        assert_eq!(p.select_mask(&Mask::parse("*.rs").unwrap(), MaskMode::Select, false), 2);
         assert_eq!(p.targets(), [dir.path().join("A.rs"), dir.path().join("c.rs")]);
-        assert_eq!(p.select_mask(&Mask::parse("*").unwrap(), MaskMode::Invert), 3);
+        assert_eq!(p.select_mask(&Mask::parse("*").unwrap(), MaskMode::Invert, false), 3);
+        assert_eq!(p.targets(), [dir.path().join("b.txt")]);
+        // With folders, but never "..".
+        assert_eq!(p.select_mask(&Mask::parse("*").unwrap(), MaskMode::Select, true), 3);
+        assert_eq!(p.targets().len(), 4);
+        assert_eq!(p.select_mask(&Mask::parse("*|b*").unwrap(), MaskMode::Deselect, true), 3);
         assert_eq!(p.targets(), [dir.path().join("b.txt")]);
         p.deselect(&[dir.path().join("b.txt")]);
         assert_eq!(p.selection_summary().0, 0);

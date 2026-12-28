@@ -7,6 +7,7 @@ use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
+use std::ffi::OsString;
 use std::io;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::Command;
@@ -42,6 +43,15 @@ pub struct PanelView {
     pub list: Rect,
 }
 
+/// Selecting by dragging with the right button.
+struct Drag {
+    panel: usize,
+    /// Whether it selects or deselects: whatever the first click did.
+    select: bool,
+    /// The last entry reached, by name, because rows shift when files come and go.
+    last: OsString,
+}
+
 pub struct RunningJob {
     pub id: JobId,
     pub job: Job,
@@ -67,8 +77,11 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub viewer: Option<ViewerState>,
     pub quick_find: Option<String>,
+    /// Places on the screen that act like a key when clicked; kept up to date by drawing.
+    pub buttons: Vec<(Rect, KeyEvent)>,
     /// When and on what the last left click was, to recognize a double click.
     last_click: Option<(Instant, PathBuf)>,
+    drag: Option<Drag>,
     pub jobs: Vec<RunningJob>,
     next_job: JobId,
     /// A short message above the command line, until the next key.
@@ -162,6 +175,8 @@ impl App {
             viewer: None,
             quick_find: None,
             last_click: None,
+            drag: None,
+            buttons: Vec::new(),
             jobs: Vec::new(),
             next_job: 1,
             notice: None,
@@ -389,6 +404,7 @@ impl App {
 
     pub fn key(&mut self, key: KeyEvent) -> Option<Effect> {
         self.notice = None;
+        self.drag = None;
         if self.dialog.is_some() {
             return self.dialog_key(key);
         }
@@ -406,8 +422,19 @@ impl App {
         match mouse.kind {
             MouseEventKind::ScrollUp => self.wheel(KeyCode::Up),
             MouseEventKind::ScrollDown => self.wheel(KeyCode::Down),
-            MouseEventKind::Down(button) if self.dialog.is_none() && self.viewer.is_none() => {
-                return self.click(button, Position::new(mouse.column, mouse.row));
+            MouseEventKind::Drag(MouseButton::Right) => self.drag_to(mouse.row),
+            MouseEventKind::Up(_) => self.drag = None,
+            MouseEventKind::Down(button) => {
+                self.drag = None;
+                let at = Position::new(mouse.column, mouse.row);
+                let hit = self.buttons.iter().find(|(area, _)| area.contains(at));
+                if let (MouseButton::Left, Some(&(_, key))) = (button, hit) {
+                    self.last_click = None;
+                    return self.key(key);
+                }
+                if self.dialog.is_none() && self.viewer.is_none() {
+                    return self.click(button, at);
+                }
             }
             _ => {}
         }
@@ -435,16 +462,39 @@ impl App {
         match button {
             MouseButton::Left => {
                 // Compared by path, because the entry at this position may have changed.
-                let path = view.panel.path().join(name);
+                let path = view.panel.path().join(&name);
                 if last.is_some_and(|(time, p)| p == path && time.elapsed() < DOUBLE_CLICK) {
                     return self.open_current();
                 }
                 self.last_click = Some((Instant::now(), path));
             }
-            MouseButton::Right => view.panel.toggle_current(),
+            MouseButton::Right => {
+                let select = !view.panel.current().is_some_and(|e| view.panel.is_selected(e));
+                view.panel.set_selected(row..=row, select);
+                self.drag = Some(Drag { panel: i, select, last: name });
+            }
             MouseButton::Middle => {}
         }
         None
+    }
+
+    fn drag_to(&mut self, y: u16) {
+        let Some(drag) = &mut self.drag else { return };
+        let view = &mut self.panels[drag.panel];
+        // Past the top or bottom edge, every movement goes one entry further and so scrolls.
+        let row = if y < view.list.y {
+            view.top.saturating_sub(1)
+        } else {
+            view.top + usize::from((y - view.list.y).min(view.list.height))
+        };
+        view.panel.move_to(row);
+        let row = view.panel.cursor();
+        // A fast mouse skips rows, so take everything since the last one.
+        let last = view.panel.entries().position(|e| e.name == drag.last).unwrap_or(row);
+        view.panel.set_selected(row.min(last)..=row.max(last), drag.select);
+        if let Some(e) = view.panel.current() {
+            drag.last = e.name.clone();
+        }
     }
 
     fn panel_key(&mut self, key: KeyEvent) -> Option<Effect> {
@@ -685,7 +735,7 @@ impl App {
             Action::SortMenu => self.sort_menu(),
             Action::Sort(key) => self.panel_mut().sort_by(key),
             Action::Mask => {
-                let purpose = Purpose::Mask(MaskMode::Select);
+                let purpose = Purpose::Mask { mode: MaskMode::Select, folders: false };
                 self.ask("Select", "Mask, e.g. *.jpg,*.png|draft*:".into(), "*", purpose);
             }
             Action::Hidden => {
@@ -860,9 +910,14 @@ impl App {
                     }
                 }
                 KeyCode::Tab => {
-                    if let Purpose::Mask(mode) = &mut d.purpose {
+                    if let Purpose::Mask { mode, .. } = &mut d.purpose {
                         *mode = mode.next();
                         d.title = mode.title().into();
+                    }
+                }
+                KeyCode::Char('f') if key.modifiers == KeyModifiers::CONTROL => {
+                    if let Purpose::Mask { folders, .. } = &mut d.purpose {
+                        *folders = !*folders;
                     }
                 }
                 _ => {
@@ -934,9 +989,9 @@ impl App {
                     self.panel_mut().move_to_name(name);
                 }
             }
-            Purpose::Mask(mode) => {
+            Purpose::Mask { mode, folders } => {
                 if let Some(mask) = Mask::parse(&text) {
-                    let n = self.panel_mut().select_mask(&mask, mode);
+                    let n = self.panel_mut().select_mask(&mask, mode, folders);
                     let what = match mode {
                         MaskMode::Select => "selected",
                         MaskMode::Deselect => "deselected",

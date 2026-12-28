@@ -85,10 +85,10 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
 fn input_modes_on() -> io::Result<()> {
     execute!(stdout(), EnableBracketedPaste)?;
     // crossterm's EnableMouseCapture also reports every movement of the mouse, which tfm doesn't
-    // use and which would be sent over the network in a remote session. This asks for clicks and
-    // the wheel only.
+    // use and which would be sent over the network in a remote session. This asks for clicks, the
+    // wheel, and movement only while a button is held.
     #[cfg(not(windows))]
-    return execute!(stdout(), Print("\x1b[?1000h\x1b[?1006h"));
+    return execute!(stdout(), Print("\x1b[?1002h\x1b[?1006h"));
     #[cfg(windows)]
     return execute!(stdout(), event::EnableMouseCapture);
 }
