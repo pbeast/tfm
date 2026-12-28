@@ -1,7 +1,7 @@
 //! Windows and everything else, on top of the standard library. Enough to build and test;
 //! proper Windows support comes after v1.
 
-use super::{CopyProgress, Platform};
+use super::{CopyProgress, Platform, Volume};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
@@ -11,6 +11,24 @@ use std::process::Command;
 pub struct Other;
 
 impl Platform for Other {
+    fn volumes(&self) -> io::Result<Vec<Volume>> {
+        #[cfg(windows)]
+        {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                safe fn GetLogicalDrives() -> u32;
+            }
+            // One bit for each letter.
+            let drives = GetLogicalDrives();
+            let letters = ('A'..='Z').enumerate().filter(|(i, _)| drives & (1 << i) != 0);
+            let volume =
+                |c| Volume { name: format!("{c}:"), path: format!("{c}:\\").into(), space: None };
+            Ok(letters.map(|(_, c)| volume(c)).collect())
+        }
+        #[cfg(not(windows))]
+        Ok(vec![Volume { name: "/".into(), path: "/".into(), space: None }])
+    }
+
     fn copy_file(&self, src: &Path, dst: &Path, progress: &mut CopyProgress) -> io::Result<()> {
         if src.symlink_metadata()?.is_symlink() {
             let target = fs::read_link(src)?;

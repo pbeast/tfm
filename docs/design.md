@@ -33,6 +33,8 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | Key | Second shortcut | Action |
 |-----|-----------------|--------|
 | F1 | Ctrl+G | Help |
+| F2 | Ctrl+Z | Choose a volume (a drive on Windows) for the active panel |
+| Alt+F1, Alt+F2 | | Choose a volume for the left, right panel |
 | F3 | Ctrl+V | View |
 | F4 | Ctrl+E | Edit in `$EDITOR` |
 | F5 | Ctrl+C | Copy |
@@ -58,6 +60,9 @@ and the wheel scrolls like the arrow keys. The F-keys in the bottom line, dialog
 can be clicked, which does the same as pressing the key. A second click at the same place within half a second doesn't
 press a button, so that a double click can't answer the next question as well. tfm asks for clicks and the wheel, and
 for movement only while a button is held, and turns reporting off while a command or editor runs.
+
+The volume menu lists what Finder shows, with free space, from `getfsstat` without waiting, so a file server that
+doesn't respond can't hang tfm. Choosing a volume opens its top folder and activates that panel.
 
 There is no reread key. tfm checks the panels every second for added, removed and changed files, and less often when a
 folder is so large or slow that checking takes noticeable time.

@@ -91,6 +91,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
     let shift = KeyModifiers::SHIFT;
     let keys = [
         (1, plain, 'g'),
+        (2, plain, 'z'),
         (3, plain, 'v'),
         (4, plain, 'e'),
         (5, plain, 'c'),
@@ -547,4 +548,44 @@ fn a_double_click_answers_only_one_question() {
     t.click_text("Overwrite [O]");
     t.finish_jobs();
     assert_eq!(old(&t), 0);
+}
+
+#[test]
+fn volume_menu_opens_a_volume_in_the_chosen_panel() {
+    let mut t = Test::new();
+    let left = t.path("left");
+    t.app.key(KeyEvent::new(KeyCode::F(2), KeyModifiers::ALT));
+    assert!(t.choice().title.ends_with("for the right panel"));
+    // The menu starts on the volume the panel is on.
+    let c = t.choice();
+    let Reply::Volume(1, path) = c.buttons[c.focus].reply.clone() else { panic!("no volume") };
+    assert!(t.path("right").starts_with(&path));
+    t.press(KeyCode::Enter);
+    assert_eq!((t.app.active, t.app.panel().path()), (1, path.as_path()));
+    assert_eq!(t.app.panels[0].panel.path(), left);
+}
+
+#[test]
+fn a_long_menu_scrolls_to_its_focus() {
+    let mut t = Test::new();
+    let item = |i: u8| button(format!("item{i}"), char::from(b'a' + i), Reply::Close);
+    t.app.dialog = Some(Dialog::Choice(Choice {
+        title: "Menu".into(),
+        lines: Vec::new(),
+        buttons: (0..26).map(item).collect(),
+        focus: 25,
+        vertical: true,
+        danger: false,
+    }));
+    let screen = t.screen(80, 12);
+    assert!(screen.contains("item25") && !screen.contains("item0 "));
+    t.click_text("item20");
+    assert!(t.app.dialog.is_none());
+}
+
+#[test]
+fn all_footer_keys_fit_in_80_columns() {
+    let mut t = Test::new();
+    assert!(t.screen(80, 20).contains("F10Quit"));
+    assert!(t.screen(100, 20).contains(" F10 Quit"));
 }

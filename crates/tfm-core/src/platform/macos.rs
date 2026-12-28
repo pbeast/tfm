@@ -1,11 +1,11 @@
-use super::{CopyProgress, Platform, unix};
+use super::{CopyProgress, Platform, Volume, unix};
 use objc2_foundation::{NSFileManager, NSURL};
-use std::ffi::{CString, OsStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
 use std::fs::Metadata;
 use std::io;
 use std::os::macos::fs::MetadataExt;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 
@@ -83,7 +83,54 @@ fn flags(path: &Path) -> u32 {
     path.symlink_metadata().map_or(0, |m| m.st_flags())
 }
 
+/// The startup volume is mounted at "/", and its name is that of a link in /Volumes.
+fn startup_volume_name() -> Option<String> {
+    let links = std::fs::read_dir("/Volumes").ok()?.flatten();
+    let mut links = links.filter(|l| std::fs::read_link(l.path()).is_ok_and(|t| t == *"/"));
+    Some(links.next()?.file_name().to_string_lossy().into_owned())
+}
+
 impl Platform for MacOs {
+    fn volumes(&self) -> io::Result<Vec<Volume>> {
+        // MNT_NOWAIT returns what the system already knows, without asking any file server.
+        // SAFETY: a null buffer only asks for the number of volumes.
+        let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Some room for volumes mounted in the meantime.
+        let room = count as usize + 8;
+        let mut list: Vec<libc::statfs> = Vec::with_capacity(room);
+        let bytes = room * size_of::<libc::statfs>();
+        // SAFETY: the buffer has room for `bytes`, and the system fills in the `count` first ones.
+        unsafe {
+            let count = libc::getfsstat(list.as_mut_ptr(), bytes as c_int, libc::MNT_NOWAIT);
+            if count < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            list.set_len((count as usize).min(room));
+        }
+        let mut volumes: Vec<Volume> = list
+            .iter()
+            // Finder hides these as well.
+            .filter(|v| v.f_flags & libc::MNT_DONTBROWSE as u32 == 0)
+            .map(|v| {
+                // SAFETY: the system ends the path with a zero.
+                let path = unsafe { CStr::from_ptr(v.f_mntonname.as_ptr()) };
+                let path = PathBuf::from(OsStr::from_bytes(path.to_bytes()));
+                let name = match path.file_name() {
+                    Some(name) => name.to_string_lossy().into_owned(),
+                    None => startup_volume_name().unwrap_or_else(|| "/".into()),
+                };
+                let block = u64::from(v.f_bsize);
+                let space = (v.f_blocks > 0).then(|| (v.f_bavail * block, v.f_blocks * block));
+                Volume { name, path, space }
+            })
+            .collect();
+        volumes.sort_by_key(|v| (v.path.parent().is_some(), v.name.to_lowercase()));
+        Ok(volumes)
+    }
+
     fn copy_file(&self, src: &Path, dst: &Path, progress: &mut CopyProgress) -> io::Result<()> {
         let (src, dst) = (cstr(src)?, cstr(dst)?);
         let mut context = Context { progress };
@@ -311,5 +358,16 @@ mod tests {
     fn quotes_only_when_needed() {
         assert_eq!(MacOs.quote("a-b.txt"), "a-b.txt");
         assert_eq!(MacOs.quote("it's a"), r"'it'\''s a'");
+    }
+
+    #[test]
+    fn lists_the_startup_volume_first_and_no_hidden_ones() {
+        let volumes = MacOs.volumes().unwrap();
+        assert_eq!(volumes[0].path, Path::new("/"));
+        let (free, total) = volumes[0].space.unwrap();
+        assert!(0 < free && free < total);
+        assert!(
+            volumes.iter().all(|v| !v.path.starts_with("/System/Volumes") && !v.name.is_empty())
+        );
     }
 }

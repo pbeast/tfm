@@ -20,6 +20,8 @@ use tfm_core::platform::Platform;
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// What users call it on their system.
+pub const VOLUME: &str = if cfg!(windows) { "Drive" } else { "Volume" };
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// Something only the owner of the terminal can do.
@@ -111,6 +113,8 @@ enum Action {
     Sort(SortKey),
     Mask,
     Hidden,
+    /// Choose a volume for a panel, or for the active one.
+    Volumes(Option<usize>),
 }
 
 fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
@@ -123,10 +127,14 @@ fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
         6 if ctrl => Action::Sort(SortKey::Size),
         7 if ctrl => Action::Sort(SortKey::Unsorted),
         12 if ctrl => Action::SortMenu,
+        // As in FAR: for the left and the right panel.
+        1 if mods == KeyModifiers::ALT => Action::Volumes(Some(0)),
+        2 if mods == KeyModifiers::ALT => Action::Volumes(Some(1)),
         6 if shift => Action::Rename,
         8 if shift => Action::Delete,
         _ if !mods.is_empty() => return None,
         1 => Action::Help,
+        2 => Action::Volumes(None),
         3 => Action::View,
         4 => Action::Edit,
         5 => Action::Copy,
@@ -143,6 +151,7 @@ fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
 fn ctrl_action(c: char) -> Option<Action> {
     Some(match c {
         'g' => Action::Help,
+        'z' => Action::Volumes(None),
         'v' => Action::View,
         'e' => Action::Edit,
         'c' => Action::Copy,
@@ -747,6 +756,7 @@ impl App {
             Action::Trash => self.confirm_delete(OpKind::Trash),
             Action::Delete => self.confirm_delete(OpKind::Delete),
             Action::SortMenu => self.sort_menu(),
+            Action::Volumes(panel) => self.volume_menu(panel.unwrap_or(self.active)),
             Action::Sort(key) => self.panel_mut().sort_by(key),
             Action::Mask => {
                 let purpose = Purpose::Mask { mode: MaskMode::Select, folders: false };
@@ -863,6 +873,45 @@ impl App {
         }));
     }
 
+    fn volume_menu(&mut self, panel: usize) {
+        let volumes = match self.platform.volumes() {
+            Ok(v) => v,
+            Err(e) => return self.message("Error", e.to_string()),
+        };
+        let here = self.panels[panel].panel.path();
+        // Volumes can be mounted inside each other, so the longest path is the current one.
+        let focus = (0..volumes.len())
+            .filter(|&i| here.starts_with(&volumes[i].path))
+            .max_by_key(|&i| volumes[i].path.as_os_str().len());
+        let buttons: Vec<_> = volumes
+            .into_iter()
+            .zip(('1'..='9').chain('a'..='z'))
+            .map(|(v, number)| {
+                let letter = v.name.chars().next().filter(|_| cfg!(windows));
+                let hotkey = letter.map_or(number, |c| c.to_ascii_lowercase());
+                let name = crate::format::fit(&display(v.name.as_ref()), 24);
+                let space = v.space.map(|(free, total)| {
+                    let size = crate::format::size;
+                    format!("{:>6} free of {:>6}", size(free), size(total))
+                });
+                let label = format!("{name} {}", space.unwrap_or_default());
+                button(label, hotkey, Reply::Volume(panel, v.path))
+            })
+            .collect();
+        if buttons.is_empty() {
+            return self.message("Error", "No volumes found.");
+        }
+        let side = ["left", "right"][panel];
+        self.dialog = Some(Dialog::Choice(Choice {
+            title: format!("{VOLUME} for the {side} panel"),
+            lines: Vec::new(),
+            buttons,
+            focus: focus.unwrap_or(0),
+            vertical: true,
+            danger: false,
+        }));
+    }
+
     fn sort_menu(&mut self) {
         let item = |label, key, sort| button(label, key, Reply::Sort(sort));
         let buttons = vec![
@@ -948,6 +997,10 @@ impl App {
             Reply::Close => {}
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),
+            Reply::Volume(panel, path) => {
+                self.active = panel;
+                self.open_dir(&path);
+            }
             Reply::Start(kind, sources) => {
                 self.start_job(Request { kind, sources, destination: None });
             }

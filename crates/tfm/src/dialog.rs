@@ -49,7 +49,7 @@ pub struct Choice {
 }
 
 pub struct Button {
-    pub label: &'static str,
+    pub label: String,
     pub hotkey: char,
     pub reply: Reply,
 }
@@ -61,11 +61,13 @@ pub enum Reply {
     Answer(JobId, Answer),
     AskName(JobId),
     Sort(SortKey),
+    /// Show a volume in a panel (0 is the left one).
+    Volume(usize, PathBuf),
     Quit,
 }
 
-pub fn button(label: &'static str, hotkey: char, reply: Reply) -> Button {
-    Button { label, hotkey, reply }
+pub fn button(label: impl Into<String>, hotkey: char, reply: Reply) -> Button {
+    Button { label: label.into(), hotkey, reply }
 }
 
 impl Choice {

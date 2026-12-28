@@ -1,6 +1,6 @@
 //! Drawing. Uses the terminal's own colours, so it follows light and dark themes.
 
-use crate::app::{App, PanelView, RunningJob};
+use crate::app::{App, PanelView, RunningJob, VOLUME};
 use crate::dialog::{Choice, Dialog, InputDialog, Purpose};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::input::TextInput;
@@ -24,6 +24,7 @@ const TIME_WIDTH: usize = 12;
 
 const HELP: &str = "\
  F1   Ctrl+G   This help
+ F2   Ctrl+Z   Volume (drive) menu
  F3   Ctrl+V   View
  F4   Ctrl+E   Edit in $EDITOR
  F5   Ctrl+C   Copy
@@ -34,6 +35,7 @@ const HELP: &str = "\
  F10  Ctrl+Q   Quit
  Shift+F6   Ctrl+R   Rename in place
  Shift+F8   Ctrl+W   Delete permanently
+ Alt+F1   Alt+F2     Volume for the left, right panel
  Ctrl+F3…F7          Sort: name, extension, modified, size, none
 
 Panels
@@ -113,6 +115,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     draw_command_line(f, app, command);
     let labels = [
         (1, "Help"),
+        (2, VOLUME),
         (3, "View"),
         (4, "Edit"),
         (5, "Copy"),
@@ -129,8 +132,16 @@ fn draw_main(f: &mut Frame, app: &mut App) {
 fn draw_keys(f: &mut Frame, labels: &[(u8, &'static str)], area: Rect) -> Vec<(Rect, KeyEvent)> {
     let mut rest = area;
     let mut buttons = Vec::new();
+    // Leave out spaces if that makes the line fit.
+    let text: usize = labels.iter().map(|(n, l)| format!("F{n}{l} ").width()).sum();
+    let room = area.width as usize;
+    let (before, after) = match labels.len() {
+        n if text + 2 * n <= room + 1 => (" ", " "),
+        n if text + n <= room + 1 => ("", " "),
+        _ => ("", ""),
+    };
     for (n, label) in labels {
-        let key = Span::from(format!(" F{n} ")).fg(ACCENT).bold();
+        let key = Span::from(format!("{before}F{n}{after}")).fg(ACCENT).bold();
         let line = Line::from(vec![key, Span::from(*label), Span::from(" ")]);
         let width = (line.width() as u16).min(rest.width);
         let place = Rect { width, ..rest };
@@ -403,7 +414,8 @@ fn draw_input(f: &mut Frame, d: &InputDialog) -> Vec<(Rect, KeyEvent)> {
 
 /// Returns where each button can be clicked.
 fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
-    let width = if c.vertical { 50 } else { dialog_width(f) };
+    let longest = c.buttons.iter().map(|b| b.label.width() as u16 + 10).max().unwrap_or(0);
+    let width = if c.vertical { longest.max(50) } else { dialog_width(f) };
     let text = Paragraph::new(c.lines.join("\n")).wrap(Wrap { trim: false });
     let buttons: Vec<(Span, KeyEvent)> = c
         .buttons
@@ -432,20 +444,24 @@ fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
             row.push(b);
         }
     }
-    let text_height = text.line_count(room as u16) as u16;
-    let height = text_height + 1 + rows.len() as u16;
+    let text_height = if c.lines.is_empty() { 0 } else { text.line_count(room as u16) as u16 };
+    let gap = text_height.min(1);
+    let height = text_height + gap + rows.len() as u16;
     let colour = if c.danger { Color::Red } else { ACCENT };
     let inner = frame(f, &c.title, colour, width, height);
     // On a tiny screen, the buttons matter more than the text.
     let [text_area, _, button_area] = Layout::vertical([
         Constraint::Fill(1),
-        Constraint::Length(1),
+        Constraint::Length(gap),
         Constraint::Length(rows.len() as u16),
     ])
     .areas(inner);
     f.render_widget(text, text_area);
     let mut places = Vec::new();
-    for (row, line) in rows.into_iter().zip(button_area.rows()) {
+    // A menu longer than the screen scrolls to its focus.
+    let focus = if c.vertical { c.focus + 1 } else { 0 };
+    let skip = focus.saturating_sub(button_area.height as usize);
+    for (row, line) in rows.into_iter().skip(skip).zip(button_area.rows()) {
         let spare = line.width.saturating_sub(row_width(&row) as u16);
         let mut x = if c.vertical { 0 } else { spare / 2 };
         for (button, key) in row {

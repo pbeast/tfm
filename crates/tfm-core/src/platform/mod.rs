@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -15,7 +15,20 @@ mod other;
 /// Receives the bytes copied so far in the current file; returns false to cancel.
 pub type CopyProgress<'a> = dyn FnMut(u64) -> bool + 'a;
 
+/// A mounted volume, or a drive on Windows.
+#[derive(Debug, Clone)]
+pub struct Volume {
+    pub name: String,
+    pub path: PathBuf,
+    /// Free and total bytes, where known.
+    pub space: Option<(u64, u64)>,
+}
+
 pub trait Platform: Send + Sync {
+    /// The volumes a user would expect to see, the startup volume first. Must not wait for
+    /// network volumes that don't respond.
+    fn volumes(&self) -> io::Result<Vec<Volume>>;
+
     /// Copies a regular file or a symbolic link (as a link) with its metadata. `dst` must not exist.
     fn copy_file(&self, src: &Path, dst: &Path, progress: &mut CopyProgress) -> io::Result<()>;
 
