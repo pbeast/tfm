@@ -11,6 +11,9 @@ tfm-core = { path = "../tfm-core" }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 unicode-width = "0.2"
+image = { version = "0.25", default-features = false }
+# Without "chafa", which needs a C library and is only for terminals that can't show images.
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

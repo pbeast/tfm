@@ -10,7 +10,8 @@ tfm [LEFT FOLDER] [RIGHT FOLDER]
 Press **F1** (or **Ctrl+G**) for the keys. Every F-key action also has a Ctrl+letter shortcut, such as Ctrl+C for
 copy (F5).
 
-**Ctrl+Q** previews the current file or folder in the other panel.
+**Ctrl+Q** previews the current file or folder in the other panel. Pictures need a terminal that can
+show them, such as Ghostty, iTerm2, kitty or WezTerm.
 
 With the mouse, right click selects a file, dragging with the right button selects several, and double click opens a file or folder.
 

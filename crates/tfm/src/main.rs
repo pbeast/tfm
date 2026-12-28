@@ -4,6 +4,7 @@ mod app;
 mod dialog;
 mod draw;
 mod format;
+mod images;
 mod input;
 
 use app::{App, Effect};
@@ -16,7 +17,8 @@ use ratatui::crossterm::execute;
 #[cfg(not(windows))]
 use ratatui::crossterm::style::Print;
 use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    BeginSynchronizedUpdate, Clear, ClearType, EndSynchronizedUpdate, EnterAlternateScreen,
+    LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use std::io::{self, Write, stdout};
 use std::path::PathBuf;
@@ -73,6 +75,7 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
     }));
     let mut terminal = ratatui::try_init()?;
     let result = input_modes_on().and_then(|()| run(&mut terminal, &mut app));
+    app.images.forget();
     let _ = input_modes_off();
     ratatui::restore();
     if !app.jobs.is_empty() {
@@ -114,8 +117,20 @@ fn ignore_interrupts() {
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     loop {
+        if app.preview.is_some() {
+            app.images.detect();
+        }
         app.tick();
+        // The terminal shows all changes at once, so that clearing doesn't flicker.
+        execute!(stdout(), BeginSynchronizedUpdate)?;
+        if app.update_images() {
+            // Not `terminal.clear()`, which waits for the terminal to report the cursor. Emptying
+            // ratatui's record of the screen makes it draw everything again.
+            execute!(stdout(), Clear(ClearType::All))?;
+            terminal.swap_buffers();
+        }
         terminal.draw(|f| draw::draw(f, app))?;
+        execute!(stdout(), EndSynchronizedUpdate)?;
         if !event::poll(app.refresh_interval())? {
             continue;
         }
@@ -128,6 +143,10 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             }
             _ => None,
         };
+        if effect.is_some() {
+            // Pictures don't survive leaving tfm's screen.
+            app.images.forget();
+        }
         match effect {
             None => {}
             Some(Effect::Quit) => return Ok(()),

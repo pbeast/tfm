@@ -668,3 +668,63 @@ fn exit_quits() {
     t.text("exit");
     assert!(matches!(t.press(KeyCode::Enter), Some(Effect::Quit)));
 }
+
+impl Test {
+    /// Ticks until the picture is ready to draw, and returns whether the screen was cleared.
+    fn picture(&mut self) -> bool {
+        self.screen(100, 12);
+        self.preview();
+        let mut cleared = self.app.update_images();
+        while self.app.images.is_waiting() {
+            std::thread::sleep(Duration::from_millis(5));
+            cleared |= self.app.update_images();
+        }
+        cleared
+    }
+
+    fn picture_visible(&self) -> bool {
+        self.app.images.visible(Rect::new(0, 0, 100, 100)).is_some()
+    }
+}
+
+#[test]
+fn pictures_come_and_go() {
+    use ratatui_image::picker::ProtocolType;
+    for protocol in [ProtocolType::Kitty, ProtocolType::Iterm2, ProtocolType::Sixel] {
+        let mut t = Test::new();
+        for (name, width) in [("a.png", 900), ("b.png", 30)] {
+            image::DynamicImage::new_rgb8(width, 90).save(t.path("left").join(name)).unwrap();
+        }
+        t.app.reload();
+        t.app.images.pretend(protocol);
+        t.on("a.png");
+        t.ctrl('q');
+        assert!(!t.picture(), "nothing to clear yet");
+        assert!(t.picture_visible());
+        assert!(t.preview().contains("PNG, 900 × 90"));
+        // A message in the status line doesn't change the picture.
+        t.app.notice = Some("hello".into());
+        assert!(!t.picture());
+        // A dialog hides it, and it comes back.
+        t.ctrl('g');
+        assert!(t.app.update_images() && !t.picture_visible());
+        t.press(KeyCode::Esc);
+        assert!(!t.app.update_images() && t.picture_visible());
+        // Another picture, then a text.
+        t.on("b.png");
+        assert!(t.picture() && t.picture_visible());
+        t.on("one.txt");
+        assert!(t.picture() && !t.picture_visible());
+    }
+}
+
+#[test]
+fn terminals_without_images_get_a_description() {
+    let mut t = Test::new();
+    image::DynamicImage::new_rgb8(20, 10).save(t.path("left/a.png")).unwrap();
+    t.app.reload();
+    t.on("a.png");
+    t.ctrl('q');
+    let screen = t.preview();
+    assert!(screen.contains("PNG, 20 × 10") && screen.contains("can't show images"), "{screen}");
+}

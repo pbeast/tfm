@@ -2,6 +2,8 @@
 //! huge folder never holds up the user.
 
 use crate::platform::Platform;
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -22,10 +24,17 @@ const TAB: usize = 4;
 const DELAY: Duration = Duration::from_millis(40);
 const REPORT_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Larger pictures are scaled down, to keep little in memory.
+const MAX_PIXELS: u32 = 1600;
+/// Decoding a photo can take hundreds of megabytes for a moment, so do one at a time.
+static DECODING: Mutex<()> = Mutex::new(());
+
 static SYNTAXES: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 /// Uses the terminal's own colours, so it fits light and dark ones.
 static THEME: LazyLock<Theme> =
     LazyLock::new(|| two_face::theme::extra().get(EmbeddedThemeName::Ansi).clone());
+
+pub type Picture = DynamicImage;
 
 /// A piece of text in one style.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +70,15 @@ pub enum Content {
         cut: bool,
     },
     Folder(FolderInfo),
+    Image {
+        format: &'static str,
+        width: u32,
+        height: u32,
+        /// Only if asked for, and once it is decoded.
+        picture: Option<Arc<Picture>>,
+        /// Why it can't be decoded.
+        problem: Option<String>,
+    },
     /// Not text.
     Binary,
     /// Reading it would download it from the cloud.
@@ -104,18 +122,20 @@ impl Drop for Preview {
 
 impl Preview {
     /// Starts reading. With `old`, an earlier preview of the same item, that one stays visible
-    /// until the new one is complete.
+    /// until the new one is complete. `pictures` asks for the picture of an image, not just its
+    /// description.
     pub fn start(
         platform: Arc<dyn Platform>,
         path: PathBuf,
         stamp: (u64, Option<SystemTime>),
         old: Option<&Preview>,
+        pictures: bool,
     ) -> Preview {
         let content = old.map_or(Content::Loading, |o| o.shared.state().content.clone());
         let refresh = !matches!(content, Content::Loading);
         let state = Mutex::new(State { content, done: false });
         let shared = Arc::new(Shared { state, cancelled: AtomicBool::new(false) });
-        let worker = Worker { platform, shared: shared.clone(), refresh };
+        let worker = Worker { platform, shared: shared.clone(), refresh, pictures };
         let item = path.clone();
         thread::spawn(move || {
             thread::sleep(DELAY);
@@ -145,6 +165,7 @@ struct Worker {
     platform: Arc<dyn Platform>,
     shared: Arc<Shared>,
     refresh: bool,
+    pictures: bool,
 }
 
 impl Worker {
@@ -224,7 +245,7 @@ impl Worker {
             }
         }
         if bytes.contains(&0) {
-            return Ok(Content::Binary);
+            return Ok(self.image(path).unwrap_or(Content::Binary));
         }
         let text = String::from_utf8_lossy(&bytes);
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
@@ -253,6 +274,55 @@ impl Worker {
             });
         }
         Ok(Content::Text { lines, language, cut })
+    }
+}
+
+impl Worker {
+    /// `None` if it isn't an image in a known format.
+    fn image(&self, path: &Path) -> Option<Content> {
+        let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        let format = match reader.format()? {
+            image::ImageFormat::Bmp => "BMP",
+            image::ImageFormat::Gif => "GIF",
+            image::ImageFormat::Ico => "ICO",
+            image::ImageFormat::Jpeg => "JPEG",
+            image::ImageFormat::Png => "PNG",
+            image::ImageFormat::Tiff => "TIFF",
+            image::ImageFormat::WebP => "WebP",
+            _ => return None,
+        };
+        let mut decoder = reader.into_decoder().ok()?;
+        // Cameras save photos as the sensor sees them, with a note on how to turn them.
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let (mut width, mut height) = decoder.dimensions();
+        if matches!(
+            orientation,
+            Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH
+        ) {
+            (width, height) = (height, width);
+        }
+        let content = |picture, problem| Content::Image { format, width, height, picture, problem };
+        if !self.pictures {
+            return Some(content(None, None));
+        }
+        self.show(content(None, None));
+        let _one_at_a_time = DECODING.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.shared.cancelled() {
+            return Some(Content::Loading);
+        }
+        Some(match DynamicImage::from_decoder(decoder) {
+            Ok(mut picture) => {
+                if width.max(height) > MAX_PIXELS {
+                    picture = picture.thumbnail(MAX_PIXELS, MAX_PIXELS);
+                }
+                picture.apply_orientation(orientation);
+                content(Some(Arc::new(picture)), None)
+            }
+            Err(e) => content(None, Some(e.to_string())),
+        })
     }
 }
 
@@ -325,7 +395,11 @@ mod tests {
     use crate::platform::native;
 
     fn preview(path: &Path) -> Content {
-        let p = Preview::start(native(), path.to_path_buf(), (0, None), None);
+        preview_with(path, true)
+    }
+
+    fn preview_with(path: &Path, pictures: bool) -> Content {
+        let p = Preview::start(native(), path.to_path_buf(), (0, None), None, pictures);
         let start = Instant::now();
         while !p.is_done() {
             assert!(start.elapsed() < Duration::from_secs(20), "preview hangs");
@@ -402,6 +476,53 @@ mod tests {
         let expected = FolderInfo { bytes, files, folders: 2, ..Default::default() };
         let Content::Folder(info) = preview(dir.path()) else { panic!("not a folder") };
         assert_eq!(info, expected);
+    }
+
+    #[test]
+    fn images_by_content_scaled_down() {
+        let dir = tempfile::tempdir().unwrap();
+        // The name says nothing about the format.
+        let path = dir.path().join("photo.dat");
+        let picture = DynamicImage::new_rgb8(4000, 1000);
+        for (format, name) in [
+            (image::ImageFormat::Png, "PNG"),
+            (image::ImageFormat::Jpeg, "JPEG"),
+            (image::ImageFormat::Bmp, "BMP"),
+        ] {
+            picture.save_with_format(&path, format).unwrap();
+            let Content::Image { format, width, height, picture, .. } = preview(&path) else {
+                panic!("{name} is no image")
+            };
+            assert_eq!((format, width, height), (name, 4000, 1000));
+            let picture = picture.unwrap();
+            assert_eq!((picture.width(), picture.height()), (1600, 400));
+        }
+        let content = preview_with(&path, false);
+        assert!(matches!(content, Content::Image { picture: None, problem: None, .. }));
+        // Cut off in the middle.
+        picture.save_with_format(&path, image::ImageFormat::Png).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(matches!(preview(&path), Content::Image { picture: None, problem: Some(_), .. }));
+    }
+
+    #[test]
+    fn photos_are_turned_upright() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        DynamicImage::new_rgb8(40, 10).save(&path).unwrap();
+        let jpeg = fs::read(&path).unwrap();
+        // An EXIF block with one entry: orientation 6, "turn 90 degrees clockwise".
+        let exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend([0xff, 0xe1, 0, exif.len() as u8 + 2]);
+        bytes.extend(exif);
+        bytes.extend(&jpeg[2..]);
+        fs::write(&path, bytes).unwrap();
+        let Content::Image { width, height, picture: Some(p), .. } = preview(&path) else {
+            panic!("no picture")
+        };
+        assert_eq!((width, height, p.width(), p.height()), (10, 40, 10, 40));
     }
 
     #[test]

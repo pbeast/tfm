@@ -2,11 +2,12 @@
 //! needs the real terminal back to `main` as an [`Effect`].
 
 use crate::dialog::{Choice, Dialog, InputDialog, JobId, Purpose, Reply, button};
+use crate::images::Images;
 use crate::input::TextInput;
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Position, Rect, Size};
 use std::ffi::OsString;
 use std::io;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
@@ -17,7 +18,7 @@ use tfm_core::mask::{Mask, MaskMode};
 use tfm_core::ops::{self, Answer, Destination, Job, OpKind, Question, Request, Summary};
 use tfm_core::panel::{Kind, Panel, SortKey, display};
 use tfm_core::platform::Platform;
-use tfm_core::preview::Preview;
+use tfm_core::preview::{Content, Preview};
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -65,6 +66,8 @@ pub struct PreviewView {
     /// Whether the arrow keys scroll it.
     pub focused: bool,
     pub area: Rect,
+    /// Space for a picture; kept up to date by drawing.
+    pub room: Size,
 }
 
 pub struct RunningJob {
@@ -92,6 +95,7 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub viewer: Option<ViewerState>,
     pub preview: Option<PreviewView>,
+    pub images: Images,
     pub quick_find: Option<String>,
     /// Places on the screen that act like a key when clicked; kept up to date by drawing.
     pub buttons: Vec<(Rect, KeyEvent)>,
@@ -198,6 +202,7 @@ impl App {
             dialog: None,
             viewer: None,
             preview: None,
+            images: Images::default(),
             quick_find: None,
             last_click: None,
             last_press: None,
@@ -262,9 +267,26 @@ impl App {
         let preview = self.preview.as_ref().and_then(|v| v.preview.as_ref());
         Duration::from_millis(match preview {
             Some(p) if !p.is_done() => 50,
+            Some(_) if self.images.is_waiting() => 20,
             _ if !self.jobs.is_empty() => 100,
             _ => 500,
         })
+    }
+
+    /// Decides on the picture for the next drawing. Returns whether the screen has to be cleared,
+    /// to remove the one that is there.
+    pub fn update_images(&mut self) -> bool {
+        // Text drawn over a picture would be covered by it, or cut a hole into it.
+        let covered = self.dialog.is_some() || self.viewer.is_some();
+        let view = self.preview.as_ref().filter(|_| !covered);
+        let wanted = view.and_then(|v| {
+            let picture = v.preview.as_ref()?.with(|content, _| match content {
+                Content::Image { picture, .. } => picture.clone(),
+                _ => None,
+            })?;
+            (v.room.width > 0 && v.room.height > 0).then_some((picture, v.room))
+        });
+        self.images.update(wanted)
     }
 
     /// Makes the preview follow the cursor, and changes to the file.
@@ -283,7 +305,8 @@ impl App {
                 if old.is_none() {
                     view.top = 0;
                 }
-                Some(Preview::start(self.platform.clone(), path, stamp, old.as_ref()))
+                let pictures = self.images.supported();
+                Some(Preview::start(self.platform.clone(), path, stamp, old.as_ref(), pictures))
             }
         };
     }

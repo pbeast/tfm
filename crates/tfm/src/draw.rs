@@ -3,10 +3,11 @@
 use crate::app::{App, PanelView, PreviewView, RunningJob, VOLUME};
 use crate::dialog::{Choice, Dialog, InputDialog, Purpose};
 use crate::format::{fit, full_time, short_time, shorten, size};
+use crate::images::Images;
 use crate::input::TextInput;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
@@ -113,7 +114,10 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             Some(view) if i != app.active => {
                 // Covered by the preview, so nothing there can be clicked.
                 app.panels[i].list = Rect::default();
-                draw_preview(f, view, area);
+                draw_preview(f, view, &app.images, area);
+                // As if there were always a status line, because every change of size means
+                // preparing the picture again.
+                view.room.height = view.room.height.saturating_sub(u16::from(status.is_none()));
             }
             preview => {
                 let focused = i == app.active && !preview.as_ref().is_some_and(|v| v.focused);
@@ -276,7 +280,7 @@ fn draw_panel(f: &mut Frame, view: &mut PanelView, active: bool, focused: bool, 
     f.render_widget(line, footer);
 }
 
-fn draw_preview(f: &mut Frame, view: &mut PreviewView, area: Rect) {
+fn draw_preview(f: &mut Frame, view: &mut PreviewView, images: &Images, area: Rect) {
     view.area = area;
     let Some(preview) = &view.preview else { return };
     let name = preview.path.file_name().unwrap_or(preview.path.as_os_str());
@@ -293,6 +297,8 @@ fn draw_preview(f: &mut Frame, view: &mut PreviewView, area: Rect) {
         .padding(Padding::horizontal(1))
         .title_top(Line::from(title).style(title_style).centered());
     let inner = block.inner(area);
+    view.room = Size::new(inner.width, inner.height);
+    let picture = images.visible(inner);
     let (text, note) = preview.with(|content, done| {
         let (lines, note) = match content {
             Content::Text { lines, language, cut } => {
@@ -304,6 +310,23 @@ fn draw_preview(f: &mut Frame, view: &mut PreviewView, area: Rect) {
             Content::Folder(info) => {
                 let note = if done { "folder" } else { "counting…" };
                 (folder_lines(info, preview), note.into())
+            }
+            Content::Image { format, width, height, picture: decoded, problem } => {
+                let about = format!("{format}, {width} × {height}");
+                // While it is on its way, show nothing rather than a text that flashes by.
+                if picture.is_some() || (images.supported() && !done) || images.is_waiting() {
+                    return (Vec::new(), about);
+                }
+                let mut lines = vec![detail("Image", about.clone())];
+                lines.extend(file_lines(preview));
+                let why = match problem {
+                    Some(p) => format!("Can't show it: {p}"),
+                    None if !images.supported() => "This terminal can't show images.".into(),
+                    None if decoded.is_some() => String::new(),
+                    None => "Can't show it.".into(),
+                };
+                lines.push(Line::from(why).style(DIM));
+                (lines, about)
             }
             Content::Loading => (Vec::new(), "reading…".into()),
             Content::Binary => {
@@ -327,6 +350,9 @@ fn draw_preview(f: &mut Frame, view: &mut PreviewView, area: Rect) {
     let block = block.title_bottom(Line::from(format!(" {note} ")).style(DIM).right_aligned());
     f.render_widget(block, area);
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), inner);
+    if let Some((protocol, place)) = picture {
+        f.render_widget(ratatui_image::Image::new(protocol), place);
+    }
 }
 
 fn preview_line(pieces: &[Piece]) -> Line<'static> {
