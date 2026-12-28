@@ -1,6 +1,7 @@
 //! Previews of files and folders, prepared on a thread of their own so that a slow disk or a
 //! huge folder never holds up the user.
 
+use crate::certificate;
 use crate::highlight::{Highlighter, Style};
 use crate::platform::Platform;
 use image::metadata::Orientation;
@@ -52,7 +53,7 @@ pub enum Content {
     Loading,
     Text {
         lines: Vec<Vec<Piece>>,
-        /// Name of the language, or "Plain Text".
+        /// Name of the language, "Plain Text", or what the lines describe.
         language: String,
         /// Whether the file goes on.
         cut: bool,
@@ -232,6 +233,12 @@ impl Worker {
                 bytes.truncate(end + 1);
             }
         }
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        if let Some(found) = certificate::describe(path, &bytes, now.as_secs() as i64) {
+            let line = |l: &certificate::Line| clean(l.iter().map(|(s, text)| (*s, text.as_str())));
+            let lines = found.lines.iter().map(line).collect();
+            return Ok(Content::Text { lines, language: found.kind, cut });
+        }
         if bytes.contains(&0) {
             return Ok(self.image(path).unwrap_or(Content::Binary));
         }
@@ -401,6 +408,16 @@ mod tests {
         assert_eq!((&lines[0], &lines[1]), (&"a   b·[31m".into(), &String::new()));
         assert_eq!(lines[2].chars().count(), MAX_LINE + 1);
         assert_eq!((language, cut), ("Plain Text", false));
+    }
+
+    #[test]
+    fn certificates_are_described() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.crt");
+        fs::write(&path, include_bytes!("../tests/certs/chain.pem")).unwrap();
+        let content = preview(&path);
+        let (lines, kind, _) = text(&content);
+        assert_eq!((lines[0].as_str(), kind), ("example.test", "2 certificates"));
     }
 
     #[test]

@@ -71,7 +71,9 @@ folder. Tab, a click or the wheel moves between the panel and the preview, to sc
 own thread, which stops as soon as the cursor moves on. Counting doesn't follow links or enter other volumes, and
 nothing is downloaded from the cloud for a preview. Highlighting uses syntect with bat's languages (the `two-face`
 crate) and the terminal's own colours. The viewer highlights the first 4 MB of a file, from the top and in the
-background, because the colours of a line depend on everything before it; the rest is shown without colours. Images (BMP, GIF, ICO, JPEG, PNG, TIFF, WebP) are shown with the
+background, because the colours of a line depend on everything before it; the rest is shown without colours. Certificates, requests, revocation lists and
+keys (PEM, DER, PKCS #7) are described instead of shown: names, dates, key, fingerprint. That says nothing about whether
+a certificate can be trusted. A private key is never shown, only its kind. Images (BMP, GIF, ICO, JPEG, PNG, TIFF, WebP) are shown with the
 terminal's own protocol: Kitty, iTerm2 or Sixel, through `ratatui-image`. tfm asks the terminal what it supports when the
 preview is first opened. Other terminals get the format and dimensions as text; there is deliberately no picture made of
 coloured blocks. A dialog hides the picture, since the two can't overlap. While the preview is open, copying still goes to the folder of the covered panel.

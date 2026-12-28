@@ -8,7 +8,9 @@ publish.workspace = true
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+sha2 = "0.10"
 unicode-normalization = "0.1"
+x509-parser = "0.18"
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 # More languages than syntect itself has, such as TOML and TypeScript.
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
