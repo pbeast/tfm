@@ -64,7 +64,8 @@ Windows the properties window is still to be done.
 Mouse: a click activates the panel and moves the cursor, a right click selects or deselects (dragging continues that
 over more entries, and scrolls past the edge), a double click opens as Enter does (whatever is on the command line),
 and the wheel scrolls like the arrow keys. The F-keys in the bottom line, dialog buttons and the keys named in dialogs
-can be clicked, which does the same as pressing the key. A second click at the same place within half a second doesn't
+can be clicked, which does the same as pressing the key. A click on the sort order in a panel's bottom-right corner
+activates that panel and opens the sort menu. A second click at the same place within half a second doesn't
 press a button, so that a double click can't answer the next question as well. tfm asks for clicks and the wheel, and
 for movement only while a button is held, and turns reporting off while a command or editor runs.
 

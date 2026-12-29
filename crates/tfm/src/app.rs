@@ -45,6 +45,8 @@ pub struct PanelView {
     pub top: usize,
     /// Where the entries are on the screen; kept up to date by drawing.
     pub list: Rect,
+    /// Where the sort order is on the screen, to click it; kept up to date by drawing.
+    pub sort_label: Rect,
 }
 
 /// Selecting by dragging with the right button.
@@ -193,7 +195,12 @@ impl App {
     pub fn new(platform: Arc<dyn Platform>, left: &Path, right: &Path) -> io::Result<App> {
         let view = |p: &Path| {
             let panel = Panel::new(platform.clone(), p)?;
-            Ok::<_, io::Error>(PanelView { panel, top: 0, list: Rect::default() })
+            Ok::<_, io::Error>(PanelView {
+                panel,
+                top: 0,
+                list: Rect::default(),
+                sort_label: Rect::default(),
+            })
         };
         Ok(App {
             panels: [view(left)?, view(right)?],
@@ -559,6 +566,14 @@ impl App {
         let last = self.last_click.take();
         if let Some(view) = &mut self.preview {
             view.focused = view.area.contains(at);
+        }
+        let on_sort = self.panels.iter().position(|v| v.sort_label.contains(at));
+        if let (MouseButton::Left, Some(i)) = (button, on_sort) {
+            self.active = i;
+            // So that a double click can't also choose from the menu.
+            self.last_press = Some((Instant::now(), at));
+            self.sort_menu();
+            return None;
         }
         let i = self.panels.iter().position(|v| v.list.contains(at))?;
         self.active = i;

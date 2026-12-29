@@ -436,6 +436,35 @@ fn footer_keys_can_be_clicked() {
 }
 
 #[test]
+fn clicking_the_sort_order_opens_the_sort_menu() {
+    let mut t = Test::new();
+    t.app.panels[1].panel.sort_by(SortKey::Size);
+    // In the inactive panel: activates it, so that the menu sorts that one.
+    t.click_text("size ↓");
+    assert_eq!((t.app.active, t.choice().title.as_str()), (1, "Sort by"));
+    t.press(KeyCode::Char('e'));
+    let sorts = |t: &Test| [t.app.panels[0].panel.sort, t.app.panels[1].panel.sort];
+    assert_eq!(sorts(&t), [SortKey::Name, SortKey::Extension]);
+    t.click_text("name ↓");
+    t.press(KeyCode::Char('m'));
+    assert_eq!((t.app.active, sorts(&t)), (0, [SortKey::Modified, SortKey::Extension]));
+    // The text after the sort order isn't part of it, but moves it.
+    t.app.panel_mut().set_show_hidden(true);
+    t.click_text("hidden shown");
+    assert!(t.app.dialog.is_none());
+    t.click_text("modified ↓");
+    assert_eq!(t.choice().title, "Sort by");
+    t.press(KeyCode::Esc);
+    // Covered by the preview.
+    t.screen(100, 20);
+    let covered = t.app.panels[1].sort_label;
+    t.ctrl('q');
+    t.screen(100, 20);
+    t.mouse(MouseEventKind::Down(MouseButton::Left), covered.x, covered.y);
+    assert!(t.app.dialog.is_none());
+}
+
+#[test]
 fn mask_dialog_can_include_folders() {
     let mut t = Test::new();
     let count = |t: &Test| t.app.panel().selection_summary().0;

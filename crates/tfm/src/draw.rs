@@ -62,6 +62,7 @@ Mouse
  Wheel   Scroll          Double click   Open, run
  Drag with the right button to select or deselect several
  The F-keys in the bottom line and dialog buttons can be clicked
+ Click the sort order in a panel's corner for the sort menu
  To select text, hold Shift, Option or Fn (depends on the terminal)
 
 Command line
@@ -118,6 +119,7 @@ fn draw_main(f: &mut Frame, app: &mut App) {
             Some(view) if i != app.active => {
                 // Covered by the preview, so nothing there can be clicked.
                 app.panels[i].list = Rect::default();
+                app.panels[i].sort_label = Rect::default();
                 draw_preview(f, view, &app.images, area);
                 // As if there were always a status line, because every change of size means
                 // preparing the picture again.
@@ -224,12 +226,18 @@ fn draw_panel(f: &mut Frame, view: &mut PanelView, active: bool, focused: bool, 
         SortKey::Unsorted => "unsorted",
     };
     let arrow = if panel.reverse { "↑" } else { "↓" };
-    let hidden = if panel.show_hidden() { " · hidden shown" } else { "" };
+    let sort = format!(" {sort} {arrow}");
+    let hidden = if panel.show_hidden() { " · hidden shown " } else { " " };
+    // The title ends just before the corner.
+    let end = area.right().saturating_sub(1 + hidden.width() as u16);
+    let start = end.saturating_sub(sort.width() as u16).max(area.x + 1);
+    view.sort_label =
+        Rect::new(start, area.bottom().saturating_sub(1), end.saturating_sub(start), 1);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(border)
         .title_top(Line::from(format!(" {path} ")).style(title_style).centered())
-        .title_bottom(Line::from(format!(" {sort} {arrow}{hidden} ")).style(DIM).right_aligned());
+        .title_bottom(Line::from(format!("{sort}{hidden}")).style(DIM).right_aligned());
     let inner = block.inner(area);
     f.render_widget(block, area);
     let [list, footer] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
