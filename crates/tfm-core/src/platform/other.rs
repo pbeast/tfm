@@ -10,6 +10,12 @@ use std::process::Command;
 
 pub struct Other;
 
+#[cfg(windows)]
+fn is_program_name(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| ["exe", "bat", "cmd", "com"].iter().any(|p| e.eq_ignore_ascii_case(p)))
+}
+
 impl Platform for Other {
     fn volumes(&self) -> io::Result<Vec<Volume>> {
         #[cfg(windows)]
@@ -95,8 +101,17 @@ impl Platform for Other {
         #[cfg(unix)]
         return super::unix::is_program(path);
         #[cfg(windows)]
-        path.extension()
-            .is_some_and(|e| ["exe", "bat", "cmd", "com"].iter().any(|p| e.eq_ignore_ascii_case(p)))
+        is_program_name(path)
+    }
+
+    #[cfg(unix)]
+    fn is_executable(&self, _name: &OsStr, meta: &Metadata) -> bool {
+        super::unix::is_executable(meta)
+    }
+
+    #[cfg(windows)]
+    fn is_executable(&self, name: &OsStr, meta: &Metadata) -> bool {
+        meta.is_file() && is_program_name(Path::new(name))
     }
 
     fn explain_error(&self, _path: &Path, error: &io::Error) -> String {
@@ -132,6 +147,17 @@ impl Platform for Other {
         let mut c = Command::new(if cfg!(windows) { "explorer" } else { "xdg-open" });
         c.arg(file);
         c
+    }
+
+    #[cfg(windows)]
+    fn shift_held(&self) -> bool {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            safe fn GetAsyncKeyState(key: i32) -> i16;
+        }
+        const VK_SHIFT: i32 = 0x10;
+        // The highest bit says that it is down now.
+        GetAsyncKeyState(VK_SHIFT) < 0
     }
 
     fn quote(&self, name: &str) -> String {

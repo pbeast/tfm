@@ -1,0 +1,8 @@
+name = "One Dark"
+foreground = "#abb2bf"
+background = "#21252b"
+# Black, red, green, yellow, blue, magenta, cyan, white, and then the bright ones.
+palette = [
+    "#21252b", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf",
+    "#767676", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf",
+]

@@ -1,10 +1,12 @@
-//! Drawing. Uses the terminal's own colours, so it follows light and dark themes.
+//! Drawing. Uses only the terminal's own colours, so it follows light and dark ones. With a theme,
+//! `paint` replaces them at the end.
 
 use crate::app::{App, PanelView, PreviewView, RunningJob, VOLUME};
-use crate::dialog::{Choice, Dialog, InputDialog, Purpose};
+use crate::dialog::{Choice, Dialog, InputDialog, Purpose, Settings, SettingsFocus};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::images::Images;
 use crate::input::TextInput;
+use crate::paint::{self, Part};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
@@ -16,6 +18,7 @@ use tfm_core::mask::MaskMode;
 use tfm_core::ops::OpKind;
 use tfm_core::panel::{Entry, Kind, SortKey, display};
 use tfm_core::preview::{Content, FolderInfo, MAX_BYTES, Piece, Preview};
+use tfm_core::theme::{TERMINAL, Theme};
 use tfm_core::viewer::Row;
 use unicode_width::UnicodeWidthStr;
 
@@ -38,10 +41,11 @@ const HELP: &str = "\
  F6   Ctrl+X   Move or rename
  F7   Ctrl+K   Make folder
  F8   Ctrl+D   Move to Trash
- F9   Ctrl+L   Sort menu
+ F9   Ctrl+L   Sort menu; there T opens the settings
  F10  exit     Quit (type exit on the command line)
  Shift+F6   Ctrl+R   Rename in place
  Shift+F8   Ctrl+W   Delete permanently
+ Shift+F9            Settings: the colour theme
  Alt+F1   Alt+F2     Volume for the left, right panel
  Ctrl+F3…F7          Sort: name, extension, modified, size, none
 
@@ -83,10 +87,11 @@ Viewer
  F7 /  Search  n  Next      Esc q  Close";
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    if app.viewer.is_some() {
-        draw_viewer(f, app);
-    } else {
-        draw_main(f, app);
+    let parts = if app.viewer.is_some() { draw_viewer(f, app) } else { draw_main(f, app) };
+    if let Some(theme) = &app.theme {
+        for (place, part) in parts {
+            paint::apply(f.buffer_mut(), place, part, theme, app.truecolour);
+        }
     }
     if app.dialog.is_some() {
         // Nothing under a dialog can be clicked.
@@ -94,8 +99,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     match &app.dialog {
         None => {}
-        Some(Dialog::Input(d)) => app.buttons = draw_input(f, d),
+        Some(Dialog::Input(d)) => app.buttons = draw_input(f, d, cursor(app)),
         Some(Dialog::Choice(c)) => app.buttons = draw_choice(f, c),
+        Some(Dialog::Settings(s)) => app.buttons = draw_settings(f, s, app.theme.as_ref()),
         Some(Dialog::Help { scroll }) => {
             draw_help(f, *scroll);
             // Any key closes the help, and so does a click anywhere.
@@ -107,9 +113,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
     }
+    if let Some(theme) = &app.theme {
+        // Everything else already has its colours.
+        let all = f.area();
+        paint::apply(f.buffer_mut(), all, Part::Dialog, theme, app.truecolour);
+    }
 }
 
-fn draw_main(f: &mut Frame, app: &mut App) {
+/// Returns the parts of the screen, for the theme.
+fn draw_main(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     let status = status_line(app);
     let [panels, status_area, command, keys] = Layout::vertical([
         Constraint::Min(3),
@@ -154,31 +166,67 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         (9, "Sort"),
         (10, "Quit"),
     ];
+    let labels = labels.each_ref().map(if app.shift { shift_key } else { plain_key });
     app.buttons = draw_keys(f, &labels, keys);
     if let Some(place) = switch {
         app.buttons.push((place, KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL)));
     }
+    vec![
+        (panels, Part::Main),
+        (status_area, Part::Command),
+        (command, Part::Command),
+        (keys, Part::Keys),
+    ]
+}
+
+/// An F-key in the bottom line, and what clicking it does. Without that, it is shown as unavailable.
+type KeyLabel = (u8, &'static str, Option<KeyEvent>);
+
+fn plain_key(&(n, label): &(u8, &'static str)) -> KeyLabel {
+    (n, label, Some(KeyCode::F(n).into()))
+}
+
+/// What the F-key does together with Shift.
+fn shift_key(&(n, label): &(u8, &'static str)) -> KeyLabel {
+    let label = match n {
+        6 => "Rename",
+        8 => "Delete",
+        9 => "Settings",
+        _ => return (n, label, None),
+    };
+    (n, label, Some(KeyEvent::new(KeyCode::F(n), KeyModifiers::SHIFT)))
 }
 
 /// Draws the F-keys and returns where each one can be clicked.
-fn draw_keys(f: &mut Frame, labels: &[(u8, &'static str)], area: Rect) -> Vec<(Rect, KeyEvent)> {
+fn draw_keys(f: &mut Frame, labels: &[KeyLabel], area: Rect) -> Vec<(Rect, KeyEvent)> {
     let mut rest = area;
     let mut buttons = Vec::new();
+    let room = area.width as usize + 1;
+    let width = |labels: &[KeyLabel]| -> usize {
+        labels.iter().map(|(n, l, _)| format!("F{n}{l} ").width()).sum()
+    };
+    let mut labels = labels.to_vec();
+    if width(&labels) > room {
+        // What a key can do matters more than what it can't do now.
+        for (_, label, _) in labels.iter_mut().filter(|(_, _, key)| key.is_none()) {
+            *label = "";
+        }
+    }
     // Leave out spaces if that makes the line fit.
-    let text: usize = labels.iter().map(|(n, l)| format!("F{n}{l} ").width()).sum();
-    let room = area.width as usize;
+    let text = width(&labels);
     let (before, after) = match labels.len() {
-        n if text + 2 * n <= room + 1 => (" ", " "),
-        n if text + n <= room + 1 => ("", " "),
+        n if text + 2 * n <= room => (" ", " "),
+        n if text + n <= room => ("", " "),
         _ => ("", ""),
     };
-    for (n, label) in labels {
-        let key = Span::from(format!("{before}F{n}{after}")).fg(ACCENT).bold();
-        let line = Line::from(vec![key, Span::from(*label), Span::from(" ")]);
+    for (n, label, key) in labels {
+        let name = Span::from(format!("{before}F{n}{after}")).fg(ACCENT).bold();
+        let label = Span::styled(label, if key.is_some() { Style::new() } else { DIM });
+        let line = Line::from(vec![name, label, Span::from(" ")]);
         let width = (line.width() as u16).min(rest.width);
         let place = Rect { width, ..rest };
         f.render_widget(line, place);
-        buttons.push((place, KeyCode::F(*n).into()));
+        buttons.extend(key.map(|key| (place, key)));
         rest.x += width;
         rest.width -= width;
     }
@@ -474,11 +522,12 @@ fn folder_lines(info: &FolderInfo, preview: &Preview) -> Vec<Line<'static>> {
 
 fn entry_style(e: &Entry) -> Style {
     let style = match e.kind {
-        Kind::Parent | Kind::Dir => Style::new().bold(),
+        Kind::Parent | Kind::Dir => Style::new().fg(Color::Blue).bold(),
         Kind::LinkToDir => Style::new().fg(Color::Magenta).bold(),
         Kind::LinkToFile => Style::new().fg(Color::Magenta),
         Kind::BrokenLink => Style::new().fg(Color::Red),
-        Kind::Special => Style::new().fg(Color::Green),
+        Kind::Special => Style::new().fg(Color::Cyan),
+        Kind::File if e.executable => Style::new().fg(Color::Green),
         Kind::File => Style::new(),
     };
     if e.hidden { style.fg(Color::DarkGray) } else { style }
@@ -514,14 +563,37 @@ fn group(n: u64) -> String {
     out
 }
 
+/// How to show the cursor of a text field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cursor {
+    Terminal,
+    /// The terminal has one colour for its cursor, which can be invisible on a theme's background,
+    /// so with a theme tfm draws its own.
+    Drawn,
+    Hidden,
+}
+
+fn cursor(app: &App) -> Cursor {
+    if app.theme.is_some() { Cursor::Drawn } else { Cursor::Terminal }
+}
+
 /// Draws a text field, scrolled so that the cursor is visible, and places the cursor.
-fn draw_text_input(f: &mut Frame, input: &TextInput, area: Rect, style: Style) {
+fn draw_text_input(f: &mut Frame, input: &TextInput, area: Rect, style: Style, show: Cursor) {
     let width = area.width.max(1) as usize;
     let cursor = input.before_cursor().width();
     let scroll = (cursor + 1).saturating_sub(width);
     let text = Paragraph::new(input.text()).style(style).scroll((0, scroll as u16));
     f.render_widget(text, area);
-    f.set_cursor_position(Position::new(area.x + (cursor - scroll) as u16, area.y));
+    let place = Position::new(area.x + (cursor - scroll) as u16, area.y);
+    match show {
+        Cursor::Terminal => f.set_cursor_position(place),
+        Cursor::Drawn => {
+            if let Some(cell) = f.buffer_mut().cell_mut(place) {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+        }
+        Cursor::Hidden => {}
+    }
 }
 
 fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
@@ -531,7 +603,12 @@ fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
         Layout::horizontal([Constraint::Length(prompt.width() as u16), Constraint::Min(1)])
             .areas(area);
     f.render_widget(Span::from(prompt).style(DIM), left);
-    draw_text_input(f, &app.command, right, Style::new());
+    let cursor = match &app.dialog {
+        // The dialog's field has the cursor.
+        Some(Dialog::Input(_)) => Cursor::Hidden,
+        _ => cursor(app),
+    };
+    draw_text_input(f, &app.command, right, Style::new(), cursor);
 }
 
 // --- Dialogs ---
@@ -586,7 +663,7 @@ fn part(line: Rect, x: u16, width: u16) -> Rect {
 }
 
 /// Returns where the dialog can be clicked.
-fn draw_input(f: &mut Frame, d: &InputDialog) -> Vec<(Rect, KeyEvent)> {
+fn draw_input(f: &mut Frame, d: &InputDialog, cursor: Cursor) -> Vec<(Rect, KeyEvent)> {
     let checkbox = match d.purpose {
         Purpose::Mask { mode, folders } => {
             let mark = if folders { 'x' } else { ' ' };
@@ -605,7 +682,7 @@ fn draw_input(f: &mut Frame, d: &InputDialog) -> Vec<(Rect, KeyEvent)> {
         Layout::vertical([1, 1, extra, 1, 1].map(Constraint::Length)).areas(inner);
     f.render_widget(Line::from(shorten(&d.label, label.width as usize)), label);
     let style = if d.input.is_fresh() { CURSOR } else { Style::new().underlined() };
-    draw_text_input(f, &d.input, field, style);
+    draw_text_input(f, &d.input, field, style, cursor);
     let mut keys = vec![("Enter OK", KeyCode::Enter), ("Esc cancel", KeyCode::Esc)];
     if checkbox.is_some() {
         keys.insert(1, ("Tab select/deselect/invert", KeyCode::Tab));
@@ -678,6 +755,35 @@ fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
             f.render_widget(button, place);
             places.push((place, key));
         }
+    }
+    places
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_settings(f: &mut Frame, s: &Settings, theme: Option<&Theme>) -> Vec<(Rect, KeyEvent)> {
+    const NAME: usize = 24;
+    let inner = frame(f, "Settings", ACCENT, 50, 3);
+    let [setting, _, buttons] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+    let style = |focus| if s.focus == focus { CURSOR } else { Style::new() };
+    f.render_widget("Theme", setting);
+    let name = theme.map_or(TERMINAL, |t| &t.name);
+    let value = format!("{:^NAME$}", fit(name, NAME).trim_end());
+    let end = 12 + 3 + NAME as u16;
+    f.render_widget(Span::styled(value, style(SettingsFocus::Theme)), part(setting, 15, 24));
+    let mut places = Vec::new();
+    for (x, arrow, key) in [(12, " ‹ ", '<'), (end, " › ", '>')] {
+        let place = part(setting, x, 3);
+        f.render_widget(Span::from(arrow).fg(ACCENT).bold(), place);
+        places.push((place, KeyCode::Char(key).into()));
+    }
+    let labels =
+        [(" Save [S] ", SettingsFocus::Save, 's'), (" Cancel [C] ", SettingsFocus::Cancel, 'c')];
+    let mut x = buttons.width.saturating_sub(labels.iter().map(|l| l.0.width() as u16).sum()) / 2;
+    for (label, focus, key) in labels {
+        let place = part(buttons, x, label.width() as u16);
+        f.render_widget(Span::styled(label, style(focus)), place);
+        places.push((place, KeyCode::Char(key).into()));
+        x += place.width;
     }
     places
 }
@@ -755,13 +861,14 @@ fn viewer_line(row: &Row, left: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn draw_viewer(f: &mut Frame, app: &mut App) {
+/// Returns the parts of the screen, for the theme.
+fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     let [header, body, footer] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
             .areas(f.area());
     app.view_size = (body.width as usize, body.height as usize);
     app.buttons.clear();
-    let Some(state) = app.viewer.as_mut() else { return };
+    let Some(state) = app.viewer.as_mut() else { return Vec::new() };
     let rendered = state.is_rendered(app.rendered);
     let can_render = state.rendering.is_some();
     let document = state.rendering.as_ref().and_then(|r| r.document());
@@ -792,8 +899,9 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
     let lines = rows.into_iter().map(|row| viewer_line(&row, left));
     f.render_widget(Text::from_iter(lines), body);
 
-    if let Some(n) = &state.notice {
+    let bottom = if let Some(n) = &state.notice {
         f.render_widget(Line::from(format!(" {n}")).fg(ACCENT), footer);
+        Part::Command
     } else {
         let mut labels = vec![(2, "Wrap"), (4, "Hex"), (7, "Search"), (10, "Close")];
         if can_render {
@@ -802,6 +910,9 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
         if rendered {
             labels.remove(0);
         }
+        let labels: Vec<KeyLabel> = labels.iter().map(plain_key).collect();
         app.buttons = draw_keys(f, &labels, footer);
-    }
+        Part::Keys
+    };
+    vec![(header, Part::Main), (body, Part::Main), (footer, bottom)]
 }

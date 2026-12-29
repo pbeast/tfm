@@ -1,0 +1,8 @@
+name = "Monokai"
+foreground = "#fdfff1"
+background = "#272822"
+# Black, red, green, yellow, blue, magenta, cyan, white, and then the bright ones.
+palette = [
+    "#272822", "#f92672", "#a6e22e", "#e6db74", "#fd971f", "#ae81ff", "#66d9ef", "#fdfff1",
+    "#6e7066", "#f92672", "#a6e22e", "#e6db74", "#fd971f", "#ae81ff", "#66d9ef", "#fdfff1",
+]

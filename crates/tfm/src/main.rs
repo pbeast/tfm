@@ -6,12 +6,14 @@ mod draw;
 mod format;
 mod images;
 mod input;
+mod paint;
 
 use app::{App, Effect};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyEventKind,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, Event, KeyEventKind,
 };
 #[cfg(not(windows))]
 use ratatui::crossterm::event::{
@@ -27,7 +29,7 @@ use ratatui::crossterm::terminal::{
 use std::io::{self, Write, stdout};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "Usage: tfm [LEFT FOLDER] [RIGHT FOLDER]";
 
@@ -70,6 +72,12 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
         io::Error::other(format!("can't open {paths}: {}", platform.explain_error(&left, &e)))
     })?;
 
+    app.truecolour =
+        cfg!(windows) || std::env::var("COLORTERM").is_ok_and(|c| c == "truecolor" || c == "24bit");
+    // In a remote session, the keyboard in use isn't this computer's.
+    app.watch_shift = std::env::var_os("SSH_CONNECTION").is_none();
+    app.configure(tfm_core::config::default_path());
+
     ignore_interrupts();
     // If tfm panics, ratatui restores the screen and then calls this hook for the rest.
     let report = std::panic::take_hook();
@@ -88,9 +96,9 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
     result
 }
 
-/// Asks the terminal to report pastes, the mouse, and Ctrl+I as something else than Tab.
+/// Asks the terminal to report pastes, the focus, the mouse, and Ctrl+I as something else than Tab.
 fn input_modes_on() -> io::Result<()> {
-    execute!(stdout(), EnableBracketedPaste)?;
+    execute!(stdout(), EnableBracketedPaste, EnableFocusChange)?;
     // crossterm's EnableMouseCapture also reports every movement of the mouse, which tfm doesn't
     // use and which would be sent over the network in a remote session. This asks for clicks, the
     // wheel, and movement only while a button is held.
@@ -108,7 +116,7 @@ fn input_modes_on() -> io::Result<()> {
 fn input_modes_off() -> io::Result<()> {
     #[cfg(not(windows))]
     execute!(stdout(), PopKeyboardEnhancementFlags)?;
-    execute!(stdout(), DisableMouseCapture, DisableBracketedPaste)
+    execute!(stdout(), DisableMouseCapture, DisableFocusChange, DisableBracketedPaste)
 }
 
 /// Ctrl+C during a command should end the command, not tfm. The signal goes to both, so tfm
@@ -142,14 +150,20 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
         terminal.draw(|f| draw::draw(f, app))?;
         execute!(stdout(), EndSynchronizedUpdate)?;
-        if !event::poll(app.refresh_interval())? {
+        if !wait_for_event(app)? {
             continue;
         }
-        let effect = match event::read()? {
+        let event = event::read()?;
+        let effect = match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => app.key(key),
             Event::Mouse(mouse) => app.mouse(mouse),
             Event::Paste(text) => {
                 app.paste(&text);
+                None
+            }
+            Event::FocusGained | Event::FocusLost => {
+                app.focused = event == Event::FocusGained;
+                app.update_shift();
                 None
             }
             _ => None,
@@ -188,6 +202,24 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+/// Returns whether there is an event. Returns early when Shift changes what the screen shows.
+fn wait_for_event(app: &mut App) -> io::Result<bool> {
+    const SHIFT_INTERVAL: Duration = Duration::from_millis(40);
+    let end = Instant::now() + app.refresh_interval();
+    loop {
+        let mut wait = end.saturating_duration_since(Instant::now());
+        if app.watches_shift() {
+            wait = wait.min(SHIFT_INTERVAL);
+        }
+        if event::poll(wait)? {
+            return Ok(true);
+        }
+        if app.update_shift() || Instant::now() >= end {
+            return Ok(false);
         }
     }
 }

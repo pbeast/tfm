@@ -8,7 +8,7 @@ tfm [LEFT FOLDER] [RIGHT FOLDER]
 ```
 
 Press **F1** (or **Ctrl+G**) for the keys. Every F-key action also has a Ctrl+letter shortcut, such as Ctrl+C for
-copy (F5).
+copy (F5). While Shift is held, the bottom line shows what the F-keys do with it.
 
 **Ctrl+Q** previews the current file or folder in the other panel. Pictures need a terminal that can
 show them, such as Ghostty, iTerm2, kitty or WezTerm.
@@ -21,9 +21,18 @@ Ctrl+I from Tab, use Alt+Enter.
 
 **Space** selects the current file or folder and moves to the next one, as long as the command line is empty.
 
+**Shift+F9** (or **Ctrl+L**, then T) opens the settings, to choose a colour theme. Light: Catppuccin Latte,
+Solarized Light. Dark: Ayu Dark, Catppuccin Macchiato and Mocha, Dracula, Everforest Dark, GitHub Dark, Gruvbox Dark,
+Kanagawa, Monokai, Night Owl, Nord, One Dark, Rose Pine, Solarized Dark, Tokyo Night. And blue: Norton Commander.
+By default tfm uses the terminal's own colours, and so its theme. The
+choice is saved in `~/.config/tfm/config.toml` (`%APPDATA%\tfm\config.toml` on Windows).
+
 With the mouse, right click selects a file, dragging with the right button selects several, and double click opens a file or folder.
 
 If folders such as Desktop, Documents or the Trash can't be read, give your terminal app Full Disk Access in
 System Settings > Privacy & Security.
+
+The colours of the themes are those published by their projects, mostly as collected in
+[iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (MIT licence).
 
 See [docs/design.md](docs/design.md) for the design. Windows builds, but isn't supported yet.

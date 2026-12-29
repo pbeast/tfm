@@ -31,6 +31,8 @@ pub struct Entry {
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub hidden: bool,
+    /// A file the system would run, as far as the folder listing tells.
+    pub executable: bool,
 }
 
 impl Entry {
@@ -69,6 +71,8 @@ pub struct Panel {
     pub reverse: bool,
     show_hidden: bool,
     dir_modified: Option<SystemTime>,
+    /// Whether the executable permission means anything here.
+    marks_executables: bool,
 }
 
 impl Panel {
@@ -84,6 +88,7 @@ impl Panel {
             reverse: false,
             show_hidden: false,
             dir_modified: None,
+            marks_executables: true,
         };
         panel.open(path)?;
         Ok(panel)
@@ -137,7 +142,8 @@ impl Panel {
 
     // --- Reading folders ---
 
-    fn read(&self, path: &Path) -> io::Result<Vec<Entry>> {
+    /// Returns the entries, and whether the executable permission means anything there.
+    fn read(&self, path: &Path) -> io::Result<(Vec<Entry>, bool)> {
         let mut all = Vec::new();
         if path.parent().is_some() {
             all.push(Entry {
@@ -146,8 +152,10 @@ impl Panel {
                 size: 0,
                 modified: None,
                 hidden: false,
+                executable: false,
             });
         }
+        let marks_executables = self.platform.marks_executables(path);
         for item in fs::read_dir(path)? {
             let item = item?;
             // An entry can disappear between listing and reading it.
@@ -168,25 +176,27 @@ impl Panel {
             let name = item.file_name();
             all.push(Entry {
                 hidden: self.platform.is_hidden(&name, &meta),
+                executable: marks_executables && self.platform.is_executable(&name, &meta),
                 size: if kind == Kind::Dir { 0 } else { meta.len() },
                 modified: meta.modified().ok(),
                 name,
                 kind,
             });
         }
-        Ok(all)
+        Ok((all, marks_executables))
     }
 
     /// Opens a folder. On failure the panel stays as it was.
     pub fn open(&mut self, path: &Path) -> io::Result<()> {
         let dir_modified = path.metadata().and_then(|m| m.modified()).ok();
-        let all = self.read(path)?;
+        let (all, marks_executables) = self.read(path)?;
         let came_from = (self.path.parent() == Some(path))
             .then(|| self.path.file_name().map(OsStr::to_os_string))
             .flatten();
         self.dir_modified = dir_modified;
         self.path = path.to_path_buf();
         self.all = all;
+        self.marks_executables = marks_executables;
         self.selected.clear();
         self.cursor = 0;
         self.arrange();
@@ -201,10 +211,11 @@ impl Panel {
     pub fn reload(&mut self) -> io::Result<()> {
         let dir_modified = self.path.metadata().and_then(|m| m.modified()).ok();
         match self.read(&self.path) {
-            Ok(all) => {
+            Ok((all, marks_executables)) => {
                 let name = self.current().map(|e| e.name.clone());
                 self.dir_modified = dir_modified;
                 self.all = all;
+                self.marks_executables = marks_executables;
                 self.arrange();
                 if let Some(name) = name {
                     self.move_to_name(&name);
@@ -234,7 +245,11 @@ impl Panel {
         self.path.metadata().and_then(|m| m.modified()).ok() != self.dir_modified
             || self.all.iter().filter(|e| e.kind != Kind::Parent).any(|e| {
                 self.path.join(&e.name).symlink_metadata().is_ok_and(|m| {
-                    m.modified().ok() != e.modified || (!m.is_dir() && m.len() != e.size)
+                    let executable =
+                        self.marks_executables && self.platform.is_executable(&e.name, &m);
+                    m.modified().ok() != e.modified
+                        || (!m.is_dir() && m.len() != e.size)
+                        || executable != e.executable
                 })
             })
     }
@@ -496,6 +511,31 @@ mod tests {
         let (dir, p) = setup();
         assert!(!p.is_stale());
         fs::write(dir.path().join("b.txt"), "longer than before").unwrap();
+        assert!(p.is_stale());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_files_are_marked() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (dir, mut p) = setup();
+        let chmod = |mode| {
+            let path = dir.path().join("b.txt");
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let marked = |p: &Panel| -> Vec<String> {
+            p.entries().filter(|e| e.executable).map(Entry::display_name).collect()
+        };
+        symlink("b.txt", dir.path().join("link")).unwrap();
+        p.reload().unwrap();
+        assert!(marked(&p).is_empty() && !p.is_stale());
+        // Only the permission changes, which the panel has to notice.
+        chmod(0o755);
+        assert!(p.is_stale());
+        p.reload().unwrap();
+        assert_eq!(marked(&p), ["b.txt"]);
+        assert!(!p.is_stale());
+        chmod(0o644);
         assert!(p.is_stale());
     }
 

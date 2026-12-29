@@ -10,14 +10,14 @@ It targets macOS first; Windows support comes later.
 - Copying in the background with progress, cancel, and overwrite/skip/rename prompts.
 - Never lose data silently: nothing is overwritten or permanently deleted without an explicit answer.
 
-Not in v1: configuration file, plugins, Windows Recycle Bin.
+Not in v1: plugins, Windows Recycle Bin.
 After v1: extended Git support, file previews, fuzzy search, remote files.
 
 ## Structure
 
 | Part | Contents |
 |------|----------|
-| `crates/tfm-core` | Panels, masks, file operations, viewer model. No terminal code. |
+| `crates/tfm-core` | Panels, masks, file operations, viewer model, themes, configuration file. No terminal code. |
 | `crates/tfm-core/src/platform` | The `Platform` trait and one implementation per system. All OS-specific file code is here. |
 | `crates/tfm` | The `tfm` program: ratatui + crossterm drawing, keys, dialogs, running commands. |
 
@@ -44,6 +44,7 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | F8 | Ctrl+D | Move to Trash |
 | Shift+F8 | Ctrl+W | Delete permanently |
 | F9 | Ctrl+L | Sort menu |
+| Shift+F9 | Ctrl+L, then t | Settings |
 | F10 | `exit` on the command line | Quit |
 | Ctrl+Q | | Preview in the other panel, as in FAR |
 | Ctrl+] | F5 or R in the viewer | Source or rendered view of Markdown |
@@ -61,6 +62,11 @@ Ctrl+I and Tab are the same byte in traditional terminals. tfm turns on the kitt
 apart; terminals without it treat Ctrl+I as Tab, so Alt+Enter (Properties in Windows Explorer) does the same. Get Info is
 opened through Finder's "Show Info" service, because AppleScript would need the user's permission to control Finder. On
 Windows the properties window is still to be done.
+
+While Shift is held, the bottom line shows what the F-keys do with it; keys without such an action are dimmed. Terminals
+report Shift alone only in a mode of the kitty protocol in which characters composed with Option or dead keys get lost,
+so tfm asks macOS or Windows instead, 25 times a second while its window has the focus. That is the computer's own
+keyboard, so it doesn't work in SSH sessions; the keys themselves do.
 
 Mouse: a click activates the panel and moves the cursor, a right click selects or deselects (dragging continues that
 over more entries, and scrolls past the edge), a double click opens as Enter does (whatever is on the command line),
@@ -97,6 +103,27 @@ There is no reread key. tfm checks the panels every second for added, removed an
 folder is so large or slow that checking takes noticeable time.
 
 Masks use `*` and `?`, are separated by `,` or `;`, and exclude after `|`: `*.rs,*.toml|test*`.
+
+## Colours and themes
+
+tfm draws only with the 16 colours of the terminal's palette and its normal text and background, so by default it follows
+the terminal's own theme, whichever terminal that is. Folders are blue, executable files green, links magenta, broken
+links red, special files cyan and hidden entries grey.
+
+A theme is a terminal colour scheme: the same 16 colours, text and background, in a TOML file in
+`crates/tfm-core/themes`. `paint.rs` replaces the colours after everything is drawn, so nothing else knows about themes,
+and syntax highlighting follows them as well. To add a theme, add its file to the list in `theme.rs`. Colours that would be
+unreadable are corrected: a grey too close to the background, and the text on the cursor and other coloured backgrounds.
+A theme can also give the command line, the F-keys
+and dialogs colours of their own, as Norton Commander needs: grey dialogs over blue panels. With a theme tfm draws the text cursor itself, because the terminal's could be invisible. It never changes the terminal's
+own colours. Terminals that don't announce 24-bit colour in `COLORTERM` get the nearest of 256 colours.
+
+Whether a file is executable comes from its permission (on Windows, its extension), which reading the folder gives anyway.
+Volumes that can't store the permission and report it for every file (FAT, exFAT, NTFS, SMB, WebDAV) show no executables.
+This is only for the colour; Enter also looks into the file.
+
+The settings are in `config.toml`, in `$XDG_CONFIG_HOME/tfm` or `~/.config/tfm`, or `%APPDATA%\tfm` on Windows. Saving
+keeps comments and settings that tfm doesn't know. A file with a mistake is reported, not used, and never overwritten.
 
 ## Commands
 

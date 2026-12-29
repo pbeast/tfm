@@ -1,0 +1,29 @@
+name = "Norton Commander"
+foreground = "#55ffff"
+background = "#0000aa"
+# Black, red, green, yellow, blue, magenta, cyan, white, and then the bright ones.
+# The colours of a text screen, with the bright ones where they are read on blue. Folders are
+# drawn in blue, so here that is white.
+palette = [
+    "#000000", "#ff5555", "#55ff55", "#ffff55", "#ffffff", "#ff55ff", "#00aaaa", "#aaaaaa",
+    "#555555", "#aa0000", "#00aa00", "#aa5500", "#5555ff", "#aa00aa", "#55ffff", "#ffffff",
+]
+
+[command]
+foreground = "#aaaaaa"
+background = "#000000"
+accent = "#55ffff"
+dim = "#aaaaaa"
+
+[keys]
+foreground = "#000000"
+background = "#00aaaa"
+accent = "#aaaaaa"
+accent_background = "#000000"
+dim = "#004444"
+
+[dialog]
+foreground = "#000000"
+background = "#aaaaaa"
+accent = "#000000"
+dim = "#444444"

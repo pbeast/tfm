@@ -1,7 +1,10 @@
 //! Application state and what every key does. Knows nothing about drawing, and hands work that
 //! needs the real terminal back to `main` as an [`Effect`].
 
-use crate::dialog::{Choice, Dialog, InputDialog, JobId, Purpose, Reply, button};
+use crate::dialog::{
+    Choice, Dialog, InputDialog, JobId, Purpose, Reply, Settings, SettingsAction, SettingsFocus,
+    button,
+};
 use crate::images::Images;
 use crate::input::TextInput;
 use ratatui::crossterm::event::{
@@ -14,12 +17,14 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tfm_core::config;
 use tfm_core::mask::{Mask, MaskMode};
 use tfm_core::ops::{self, Answer, Destination, Job, OpKind, Question, Request, Summary};
 use tfm_core::panel::{Kind, Panel, SortKey, display};
 use tfm_core::platform::Platform;
 use tfm_core::preview::{Content, Preview};
 use tfm_core::render::{self, Page, Rendering};
+use tfm_core::theme::{self, Theme};
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -136,6 +141,18 @@ pub struct App {
     /// Whether files that have a rendered view show it, rather than their source.
     pub rendered: bool,
     pub images: Images,
+    /// Without one, the terminal's own colours.
+    pub theme: Option<Theme>,
+    /// Whether the terminal knows more than 256 colours.
+    pub truecolour: bool,
+    /// Whether the keyboard in use is this computer's, so that tfm can ask for the Shift key.
+    pub watch_shift: bool,
+    /// Whether the terminal's window or pane has the focus, as far as the terminal reports it.
+    pub focused: bool,
+    /// Whether Shift is held, so that the bottom line shows what the F-keys do with it.
+    pub shift: bool,
+    /// The configuration file.
+    config: Option<PathBuf>,
     pub quick_find: Option<String>,
     /// Places on the screen that act like a key when clicked; kept up to date by drawing.
     pub buttons: Vec<(Rect, KeyEvent)>,
@@ -167,6 +184,7 @@ enum Action {
     Trash,
     Delete,
     SortMenu,
+    Settings,
     Quit,
     Sort(SortKey),
     Mask,
@@ -192,6 +210,7 @@ fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
         2 if mods == KeyModifiers::ALT => Action::Volumes(Some(1)),
         6 if shift => Action::Rename,
         8 if shift => Action::Delete,
+        9 if shift => Action::Settings,
         _ if !mods.is_empty() => return None,
         1 => Action::Help,
         2 => Action::Volumes(None),
@@ -253,6 +272,12 @@ impl App {
             preview: None,
             rendered: true,
             images: Images::default(),
+            theme: None,
+            truecolour: true,
+            watch_shift: false,
+            focused: true,
+            shift: false,
+            config: None,
             quick_find: None,
             last_click: None,
             last_press: None,
@@ -266,6 +291,27 @@ impl App {
             last_check: Instant::now(),
             check_interval: MIN_CHECK_INTERVAL,
         })
+    }
+
+    /// Uses the settings in a configuration file, and saves changes there.
+    pub fn configure(&mut self, path: Option<PathBuf>) {
+        self.config = path;
+        let Some(path) = &self.config else { return };
+        match config::load(path) {
+            Ok(settings) => {
+                let name = settings.theme.filter(|n| !n.eq_ignore_ascii_case(theme::TERMINAL));
+                let Some(name) = name else { return };
+                self.theme = theme::find(&name).cloned();
+                if self.theme.is_none() {
+                    let name = display(name.as_ref());
+                    self.notice = Some(format!("There is no theme \"{name}\". Shift+F9 to choose"));
+                }
+            }
+            Err(e) => {
+                let path = display(path.as_os_str());
+                self.notice = Some(format!("Settings not used: {e} ({path})"));
+            }
+        }
     }
 
     pub fn panel(&self) -> &Panel {
@@ -310,6 +356,17 @@ impl App {
             self.last_check = Instant::now();
         }
         self.update_preview();
+    }
+
+    /// Whether holding Shift would change what the screen shows.
+    pub fn watches_shift(&self) -> bool {
+        self.watch_shift && self.focused && self.dialog.is_none() && self.viewer.is_none()
+    }
+
+    /// Returns whether Shift was pressed or released since the last time.
+    pub fn update_shift(&mut self) -> bool {
+        let held = self.watches_shift() && self.platform.shift_held();
+        std::mem::replace(&mut self.shift, held) != held
     }
 
     /// How long to wait for a key before looking for news again.
@@ -575,7 +632,13 @@ impl App {
                             && p.x.abs_diff(at.x) <= 1
                             && p.y.abs_diff(at.y) <= 1
                     });
-                    if again && matches!(self.dialog, Some(Dialog::Choice(_))) {
+                    let answers = match self.dialog {
+                        Some(Dialog::Choice(_)) => true,
+                        // The arrows can be clicked quickly.
+                        Some(Dialog::Settings(_)) => !matches!(key.code, KeyCode::Char('<' | '>')),
+                        _ => false,
+                    };
+                    if again && answers {
                         return None;
                     }
                     self.last_press = Some((Instant::now(), at));
@@ -987,6 +1050,7 @@ impl App {
             Action::Trash => self.confirm_delete(OpKind::Trash),
             Action::Delete => self.confirm_delete(OpKind::Delete),
             Action::SortMenu => self.sort_menu(),
+            Action::Settings => self.open_settings(),
             Action::Volumes(panel) => self.volume_menu(panel.unwrap_or(self.active)),
             Action::Sort(key) => self.panel_mut().sort_by(key),
             Action::Mask => {
@@ -1173,6 +1237,8 @@ impl App {
             item("Modified", 'm', SortKey::Modified),
             item("Size", 's', SortKey::Size),
             item("Unsorted", 'u', SortKey::Unsorted),
+            // Here because no Ctrl+letter is left for it.
+            button("Settings…", 't', Reply::Settings),
         ];
         let sort = self.panel().sort;
         let current = |b: &crate::dialog::Button| matches!(b.reply, Reply::Sort(k) if k == sort);
@@ -1184,6 +1250,35 @@ impl App {
             vertical: true,
             danger: false,
         }));
+    }
+
+    // --- Settings ---
+
+    fn open_settings(&mut self) {
+        let before = self.theme.clone();
+        self.dialog = Some(Dialog::Settings(Settings { focus: SettingsFocus::Theme, before }));
+    }
+
+    /// Goes through the terminal's own colours and then all themes, around the end.
+    fn next_theme(&mut self, back: bool) {
+        let themes = theme::built_in();
+        let count = themes.len() + 1;
+        let current = self.theme.as_ref().and_then(|t| themes.iter().position(|o| o == t));
+        let now = current.map_or(0, |i| i + 1);
+        let next = if back { now + count - 1 } else { now + 1 } % count;
+        self.theme = next.checked_sub(1).map(|i| themes[i].clone());
+    }
+
+    fn save_settings(&mut self) {
+        let name = self.theme.as_ref().map_or(theme::TERMINAL, |t| &t.name);
+        let (place, result) = match &self.config {
+            Some(path) => (display(path.as_os_str()), config::save_theme(path, name)),
+            None => ("The settings".into(), Err("tfm can't tell where your folder is".into())),
+        };
+        if let Err(e) = result {
+            let text = format!("{place}\nNot saved: {e}.\nThe theme stays until you quit tfm.");
+            self.message("Error", text);
+        }
     }
 
     // --- Dialogs ---
@@ -1212,6 +1307,18 @@ impl App {
                     _ => {}
                 }
             }
+            Dialog::Settings(settings) => match settings.key(key) {
+                None => {}
+                Some(SettingsAction::Theme { back }) => self.next_theme(back),
+                Some(SettingsAction::Save) => {
+                    self.dialog = None;
+                    self.save_settings();
+                }
+                Some(SettingsAction::Cancel) => {
+                    self.theme = settings.before.take();
+                    self.dialog = None;
+                }
+            },
             Dialog::Choice(choice) => {
                 if let Some(reply) = choice.key(key) {
                     self.dialog = None;
@@ -1248,6 +1355,7 @@ impl App {
         match reply {
             // For a job's question this means "later": it stays in the background.
             Reply::Close => {}
+            Reply::Settings => self.open_settings(),
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),
             Reply::Volume(panel, path) => {

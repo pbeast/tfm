@@ -58,6 +58,12 @@ impl Test {
         t.backend().to_string()
     }
 
+    fn buffer(&mut self, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut t = Terminal::new(TestBackend::new(width, height)).unwrap();
+        t.draw(|f| crate::draw::draw(f, &mut self.app)).unwrap();
+        t.backend().buffer().clone()
+    }
+
     fn choice(&self) -> &Choice {
         match &self.app.dialog {
             Some(Dialog::Choice(c)) => c,
@@ -114,6 +120,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Choice(c) => c.title.clone(),
                 Dialog::Help { .. } => "help".into(),
                 Dialog::Progress(_) => "progress".into(),
+                Dialog::Settings(_) => "settings".into(),
             });
             let viewer = t.app.viewer.is_some();
             assert!(effect.is_some() || dialog.is_some() || viewer, "F{n} does nothing");
@@ -894,4 +901,196 @@ fn properties_have_two_keys_and_tab_is_not_one() {
     t.press(KeyCode::Tab);
     assert!(t.app.dialog.is_none());
     assert_eq!(t.app.active, 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn entries_have_colours() {
+    use ratatui::style::Color;
+    use std::os::unix::fs::PermissionsExt;
+    let mut t = Test::new();
+    for name in ["run", ".hid"] {
+        fs::write(t.path("left").join(name), "").unwrap();
+        fs::set_permissions(t.path("left").join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    t.app.reload();
+    t.ctrl('h');
+    let buffer = t.buffer(100, 20);
+    let colour = |name: &str| {
+        let row = |y| (2..49).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        let y = (1..19).find(|&y| row(y).starts_with(name)).unwrap();
+        (buffer[(2, y)].fg, buffer[(2, y)].modifier.contains(ratatui::style::Modifier::BOLD))
+    };
+    assert_eq!(colour("sub"), (Color::Blue, true));
+    assert_eq!(colour("run"), (Color::Green, false));
+    assert_eq!(colour(".hid"), (Color::DarkGray, false));
+    assert_eq!(colour("one.txt"), (Color::Reset, false));
+}
+
+fn theme_name(t: &Test) -> Option<&str> {
+    t.app.theme.as_ref().map(|t| t.name.as_str())
+}
+
+#[test]
+fn settings_show_a_theme_at_once_and_save_it() {
+    let mut t = Test::new();
+    let config = t.path("config/config.toml");
+    t.app.configure(Some(config.clone()));
+    let shift_f9 = KeyEvent::new(KeyCode::F(9), KeyModifiers::SHIFT);
+    t.app.key(shift_f9);
+    assert!(t.screen(100, 20).contains("Terminal"));
+    t.press(KeyCode::Right);
+    assert_eq!(theme_name(&t), Some("Ayu Dark"));
+    assert!(t.screen(100, 20).contains("Ayu Dark"));
+    t.press(KeyCode::Esc);
+    assert!(t.app.dialog.is_none() && t.app.theme.is_none() && !config.exists());
+
+    // Where F-keys don't work. Going back from the first theme leads to the last.
+    t.ctrl('l');
+    t.press(KeyCode::Char('t'));
+    t.press(KeyCode::Left);
+    assert_eq!(theme_name(&t), Some("Tokyo Night"));
+    // A shortcut pressed by mistake neither saves nor cancels.
+    t.ctrl('c');
+    assert!(t.app.dialog.is_some());
+    t.press(KeyCode::Enter);
+    assert!(t.app.dialog.is_none());
+    let mut other = Test::new();
+    other.app.configure(Some(config.clone()));
+    assert_eq!(theme_name(&other), Some("Tokyo Night"));
+
+    // Cancelling with the button goes back to the saved one.
+    t.app.key(shift_f9);
+    t.press(KeyCode::Left);
+    t.press(KeyCode::BackTab);
+    t.press(KeyCode::Enter);
+    assert_eq!(theme_name(&t), Some("Tokyo Night"));
+    // And back to the terminal's colours.
+    t.app.key(shift_f9);
+    t.press(KeyCode::Right);
+    t.press(KeyCode::Enter);
+    other.app.configure(Some(config));
+    assert!(t.app.theme.is_none());
+}
+
+#[test]
+fn unusable_settings_are_explained_and_kept() {
+    let mut t = Test::new();
+    let config = t.path("config.toml");
+    fs::write(&config, "theme = \"Gone\"\n").unwrap();
+    t.app.configure(Some(config.clone()));
+    assert!(t.app.theme.is_none() && t.app.notice.as_ref().unwrap().contains("Gone"));
+    fs::write(&config, "theme = \n").unwrap();
+    t.app.configure(Some(config.clone()));
+    assert!(t.app.notice.as_ref().unwrap().contains("line 1"));
+    t.app.key(KeyEvent::new(KeyCode::F(9), KeyModifiers::SHIFT));
+    t.press(KeyCode::Right);
+    t.press(KeyCode::Enter);
+    assert!(t.choice().lines[0].contains("Not saved"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "theme = \n");
+}
+
+#[test]
+fn settings_with_the_mouse() {
+    let mut t = Test::new();
+    t.app.configure(Some(t.path("config.toml")));
+    t.ctrl('l');
+    t.click_text("Settings…");
+    t.click_text("›");
+    // Quickly again, which isn't a double click on a button.
+    t.click_text("›");
+    assert_eq!(theme_name(&t), Some("Catppuccin Latte"));
+    t.click_text("‹");
+    t.click_text("Save");
+    assert!(t.app.dialog.is_none() && t.path("config.toml").exists());
+
+    // The second half of a double click doesn't press what appears under the mouse.
+    t.ctrl('l');
+    t.click_text("Settings…");
+    let at = t.app.last_press.unwrap().1;
+    t.app.buttons = vec![(Rect::new(at.x, at.y, 1, 1), KeyCode::Char('s').into())];
+    t.app.mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: at.x,
+        row: at.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(matches!(t.app.dialog, Some(Dialog::Settings(_))));
+}
+
+#[test]
+fn a_theme_colours_the_whole_screen() {
+    use ratatui::style::{Color, Modifier};
+    let mut t = Test::new();
+    let plain = t.buffer(100, 20);
+    let own = |c: Color| matches!(c, Color::Rgb(..) | Color::Indexed(16..));
+    assert!(!plain.content.iter().any(|c| own(c.fg) || own(c.bg)));
+    t.app.theme = tfm_core::theme::find("Norton Commander").cloned();
+    for key in [None, Some(5), Some(1), Some(9)] {
+        if let Some(n) = key {
+            t.press(KeyCode::Esc);
+            t.on("one.txt");
+            t.press(KeyCode::F(n));
+        }
+        let all = t.buffer(100, 20);
+        let rgb = |c: Color| matches!(c, Color::Rgb(..));
+        assert!(all.content.iter().all(|c| rgb(c.fg) && rgb(c.bg)), "{key:?}");
+        // The terminal's cursor may not be visible on the theme's background.
+        let cursors = all.content.iter().filter(|c| c.modifier.contains(Modifier::REVERSED));
+        // The help covers the command line on this screen.
+        assert_eq!(cursors.count(), usize::from(key != Some(1)), "{key:?}");
+    }
+}
+
+#[test]
+fn areas_have_their_own_colours() {
+    use ratatui::style::Color;
+    let mut t = Test::new();
+    t.app.theme = tfm_core::theme::find("Norton Commander").cloned();
+    t.app.notice = Some("Hello".into());
+    let (blue, black) = (Color::Rgb(0, 0, 0xaa), Color::Rgb(0, 0, 0));
+    let (grey, cyan) = (Color::Rgb(0xaa, 0xaa, 0xaa), Color::Rgb(0, 0xaa, 0xaa));
+    let b = t.buffer(100, 20);
+    // A panel, the message, the command line, a key's name and its label.
+    let backs = [(5, 8), (2, 17), (60, 18), (1, 19), (5, 19)].map(|p| b[p].bg);
+    assert_eq!(backs, [blue, black, black, black, cyan]);
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    let b = t.buffer(100, 20);
+    assert_eq!((b[(50, 11)].bg, b[(5, 8)].bg), (grey, blue));
+    t.press(KeyCode::Esc);
+    t.press(KeyCode::F(3));
+    let b = t.buffer(100, 20);
+    assert_eq!((b[(50, 8)].bg, b[(5, 19)].bg), (blue, cyan));
+}
+
+#[test]
+fn shift_changes_the_bottom_line() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.app.shift = true;
+    for width in [80, 100, 120] {
+        let screen = t.screen(width, 20);
+        let keys: String = screen.lines().last().unwrap().split(' ').collect();
+        for label in ["F6Rename", "F8Delete", "F9Settings", "F10"] {
+            assert!(keys.contains(label), "{width}: {keys}");
+        }
+        assert!(!keys.contains("Trash") && !keys.contains("Sort"), "{keys}");
+    }
+    // Copying has nothing to do with Shift, so it stays, but can't be clicked.
+    t.click_text("Copy");
+    assert!(t.app.dialog.is_none());
+    t.click_text("Settings");
+    assert!(matches!(t.app.dialog, Some(Dialog::Settings(_))));
+    t.press(KeyCode::Esc);
+    t.click_text("Rename");
+    assert!(matches!(&t.app.dialog, Some(Dialog::Input(d)) if d.title == "Rename"));
+    // Without a dialog open, but in a remote session or without the focus, Shift isn't asked for.
+    t.press(KeyCode::Esc);
+    assert!(!t.app.watches_shift());
+    assert!(t.app.update_shift() && !t.app.shift);
+    t.app.watch_shift = true;
+    assert!(t.app.watches_shift());
+    t.app.focused = false;
+    assert!(!t.app.watches_shift());
 }

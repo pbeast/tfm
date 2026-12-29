@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::{Answer, OpKind};
 use tfm_core::panel::SortKey;
+use tfm_core::theme::Theme;
 
 pub type JobId = u64;
 
@@ -14,6 +15,75 @@ pub enum Dialog {
     Choice(Choice),
     Progress(JobId),
     Help { scroll: u16 },
+    Settings(Settings),
+}
+
+pub struct Settings {
+    pub focus: SettingsFocus,
+    /// The theme to go back to when cancelled, because choosing one shows it at once.
+    pub before: Option<Theme>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFocus {
+    Theme,
+    Save,
+    Cancel,
+}
+
+/// What a key in the settings does, other than moving the focus.
+pub enum SettingsAction {
+    /// The next theme, or the previous one.
+    Theme {
+        back: bool,
+    },
+    Save,
+    Cancel,
+}
+
+impl Settings {
+    pub fn key(&mut self, key: KeyEvent) -> Option<SettingsAction> {
+        use SettingsFocus::{Cancel, Save, Theme};
+        // A shortcut such as Ctrl+C must not press a button.
+        if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return None;
+        }
+        match key.code {
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    Theme => Save,
+                    Save => Cancel,
+                    Cancel => Theme,
+                }
+            }
+            KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Theme => Cancel,
+                    Save => Theme,
+                    Cancel => Save,
+                }
+            }
+            KeyCode::Up | KeyCode::Down => {
+                self.focus = if self.focus == Theme { Save } else { Theme };
+            }
+            KeyCode::Left | KeyCode::Right if self.focus == Theme => {
+                return Some(SettingsAction::Theme { back: key.code == KeyCode::Left });
+            }
+            KeyCode::Left | KeyCode::Right => {
+                self.focus = if self.focus == Save { Cancel } else { Save };
+            }
+            // What clicking the arrows sends.
+            KeyCode::Char(c @ ('<' | '>')) => {
+                self.focus = Theme;
+                return Some(SettingsAction::Theme { back: c == '<' });
+            }
+            KeyCode::Enter if self.focus == Cancel => return Some(SettingsAction::Cancel),
+            KeyCode::Enter | KeyCode::Char('s' | 'S') => return Some(SettingsAction::Save),
+            KeyCode::Esc | KeyCode::Char('c' | 'C') => return Some(SettingsAction::Cancel),
+            _ => {}
+        }
+        None
+    }
 }
 
 pub struct InputDialog {
@@ -63,6 +133,7 @@ pub enum Reply {
     Sort(SortKey),
     /// Show a volume in a panel (0 is the left one).
     Volume(usize, PathBuf),
+    Settings,
     Quit,
 }
 

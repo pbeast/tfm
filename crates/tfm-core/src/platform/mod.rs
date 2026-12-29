@@ -65,6 +65,15 @@ pub trait Platform: Send + Sync {
     /// Whether Enter should run the file rather than open it.
     fn is_program(&self, path: &Path) -> bool;
 
+    /// Whether the system would run the file, going only by what a folder listing says about it.
+    fn is_executable(&self, name: &OsStr, meta: &Metadata) -> bool;
+
+    /// Whether [`Platform::is_executable`] means anything in this folder. Volumes that can't store
+    /// the permission often report it for every file.
+    fn marks_executables(&self, _folder: &Path) -> bool {
+        true
+    }
+
     /// Describes an error for the user, with what to do about it where that is known.
     fn explain_error(&self, path: &Path, error: &io::Error) -> String;
 
@@ -80,6 +89,12 @@ pub trait Platform: Send + Sync {
     /// Shows the system's own window with the properties of a file or folder.
     fn show_properties(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::other("tfm can't show the system's properties window here yet."))
+    }
+
+    /// Whether a Shift key of this computer's keyboard is held down. Terminals report Shift alone
+    /// only in a mode in which characters composed from several keys get lost.
+    fn shift_held(&self) -> bool {
+        false
     }
 
     /// Quotes a name for the command line if it needs it.
@@ -106,12 +121,16 @@ mod unix {
         }
     }
 
+    pub fn is_executable(meta: &Metadata) -> bool {
+        meta.is_file() && meta.mode() & 0o111 != 0
+    }
+
     pub fn is_program(path: &Path) -> bool {
         use std::io::Read;
         let Ok(meta) = path.metadata() else {
             return false;
         };
-        if !meta.is_file() || meta.mode() & 0o111 == 0 {
+        if !is_executable(&meta) {
             return false;
         }
         // Some volumes mark every file executable, so look at the contents as well.

@@ -250,6 +250,24 @@ impl Platform for MacOs {
         unix::is_program(path)
     }
 
+    fn is_executable(&self, _name: &OsStr, meta: &Metadata) -> bool {
+        unix::is_executable(meta)
+    }
+
+    fn marks_executables(&self, folder: &Path) -> bool {
+        let Ok(folder) = cstr(folder) else { return true };
+        let mut about = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: the path is a valid C string, and the buffer has the size of the structure.
+        if unsafe { libc::statfs(folder.as_ptr(), about.as_mut_ptr()) } != 0 {
+            return true;
+        }
+        // SAFETY: after success the structure is filled in, and the system ends the name with a zero.
+        let kind = unsafe { CStr::from_ptr((*about.as_ptr()).f_fstypename.as_ptr()) };
+        !["msdos", "exfat", "ntfs", "smbfs", "webdav"]
+            .iter()
+            .any(|k| k.as_bytes() == kind.to_bytes())
+    }
+
     fn explain_error(&self, path: &Path, error: &io::Error) -> String {
         const SF_RESTRICTED: u32 = 0x0008_0000;
         match error.raw_os_error() {
@@ -314,6 +332,17 @@ impl Platform for MacOs {
                  logged in on the Mac's screen.",
             ))
         }
+    }
+
+    fn shift_held(&self) -> bool {
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            // Needs no permission, unlike reading other keys.
+            safe fn CGEventSourceFlagsState(state: i32) -> u64;
+        }
+        const COMBINED_SESSION_STATE: i32 = 0;
+        const SHIFT: u64 = 0x0002_0000;
+        CGEventSourceFlagsState(COMBINED_SESSION_STATE) & SHIFT != 0
     }
 
     fn quote(&self, name: &str) -> String {
