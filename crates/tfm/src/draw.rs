@@ -53,6 +53,7 @@ Panels
 
 Selection
  Ctrl+T  Ins  Shift+↑↓   Select
+ Space                   Select, when the command line is empty
  Ctrl+A   By mask; there Tab switches to deselect and invert,
           and Ctrl+F includes folders
  Masks: *.jpg,*.png|draft*  (after | come exclusions)

@@ -16,6 +16,8 @@ show them, such as Ghostty, iTerm2, kitty or WezTerm.
 **Ctrl+I** (or **Alt+Enter**) opens Finder's Get Info window for the current file or folder. In terminals that can't tell
 Ctrl+I from Tab, use Alt+Enter.
 
+**Space** selects the current file or folder and moves to the next one, as long as the command line is empty.
+
 With the mouse, right click selects a file, dragging with the right button selects several, and double click opens a file or folder.
 
 If folders such as Desktop, Documents or the Trash can't be read, give your terminal app Full Disk Access in

@@ -668,7 +668,8 @@ impl App {
             KeyCode::Down => self.panel_mut().move_by(1),
             KeyCode::PageUp => self.panel_mut().move_by(-page),
             KeyCode::PageDown => self.panel_mut().move_by(page),
-            // With text on the command line these edit it; otherwise they move in the panel.
+            // With text on the command line these edit it; otherwise they act on the panel.
+            KeyCode::Char(' ') if self.command.is_empty() => self.select_down(),
             KeyCode::Left if self.command.is_empty() => self.panel_mut().move_by(-page),
             KeyCode::Right if self.command.is_empty() => self.panel_mut().move_by(page),
             KeyCode::Home if self.command.is_empty() => self.panel_mut().move_to(0),

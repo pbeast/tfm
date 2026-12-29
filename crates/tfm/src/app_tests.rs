@@ -236,6 +236,32 @@ fn selects_by_mask() {
 }
 
 #[test]
+fn space_selects_when_the_command_line_is_empty() {
+    let mut t = Test::new();
+    fs::write(t.path("left/two words"), "").unwrap();
+    t.app.reload();
+    let count = |t: &Test| t.app.panel().selection_summary().0;
+    t.on("one.txt");
+    t.text(" ");
+    assert_eq!((count(&t), t.current().as_str()), (1, "two words"));
+    assert!(t.app.command.is_empty());
+    // Again: deselects.
+    t.on("one.txt");
+    t.text(" ");
+    assert_eq!(count(&t), 0);
+    // In a command it is typed.
+    t.on("one.txt");
+    t.text("ls ");
+    assert_eq!((t.app.command.text(), count(&t)), ("ls ", 0));
+    t.press(KeyCode::Esc);
+    // In quick find it is part of the name.
+    t.ctrl('s');
+    t.text("two ");
+    assert_eq!(t.app.quick_find.as_deref(), Some("two "));
+    assert_eq!((count(&t), t.current().as_str()), (0, "two words"));
+}
+
+#[test]
 fn quick_find_moves_and_ignores_misses() {
     let mut t = Test::new();
     t.ctrl('s');

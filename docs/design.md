@@ -47,7 +47,7 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | F10 | `exit` on the command line | Quit |
 | Ctrl+Q | | Preview in the other panel, as in FAR |
 | Ctrl+F3…Ctrl+F7 | Ctrl+L, then n/e/m/s/u | Sort by name, extension, modified, size, unsorted |
-| Ins, Shift+↑/↓ | Ctrl+T | Select |
+| Ins, Shift+↑/↓ | Ctrl+T, or Space when the command line is empty | Select |
 | Ctrl+A | | Select by mask; in the dialog Tab switches to deselect and invert, and Ctrl+F includes folders |
 | Alt+letter | Ctrl+S | Quick find; then Ctrl+S next, Ctrl+P previous |
 | Ctrl+H | | Hidden files |
