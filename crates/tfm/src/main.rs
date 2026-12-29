@@ -13,6 +13,10 @@ use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, Event, KeyEventKind,
 };
+#[cfg(not(windows))]
+use ratatui::crossterm::event::{
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 use ratatui::crossterm::execute;
 #[cfg(not(windows))]
 use ratatui::crossterm::style::Print;
@@ -84,19 +88,26 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
     result
 }
 
-/// Asks the terminal to report pastes and the mouse.
+/// Asks the terminal to report pastes, the mouse, and Ctrl+I as something else than Tab.
 fn input_modes_on() -> io::Result<()> {
     execute!(stdout(), EnableBracketedPaste)?;
     // crossterm's EnableMouseCapture also reports every movement of the mouse, which tfm doesn't
     // use and which would be sent over the network in a remote session. This asks for clicks, the
     // wheel, and movement only while a button is held.
     #[cfg(not(windows))]
-    return execute!(stdout(), Print("\x1b[?1002h\x1b[?1006h"));
+    return execute!(
+        stdout(),
+        Print("\x1b[?1002h\x1b[?1006h"),
+        // Terminals that don't know this protocol ignore it. Windows always tells the two apart.
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
     #[cfg(windows)]
     return execute!(stdout(), event::EnableMouseCapture);
 }
 
 fn input_modes_off() -> io::Result<()> {
+    #[cfg(not(windows))]
+    execute!(stdout(), PopKeyboardEnhancementFlags)?;
     execute!(stdout(), DisableMouseCapture, DisableBracketedPaste)
 }
 

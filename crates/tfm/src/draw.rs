@@ -47,6 +47,8 @@ Panels
  Enter       Open, run            Ctrl+\\   Root folder
  Ctrl+PgUp   Parent folder        Ctrl+H   Hidden files on/off
  Ctrl+Q      Preview in the other panel; Tab there and back to scroll it
+ Alt+Enter  Ctrl+I    Properties (Finder's Get Info); in some terminals
+                      Ctrl+I is the same as Tab
  Ctrl+S  Alt+letter   Quick find; Ctrl+S next, Ctrl+P previous
 
 Selection

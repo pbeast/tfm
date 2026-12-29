@@ -13,6 +13,9 @@ copy (F5).
 **Ctrl+Q** previews the current file or folder in the other panel. Pictures need a terminal that can
 show them, such as Ghostty, iTerm2, kitty or WezTerm.
 
+**Ctrl+I** (or **Alt+Enter**) opens Finder's Get Info window for the current file or folder. In terminals that can't tell
+Ctrl+I from Tab, use Alt+Enter.
+
 With the mouse, right click selects a file, dragging with the right button selects several, and double click opens a file or folder.
 
 If folders such as Desktop, Documents or the Trash can't be read, give your terminal app Full Disk Access in

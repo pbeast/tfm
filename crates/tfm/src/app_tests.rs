@@ -755,3 +755,23 @@ fn viewer_shows_syntax_and_search_matches() {
     t.press(KeyCode::Enter);
     assert_eq!(colours(&mut t), [keyword, (Color::Black, Color::Yellow), space]);
 }
+
+/// With a missing file, so that the test opens no window.
+#[test]
+fn properties_have_two_keys_and_tab_is_not_one() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    fs::remove_file(t.path("left/one.txt")).unwrap();
+    for (code, mods) in
+        [(KeyCode::Char('i'), KeyModifiers::CONTROL), (KeyCode::Enter, KeyModifiers::ALT)]
+    {
+        assert!(t.app.key(KeyEvent::new(code, mods)).is_none());
+        assert!(t.app.dialog.is_some(), "no message for {code:?}");
+        t.press(KeyCode::Esc);
+        assert!(t.app.dialog.is_none());
+        assert_eq!(t.app.active, 0);
+    }
+    t.press(KeyCode::Tab);
+    assert!(t.app.dialog.is_none());
+    assert_eq!(t.app.active, 1);
+}

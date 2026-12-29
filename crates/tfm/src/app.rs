@@ -131,6 +131,8 @@ enum Action {
     Sort(SortKey),
     Mask,
     Hidden,
+    /// The system's own window about a file or folder.
+    Properties,
     /// Choose a volume for a panel, or for the active one.
     Volumes(Option<usize>),
 }
@@ -181,6 +183,8 @@ fn ctrl_action(c: char) -> Option<Action> {
         'l' => Action::SortMenu,
         'a' => Action::Mask,
         'h' => Action::Hidden,
+        // Only in terminals that can tell it from Tab.
+        'i' => Action::Properties,
         _ => return None,
     })
 }
@@ -637,6 +641,7 @@ impl App {
             KeyCode::PageUp if ctrl => self.go_up(),
             KeyCode::PageDown if ctrl => return self.enter_dir_only(),
             KeyCode::Tab => self.active = 1 - self.active,
+            KeyCode::Enter if alt => return self.act(Action::Properties),
             KeyCode::Enter => return self.enter(),
             KeyCode::Up if shift => {
                 self.panel_mut().toggle_current();
@@ -820,6 +825,17 @@ impl App {
         None
     }
 
+    /// On "..", shows the panel's own folder.
+    fn show_properties(&mut self) {
+        let current = self.panel().current_path();
+        let path = current.unwrap_or_else(|| self.panel().path().to_path_buf());
+        match self.platform.show_properties(&path) {
+            // The window isn't visible in a remote session, so say where it is.
+            Ok(()) => self.notice = Some("Finder shows the properties on the Mac's screen".into()),
+            Err(e) => self.error(&path, &e),
+        }
+    }
+
     fn run_command_line(&mut self) -> Option<Effect> {
         let line = self.command.text().trim().to_string();
         self.command.set("");
@@ -869,6 +885,7 @@ impl App {
                 let purpose = Purpose::Mask { mode: MaskMode::Select, folders: false };
                 self.ask("Select", "Mask, e.g. *.jpg,*.png|draft*:".into(), "*", purpose);
             }
+            Action::Properties => self.show_properties(),
             Action::Hidden => {
                 let show = !self.panel().show_hidden();
                 self.panel_mut().set_show_hidden(show);

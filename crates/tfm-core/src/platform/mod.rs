@@ -77,6 +77,11 @@ pub trait Platform: Send + Sync {
     /// Opens a file in its default application.
     fn open_command(&self, file: &Path) -> Command;
 
+    /// Shows the system's own window with the properties of a file or folder.
+    fn show_properties(&self, _path: &Path) -> io::Result<()> {
+        Err(io::Error::other("tfm can't show the system's properties window here yet."))
+    }
+
     /// Quotes a name for the command line if it needs it.
     fn quote(&self, name: &str) -> String;
 }

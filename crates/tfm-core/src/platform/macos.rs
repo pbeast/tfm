@@ -1,5 +1,6 @@
 use super::{CopyProgress, Platform, Volume, unix};
-use objc2_foundation::{NSFileManager, NSURL};
+use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPerformService};
+use objc2_foundation::{NSFileManager, NSString, NSURL};
 use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
 use std::fs::Metadata;
 use std::io;
@@ -287,6 +288,32 @@ impl Platform for MacOs {
         let mut c = Command::new("/usr/bin/open");
         c.arg(file);
         c
+    }
+
+    /// Finder's Get Info window. Finder's service needs no permission, while asking Finder with
+    /// AppleScript would need one for the terminal app.
+    fn show_properties(&self, path: &Path) -> io::Result<()> {
+        // Finder says nothing about a missing file.
+        path.symlink_metadata()?;
+        // Finder reads the pasteboard after this returns, so it has to stay. Using the same one
+        // each time leaves only one behind.
+        let name = NSString::from_str(&format!("tfm-properties-{}", std::process::id()));
+        let pasteboard = NSPasteboard::pasteboardWithName(&name);
+        pasteboard.clearContents();
+        let url = NSURL::from_file_path(path)
+            .and_then(|url| url.absoluteString())
+            .ok_or_else(|| io::Error::other("Finder can't use this path."))?;
+        // SAFETY: the type is a constant of AppKit.
+        let written = pasteboard.setString_forType(&url, unsafe { NSPasteboardTypeFileURL });
+        let service = NSString::from_str("Finder/Show Info");
+        if written && NSPerformService(&service, Some(&pasteboard)) {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "Finder didn't respond. This needs tfm to run in the session of the user \
+                 logged in on the Mac's screen.",
+            ))
+        }
     }
 
     fn quote(&self, name: &str) -> String {

@@ -51,9 +51,15 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | Ctrl+A | | Select by mask; in the dialog Tab switches to deselect and invert, and Ctrl+F includes folders |
 | Alt+letter | Ctrl+S | Quick find; then Ctrl+S next, Ctrl+P previous |
 | Ctrl+H | | Hidden files |
+| Ctrl+I | Alt+Enter | Properties: Finder's Get Info window |
 
 Also from FAR: Tab, Ctrl+U (swap), Ctrl+O (output), Ctrl+J and Ctrl+F (insert name, full path), Ctrl+Y (clear line).
 Different from FAR: Ctrl+P and Ctrl+N browse the command history, as in the shell. Ctrl+B shows background operations.
+
+Ctrl+I and Tab are the same byte in traditional terminals. tfm turns on the kitty keyboard protocol, which tells them
+apart; terminals without it treat Ctrl+I as Tab, so Alt+Enter (Properties in Windows Explorer) does the same. Get Info is
+opened through Finder's "Show Info" service, because AppleScript would need the user's permission to control Finder. On
+Windows the properties window is still to be done.
 
 Mouse: a click activates the panel and moves the cursor, a right click selects or deselects (dragging continues that
 over more entries, and scrolls past the edge), a double click opens as Enter does (whatever is on the command line),
