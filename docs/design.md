@@ -46,6 +46,7 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | F9 | Ctrl+L | Sort menu |
 | F10 | `exit` on the command line | Quit |
 | Ctrl+Q | | Preview in the other panel, as in FAR |
+| Ctrl+] | F5 or R in the viewer | Source or rendered view of Markdown |
 | Ctrl+F3…Ctrl+F7 | Ctrl+L, then n/e/m/s/u | Sort by name, extension, modified, size, unsorted |
 | Ins, Shift+↑/↓ | Ctrl+T, or Space when the command line is empty | Select |
 | Ctrl+A | | Select by mask; in the dialog Tab switches to deselect and invert, and Ctrl+F includes folders |
@@ -84,6 +85,13 @@ a certificate can be trusted. A private key is never shown, only its kind. Image
 terminal's own protocol: Kitty, iTerm2 or Sixel, through `ratatui-image`. tfm asks the terminal what it supports when the
 preview is first opened. Other terminals get the format and dimensions as text; there is deliberately no picture made of
 coloured blocks. A dialog hides the picture, since the two can't overlap. While the preview is open, copying still goes to the folder of the covered panel.
+
+Markdown is shown rendered, in the preview and the viewer; one switch changes both, until tfm quits. `pulldown-cmark`
+parses it and says where everything is in the file, so that switching keeps the place. tfm does the layout: tables that
+are too wide get narrower columns, and links and pictures are shown as text, so nothing is loaded. Search in the
+rendered view looks through the text as shown. The viewer renders files up to 4 MB. Another file type needs only a
+function that turns its text into blocks, and a line in `renderer` in `render.rs`. Terminals without the kitty protocol
+send Ctrl+] as Ctrl+5, so both work; the word in the preview's border can be clicked as well.
 
 There is no reread key. tfm checks the panels every second for added, removed and changed files, and less often when a
 folder is so large or slow that checking takes noticeable time.

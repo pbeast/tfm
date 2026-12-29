@@ -4,6 +4,7 @@
 use crate::certificate;
 use crate::highlight::{Highlighter, Style};
 use crate::platform::Platform;
+use crate::render::{self, Document};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::fs::{self, File, Metadata};
@@ -57,6 +58,8 @@ pub enum Content {
         language: String,
         /// Whether the file goes on.
         cut: bool,
+        /// The rendered view, for types that have one.
+        rendered: Option<Arc<Document>>,
     },
     Folder(FolderInfo),
     Image {
@@ -141,6 +144,14 @@ impl Preview {
 
     pub fn is_done(&self) -> bool {
         self.shared.state().done
+    }
+
+    /// The rendered view, if the file has one.
+    pub fn document(&self) -> Option<Arc<Document>> {
+        self.with(|content, _| match content {
+            Content::Text { rendered, .. } => rendered.clone(),
+            _ => None,
+        })
     }
 
     /// Lets `f` see what is known so far.
@@ -237,7 +248,7 @@ impl Worker {
         if let Some(found) = certificate::describe(path, &bytes, now.as_secs() as i64) {
             let line = |l: &certificate::Line| clean(l.iter().map(|(s, text)| (*s, text.as_str())));
             let lines = found.lines.iter().map(line).collect();
-            return Ok(Content::Text { lines, language: found.kind, cut });
+            return Ok(Content::Text { lines, language: found.kind, cut, rendered: None });
         }
         if bytes.contains(&0) {
             return Ok(self.image(path).unwrap_or(Content::Binary));
@@ -248,10 +259,20 @@ impl Worker {
         let language = highlighter.language().to_string();
         let plain = || text.split_inclusive('\n').map(|l| clean([(Style::default(), l)])).collect();
         if highlighter.is_plain() {
-            return Ok(Content::Text { lines: plain(), language, cut });
+            return Ok(Content::Text { lines: plain(), language, cut, rendered: None });
         }
+        let render = render::renderer(path);
+        let rendered = |colours| {
+            let document = |r| Document::new(&bytes, r, colours, &self.shared.cancelled);
+            render.map(document).map(Arc::new)
+        };
         // Highlighting takes a moment, so show the text first.
-        self.show(Content::Text { lines: plain(), language: language.clone(), cut });
+        self.show(Content::Text {
+            lines: plain(),
+            language: language.clone(),
+            cut,
+            rendered: rendered(false),
+        });
         let mut lines = Vec::new();
         for line in text.split_inclusive('\n') {
             if self.shared.cancelled() {
@@ -259,7 +280,7 @@ impl Worker {
             }
             lines.push(clean(highlighter.line(line)));
         }
-        Ok(Content::Text { lines, language, cut })
+        Ok(Content::Text { lines, language, cut, rendered: rendered(true) })
     }
 }
 
@@ -370,7 +391,7 @@ mod tests {
     }
 
     fn text(content: &Content) -> (Vec<String>, &str, bool) {
-        let Content::Text { lines, language, cut } = content else { panic!("{content:?}") };
+        let Content::Text { lines, language, cut, .. } = content else { panic!("{content:?}") };
         let line = |l: &Vec<Piece>| l.iter().map(|p| p.text.as_str()).collect();
         (lines.iter().map(line).collect(), language, *cut)
     }

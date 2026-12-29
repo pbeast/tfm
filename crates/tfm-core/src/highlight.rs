@@ -31,6 +31,7 @@ pub struct Style {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strike: bool,
 }
 
 impl From<syntect::highlighting::Style> for Style {
@@ -42,6 +43,7 @@ impl From<syntect::highlighting::Style> for Style {
             bold: has(FontStyle::BOLD),
             italic: has(FontStyle::ITALIC),
             underline: has(FontStyle::UNDERLINE),
+            strike: false,
         }
     }
 }
@@ -64,6 +66,12 @@ impl Highlighter {
             .or_else(|| SYNTAXES.find_syntax_by_first_line(first_line))
             .unwrap_or_else(|| SYNTAXES.find_syntax_plain_text());
         Highlighter { syntax, lines: HighlightLines::new(syntax, &THEME) }
+    }
+
+    /// For a language by its name or usual file extension, as in Markdown.
+    pub fn for_language(name: &str) -> Option<Highlighter> {
+        let syntax = SYNTAXES.find_syntax_by_token(name)?;
+        Some(Highlighter { syntax, lines: HighlightLines::new(syntax, &THEME) })
     }
 
     pub fn language(&self) -> &'static str {

@@ -23,7 +23,8 @@ const BEGIN: &str = "-----BEGIN ";
 /// Certificates that end sooner than this are marked.
 const SOON: i64 = 30;
 
-const PLAIN: Style = Style { colour: None, bold: false, italic: false, underline: false };
+const PLAIN: Style =
+    Style { colour: None, bold: false, italic: false, underline: false, strike: false };
 const BOLD: Style = Style { bold: true, ..PLAIN };
 const RED: Style = Style { colour: Some(1), ..PLAIN };
 const GREEN: Style = Style { colour: Some(2), ..PLAIN };

@@ -811,6 +811,71 @@ fn viewer_shows_syntax_and_search_matches() {
     assert_eq!(colours(&mut t), [keyword, (Color::Black, Color::Yellow), space]);
 }
 
+#[test]
+fn markdown_switches_between_source_and_rendered() {
+    let mut t = Test::new();
+    let filler = "word\n\n".repeat(30);
+    let text = format!("# Top\n\n{filler}## The *middle*\n\n{filler}");
+    fs::write(t.path("left/a.md"), &text).unwrap();
+    t.app.reload();
+    t.on("a.md");
+    t.ctrl('q');
+    let screen = t.preview();
+    assert!(screen.contains("Top") && !screen.contains("# Top"), "{screen}");
+    assert!(screen.contains("Markdown · rendered"), "{screen}");
+    // Scrolled to the heading, switching stays there. Terminals send Ctrl+] in two ways.
+    t.press(KeyCode::Tab);
+    for _ in 0..62 {
+        t.press(KeyCode::Down);
+    }
+    assert!(t.preview().contains("The middle"));
+    t.ctrl(']');
+    let screen = t.preview();
+    assert!(screen.contains("## The *middle*") && screen.contains("· source"), "{screen}");
+    t.ctrl('5');
+    assert!(t.preview().contains("The middle"));
+    t.click_text("rendered");
+    assert!(!t.app.rendered);
+
+    // The viewer shares the choice.
+    t.press(KeyCode::F(3));
+    assert!(t.screen(100, 20).contains("# Top"));
+    t.press(KeyCode::F(5));
+    let screen = t.screen(100, 20);
+    assert!(!screen.contains("# Top") && screen.contains("F5 Source"), "{screen}");
+    // Search looks through the text as shown.
+    t.press(KeyCode::F(7));
+    t.text("the middle");
+    t.press(KeyCode::Enter);
+    assert!(t.screen(100, 20).lines().nth(1).unwrap().contains("The middle"));
+    t.press(KeyCode::Char('r'));
+    assert!(t.screen(100, 20).lines().nth(1).unwrap().contains("## The *middle*"));
+    // From the bytes to the rendered view, at the same place.
+    t.press(KeyCode::Char('h'));
+    t.press(KeyCode::Char('r'));
+    let screen = t.screen(100, 20);
+    assert!(screen.contains("The middle") && screen.contains("rendered"), "{screen}");
+    t.press(KeyCode::Char('q'));
+
+    // Other files have only their source.
+    t.on("two.rs");
+    t.press(KeyCode::F(3));
+    t.press(KeyCode::Char('r'));
+    assert!(t.app.rendered);
+    assert!(t.screen(100, 20).contains("Only Markdown files"));
+}
+
+#[test]
+fn huge_markdown_opens_as_source() {
+    let mut t = Test::new();
+    fs::write(t.path("left/a.md"), "# Title\n".repeat(600_000)).unwrap();
+    t.app.reload();
+    t.on("a.md");
+    t.press(KeyCode::F(3));
+    let screen = t.screen(100, 20);
+    assert!(screen.contains("# Title") && screen.contains("over 4 MB"), "{screen}");
+}
+
 /// With a missing file, so that the test opens no window.
 #[test]
 fn properties_have_two_keys_and_tab_is_not_one() {

@@ -23,6 +23,9 @@ const ACCENT: Color = Color::Cyan;
 const CURSOR: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
+const RENDERED: &str = "rendered";
+const SOURCE: &str = "source";
+
 const SIZE_WIDTH: usize = 6;
 const TIME_WIDTH: usize = 12;
 
@@ -47,6 +50,7 @@ Panels
  Enter       Open, run            Ctrl+\\   Root folder
  Ctrl+PgUp   Parent folder        Ctrl+H   Hidden files on/off
  Ctrl+Q      Preview in the other panel; Tab there and back to scroll it
+ Ctrl+]      Source or rendered view of Markdown, in the preview and viewer
  Alt+Enter  Ctrl+I    Properties (Finder's Get Info); in some terminals
                       Ctrl+I is the same as Tab
  Ctrl+S  Alt+letter   Quick find; Ctrl+S next, Ctrl+P previous
@@ -75,7 +79,8 @@ Background operations
  Ctrl+B   Show progress, answer questions, cancel
 
 Viewer
- F2 w  Wrap    F4 h  Hex    F7 /  Search    n  Next    Esc q  Close";
+ F2 w  Wrap    F4 h  Hex    F5 r  Source or rendered (Markdown)
+ F7 /  Search  n  Next      Esc q  Close";
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     if app.viewer.is_some() {
@@ -115,13 +120,14 @@ fn draw_main(f: &mut Frame, app: &mut App) {
     .areas(f.area());
     let halves: [Rect; 2] = Layout::horizontal([Constraint::Fill(1); 2]).areas(panels);
     app.page = halves[0].height.saturating_sub(4) as usize;
+    let mut switch = None;
     for (i, area) in halves.into_iter().enumerate() {
         match &mut app.preview {
             Some(view) if i != app.active => {
                 // Covered by the preview, so nothing there can be clicked.
                 app.panels[i].list = Rect::default();
                 app.panels[i].sort_label = Rect::default();
-                draw_preview(f, view, &app.images, area);
+                switch = draw_preview(f, view, &app.images, app.rendered, area);
                 // As if there were always a status line, because every change of size means
                 // preparing the picture again.
                 view.room.height = view.room.height.saturating_sub(u16::from(status.is_none()));
@@ -149,6 +155,9 @@ fn draw_main(f: &mut Frame, app: &mut App) {
         (10, "Quit"),
     ];
     app.buttons = draw_keys(f, &labels, keys);
+    if let Some(place) = switch {
+        app.buttons.push((place, KeyEvent::new(KeyCode::Char(']'), KeyModifiers::CONTROL)));
+    }
 }
 
 /// Draws the F-keys and returns where each one can be clicked.
@@ -293,9 +302,16 @@ fn draw_panel(f: &mut Frame, view: &mut PanelView, active: bool, focused: bool, 
     f.render_widget(line, footer);
 }
 
-fn draw_preview(f: &mut Frame, view: &mut PreviewView, images: &Images, area: Rect) {
+/// Returns where to click to switch between source and rendered view.
+fn draw_preview(
+    f: &mut Frame,
+    view: &mut PreviewView,
+    images: &Images,
+    rendered: bool,
+    area: Rect,
+) -> Option<Rect> {
     view.area = area;
-    let Some(preview) = &view.preview else { return };
+    let preview = view.preview.as_ref()?;
     let name = preview.path.file_name().unwrap_or(preview.path.as_os_str());
     let room = (area.width as usize).saturating_sub(6);
     let title = format!(" {} ", shorten(&display(name), room));
@@ -314,11 +330,21 @@ fn draw_preview(f: &mut Frame, view: &mut PreviewView, images: &Images, area: Re
     let picture = images.visible(inner);
     let (text, note) = preview.with(|content, done| {
         let (lines, note) = match content {
-            Content::Text { lines, language, cut } => {
-                view.top = view.top.min(last_top(lines, inner));
-                let shown = lines.iter().skip(view.top).take(inner.height as usize);
+            Content::Text { lines, language, cut, rendered: document } => {
                 let cut = if *cut { format!(", first {}", size(MAX_BYTES)) } else { String::new() };
-                (shown.map(|l| preview_line(l)).collect(), format!("{language}{cut}"))
+                let mut note = format!("{language}{cut}");
+                if document.is_some() {
+                    note = format!("{note} · {}", if rendered { RENDERED } else { SOURCE });
+                }
+                let height = inner.height as usize;
+                if let Some(document) = document.as_ref().filter(|_| rendered) {
+                    view.page.update(document, inner.width as usize, height);
+                    let rows = view.page.visible(height);
+                    return (rows.iter().map(|r| viewer_line(r, 0)).collect(), note);
+                }
+                view.top = view.top.min(last_top(lines, inner));
+                let shown = lines.iter().skip(view.top).take(height);
+                (shown.map(|l| preview_line(l)).collect(), note)
             }
             Content::Folder(info) => {
                 let note = if done { "folder" } else { "counting…" };
@@ -366,6 +392,11 @@ fn draw_preview(f: &mut Frame, view: &mut PreviewView, images: &Images, area: Re
     if let Some((protocol, place)) = picture {
         f.render_widget(ratatui_image::Image::new(protocol), place);
     }
+    preview.document()?;
+    // The last word in the border, before a space and the corner.
+    let word = if rendered { RENDERED } else { SOURCE }.width() as u16;
+    let x = area.right().saturating_sub(2 + word).max(area.x);
+    Some(Rect::new(x, area.bottom().saturating_sub(1), word, 1).intersection(area))
 }
 
 fn syntax_style(s: highlight::Style) -> Style {
@@ -375,6 +406,7 @@ fn syntax_style(s: highlight::Style) -> Style {
         (s.bold, Modifier::BOLD),
         (s.italic, Modifier::ITALIC),
         (s.underline, Modifier::UNDERLINED),
+        (s.strike, Modifier::CROSSED_OUT),
     ] {
         if on {
             style = style.add_modifier(modifier);
@@ -730,28 +762,46 @@ fn draw_viewer(f: &mut Frame, app: &mut App) {
     app.view_size = (body.width as usize, body.height as usize);
     app.buttons.clear();
     let Some(state) = app.viewer.as_mut() else { return };
+    let rendered = state.is_rendered(app.rendered);
+    let can_render = state.rendering.is_some();
+    let document = state.rendering.as_ref().and_then(|r| r.document());
     let v = &mut state.viewer;
-    let rows = v.rows(body.width as usize, body.height as usize);
+    let (rows, top) = if rendered {
+        if let Some(document) = &document {
+            state.page.update(document, body.width as usize, body.height as usize);
+        }
+        (state.page.visible(body.height as usize), state.page.offset())
+    } else {
+        (v.rows(body.width as usize, body.height as usize), v.top())
+    };
 
     let mode = match (v.hex, v.wrap) {
+        _ if rendered && document.is_none() => "rendering…",
+        _ if rendered => RENDERED,
         (true, _) => "hex",
         (false, true) => "wrap",
         (false, false) => "no wrap",
     };
-    let percent = (v.top() * 100).checked_div(v.size()).unwrap_or(100);
+    let percent = (top * 100).checked_div(v.size()).unwrap_or(100);
     let right = format!(" {mode} · {} · {percent}% ", size(v.size()));
     let room = (header.width as usize).saturating_sub(right.width() + 1);
     let left = fit(&display(state.path.as_os_str()), room);
     f.render_widget(Line::from(format!(" {left}{right}")).style(CURSOR), header);
 
-    let left = if v.wrap || v.hex { 0 } else { v.left };
+    let left = if v.wrap || v.hex || rendered { 0 } else { v.left };
     let lines = rows.into_iter().map(|row| viewer_line(&row, left));
     f.render_widget(Text::from_iter(lines), body);
 
     if let Some(n) = &state.notice {
         f.render_widget(Line::from(format!(" {n}")).fg(ACCENT), footer);
     } else {
-        let labels = [(2, "Wrap"), (4, "Hex"), (7, "Search"), (10, "Close")];
+        let mut labels = vec![(2, "Wrap"), (4, "Hex"), (7, "Search"), (10, "Close")];
+        if can_render {
+            labels.insert(2, (5, if rendered { "Source" } else { "Rendered" }));
+        }
+        if rendered {
+            labels.remove(0);
+        }
         app.buttons = draw_keys(f, &labels, footer);
     }
 }

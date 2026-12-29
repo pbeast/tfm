@@ -19,6 +19,7 @@ use tfm_core::ops::{self, Answer, Destination, Job, OpKind, Question, Request, S
 use tfm_core::panel::{Kind, Panel, SortKey, display};
 use tfm_core::platform::Platform;
 use tfm_core::preview::{Content, Preview};
+use tfm_core::render::{self, Page, Rendering};
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -65,6 +66,8 @@ pub struct PreviewView {
     pub preview: Option<Preview>,
     /// First visible line; drawing keeps it from going past the end.
     pub top: usize,
+    /// The rendered view, which has its own position.
+    pub page: Page,
     /// Whether the arrow keys scroll it.
     pub focused: bool,
     pub area: Rect,
@@ -81,9 +84,42 @@ pub struct RunningJob {
 
 pub struct ViewerState {
     pub viewer: Viewer,
+    /// The rendered view, if there is one for this type of file.
+    pub rendering: Option<Rendering>,
+    pub page: Page,
     pub path: PathBuf,
     pub last_search: String,
     pub notice: Option<String>,
+}
+
+impl PreviewView {
+    fn has_rendered(&self) -> bool {
+        self.preview.as_ref().is_some_and(|p| p.document().is_some())
+    }
+
+    /// First visible line or row of the view that is shown.
+    fn top_mut(&mut self, rendered: bool) -> &mut usize {
+        if rendered && self.has_rendered() { &mut self.page.top } else { &mut self.top }
+    }
+
+    /// Moves the view that isn't shown to the place of the one that is.
+    fn sync(&mut self, rendered: bool) {
+        let Some(document) = self.preview.as_ref().and_then(|p| p.document()) else { return };
+        if rendered {
+            self.top = document.line_at(self.page.offset());
+        } else {
+            self.page.go_to(document.line_start(self.top));
+        }
+    }
+}
+
+impl ViewerState {
+    /// Whether the rendered view is shown, if that is what the user prefers.
+    pub fn is_rendered(&self, preferred: bool) -> bool {
+        // Without a document after all, the file couldn't be read.
+        let available = |r: &Rendering| !r.is_done() || r.document().is_some();
+        preferred && !self.viewer.hex && self.rendering.as_ref().is_some_and(available)
+    }
 }
 
 pub struct App {
@@ -97,6 +133,8 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub viewer: Option<ViewerState>,
     pub preview: Option<PreviewView>,
+    /// Whether files that have a rendered view show it, rather than their source.
+    pub rendered: bool,
     pub images: Images,
     pub quick_find: Option<String>,
     /// Places on the screen that act like a key when clicked; kept up to date by drawing.
@@ -213,6 +251,7 @@ impl App {
             dialog: None,
             viewer: None,
             preview: None,
+            rendered: true,
             images: Images::default(),
             quick_find: None,
             last_click: None,
@@ -275,7 +314,10 @@ impl App {
 
     /// How long to wait for a key before looking for news again.
     pub fn refresh_interval(&self) -> Duration {
-        if self.viewer.as_ref().is_some_and(|v| v.viewer.is_highlighting()) {
+        let working = |v: &ViewerState| {
+            v.viewer.is_highlighting() || v.rendering.as_ref().is_some_and(|r| !r.is_done())
+        };
+        if self.viewer.as_ref().is_some_and(working) {
             return Duration::from_millis(50);
         }
         let preview = self.preview.as_ref().and_then(|v| v.preview.as_ref());
@@ -318,6 +360,7 @@ impl App {
             old => {
                 if old.is_none() {
                     view.top = 0;
+                    view.page = Page::default();
                 }
                 let pictures = self.images.supported();
                 Some(Preview::start(self.platform.clone(), path, stamp, old.as_ref(), pictures))
@@ -622,17 +665,24 @@ impl App {
 
     fn panel_key(&mut self, key: KeyEvent) -> Option<Effect> {
         let page = self.page.max(2) - 1;
+        let rendered = self.rendered;
         if let Some(view) = &mut self.preview
             && key.modifiers.is_empty()
         {
             match key.code {
                 KeyCode::Tab => view.focused = !view.focused,
-                KeyCode::Up if view.focused => view.top = view.top.saturating_sub(1),
-                KeyCode::Down if view.focused => view.top += 1,
-                KeyCode::PageUp if view.focused => view.top = view.top.saturating_sub(page),
-                KeyCode::PageDown if view.focused => view.top += page,
-                KeyCode::Home if view.focused => view.top = 0,
-                KeyCode::End if view.focused => view.top = usize::MAX / 2,
+                code if view.focused => {
+                    let top = view.top_mut(rendered);
+                    match code {
+                        KeyCode::Up => *top = top.saturating_sub(1),
+                        KeyCode::Down => *top += 1,
+                        KeyCode::PageUp => *top = top.saturating_sub(page),
+                        KeyCode::PageDown => *top += page,
+                        KeyCode::Home => *top = 0,
+                        KeyCode::End => *top = usize::MAX / 2,
+                        _ => return self.other_panel_key(key),
+                    }
+                }
                 _ => return self.other_panel_key(key),
             }
             return None;
@@ -705,6 +755,8 @@ impl App {
                     self.command.insert(&format!("{quoted} "));
                 }
             }
+            // Many terminals send Ctrl+] as Ctrl+5, and Ctrl+\ as Ctrl+4.
+            ']' | '5' => self.toggle_rendered(),
             '\\' | '4' => {
                 let root = self.panel().path().ancestors().last().map(Path::to_path_buf);
                 if let Some(root) = root {
@@ -714,6 +766,46 @@ impl App {
             c => return ctrl_action(c).and_then(|a| self.act(a)),
         }
         None
+    }
+
+    /// Switches between source and rendered view, for the preview and the viewer.
+    fn toggle_rendered(&mut self) {
+        let (width, height) = self.view_size;
+        let rendered = self.rendered;
+        if let Some(state) = &mut self.viewer {
+            if state.rendering.is_none() {
+                state.notice = Some(no_rendering(&state.path, state.viewer.size()));
+                return;
+            }
+            if state.is_rendered(rendered) {
+                state.viewer.go_to(state.page.offset(), width, height);
+            } else {
+                state.page.go_to(state.viewer.top());
+            }
+            state.viewer.found = None;
+            if state.viewer.hex {
+                // Leave the bytes for the rendered view, whatever was shown before them.
+                state.viewer.toggle_hex();
+                self.set_rendered(true);
+                return;
+            }
+        } else if !self.preview.as_ref().is_some_and(|v| v.has_rendered()) {
+            self.notice = Some(match self.preview {
+                Some(_) => "Only Markdown files have a rendered view".into(),
+                None => "Open the preview (Ctrl+Q) or the viewer (F3) first".into(),
+            });
+            return;
+        }
+        self.set_rendered(!rendered);
+    }
+
+    fn set_rendered(&mut self, rendered: bool) {
+        if rendered != self.rendered {
+            if let Some(view) = &mut self.preview {
+                view.sync(self.rendered);
+            }
+            self.rendered = rendered;
+        }
     }
 
     fn select_down(&mut self) {
@@ -946,8 +1038,29 @@ impl App {
         let Some(path) = self.current_file() else { return };
         match Viewer::open(&path) {
             Ok(viewer) => {
-                self.viewer =
-                    Some(ViewerState { viewer, path, last_search: String::new(), notice: None });
+                let small = viewer.size() <= render::MAX_BYTES;
+                let renderer = render::renderer(&path).filter(|_| !viewer.hex);
+                let rendering =
+                    renderer.filter(|_| small).map(|r| Rendering::start(path.clone(), r));
+                let refused = renderer.is_some() && !small && self.rendered;
+                let notice = refused.then(|| no_rendering(&path, viewer.size()));
+                // Usually it takes no time, so don't draw an empty screen before.
+                let start = Instant::now();
+                while let Some(r) = &rendering
+                    && r.document().is_none()
+                    && !r.is_done()
+                    && start.elapsed() < Duration::from_millis(50)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                self.viewer = Some(ViewerState {
+                    viewer,
+                    rendering,
+                    page: Page::default(),
+                    path,
+                    last_search: String::new(),
+                    notice,
+                });
             }
             Err(e) => self.error(&path, &e),
         }
@@ -1230,9 +1343,26 @@ impl App {
         let (width, height) = self.view_size;
         let Some(state) = self.viewer.as_mut() else { return };
         state.notice = None;
+        let rendered = state.is_rendered(self.rendered);
         let v = &mut state.viewer;
         let page = height.max(2) as isize - 1;
         match key.code {
+            KeyCode::F(5) | KeyCode::Char('5' | 'r' | ']') => self.toggle_rendered(),
+            KeyCode::Up if rendered => state.page.scroll(-1),
+            KeyCode::Down if rendered => state.page.scroll(1),
+            KeyCode::PageUp if rendered => state.page.scroll(-page),
+            KeyCode::PageDown | KeyCode::Char(' ') if rendered => state.page.scroll(page),
+            KeyCode::Home if rendered => state.page.top = 0,
+            KeyCode::End if rendered => state.page.top = usize::MAX / 2,
+            KeyCode::Left | KeyCode::Right if rendered => {}
+            KeyCode::F(2) | KeyCode::Char('2' | 'w') if rendered => {
+                state.notice = Some("The rendered view always wraps".into());
+            }
+            KeyCode::F(4) | KeyCode::Char('4' | 'h') if rendered => {
+                v.toggle_hex();
+                v.go_to(state.page.offset(), width, height);
+                v.found = None;
+            }
             KeyCode::Up => v.scroll(-1, width, height),
             KeyCode::Down => v.scroll(1, width, height),
             KeyCode::PageUp => v.scroll(-page, width, height),
@@ -1242,7 +1372,13 @@ impl App {
             KeyCode::Left => v.left = v.left.saturating_sub(8),
             KeyCode::Right if !v.wrap && !v.hex => v.left += 8,
             KeyCode::F(2) | KeyCode::Char('2' | 'w') => v.toggle_wrap(),
-            KeyCode::F(4) | KeyCode::Char('4' | 'h') => v.toggle_hex(),
+            KeyCode::F(4) | KeyCode::Char('4' | 'h') => {
+                v.toggle_hex();
+                // Back in the rendered view.
+                if state.is_rendered(self.rendered) {
+                    state.page.go_to(state.viewer.top());
+                }
+            }
             KeyCode::F(7) | KeyCode::Char('7' | '/') => {
                 let last = state.last_search.clone();
                 self.ask("Search", "Find text:".into(), &last, Purpose::ViewerSearch);
@@ -1260,12 +1396,19 @@ impl App {
 
     fn viewer_search(&mut self, text: String) {
         let width = self.view_size.0;
+        let rendered = self.rendered;
         let Some(state) = self.viewer.as_mut() else { return };
         if text.is_empty() {
             return;
         }
         if text != state.last_search {
             state.viewer.found = None;
+            state.page.forget_match();
+        }
+        if state.is_rendered(rendered) {
+            state.notice = (!state.page.search(&text)).then(|| "Not found".into());
+            state.last_search = text;
+            return;
         }
         // Between blocks of a long search, look whether the user pressed Esc.
         let mut stopped = false;
@@ -1284,6 +1427,15 @@ impl App {
             Err(e) => Some(e.to_string()),
         };
         state.last_search = text;
+    }
+}
+
+/// Why a file in the viewer has no rendered view.
+fn no_rendering(path: &Path, size: u64) -> String {
+    if render::renderer(path).is_some() && size > render::MAX_BYTES {
+        "Files over 4 MB are shown only as source".into()
+    } else {
+        "Only Markdown files have a rendered view".into()
     }
 }
 

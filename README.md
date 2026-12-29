@@ -13,6 +13,9 @@ copy (F5).
 **Ctrl+Q** previews the current file or folder in the other panel. Pictures need a terminal that can
 show them, such as Ghostty, iTerm2, kitty or WezTerm.
 
+Markdown is shown rendered, in the preview and in the viewer (F3). **Ctrl+]** switches to its source and back; in the
+viewer F5 or R does the same.
+
 **Ctrl+I** (or **Alt+Enter**) opens Finder's Get Info window for the current file or folder. In terminals that can't tell
 Ctrl+I from Tab, use Alt+Enter.
 

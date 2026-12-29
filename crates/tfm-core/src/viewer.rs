@@ -306,6 +306,17 @@ impl Viewer {
         self.top = self.last_top(width, height);
     }
 
+    /// Shows the row that contains `offset` at the top.
+    pub fn go_to(&mut self, offset: u64, width: usize, height: usize) {
+        let row = if self.hex {
+            offset / HEX_BYTES * HEX_BYTES
+        } else {
+            self.previous_row((offset + 1).min(self.size), width)
+        };
+        self.top = row.min(self.last_top(width, height));
+        self.left = 0;
+    }
+
     pub fn toggle_hex(&mut self) {
         self.hex = !self.hex;
         self.left = 0;
@@ -419,6 +430,15 @@ mod tests {
         assert_eq!(texts(&mut v, 3, 2), ["gh", ""]);
         v.scroll(-9, 3, 2);
         assert_eq!(v.top(), 0);
+    }
+
+    #[test]
+    fn goes_to_the_row_of_an_offset() {
+        let (_d, mut v) = view(b"abcdefgh\nxy\n\nz\n");
+        v.go_to(4, 3, 1);
+        assert_eq!(texts(&mut v, 3, 1), ["def"]);
+        v.go_to(99, 3, 2);
+        assert_eq!(texts(&mut v, 3, 2), ["", "z"]);
     }
 
     #[test]
