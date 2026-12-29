@@ -7,6 +7,7 @@ use crate::dialog::{
 };
 use crate::images::Images;
 use crate::input::TextInput;
+use crate::places::{Places, PlacesAction};
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -17,7 +18,7 @@ use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tfm_core::config;
+use tfm_core::config::{self, Config, Favorite};
 use tfm_core::mask::{Mask, MaskMode};
 use tfm_core::ops::{self, Answer, Destination, Job, OpKind, Question, Request, Summary};
 use tfm_core::panel::{Kind, Panel, SortKey, display};
@@ -28,8 +29,6 @@ use tfm_core::theme::{self, Theme};
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-/// What users call it on their system.
-pub const VOLUME: &str = if cfg!(windows) { "Drive" } else { "Volume" };
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// Something only the owner of the terminal can do.
@@ -191,8 +190,8 @@ enum Action {
     Hidden,
     /// The system's own window about a file or folder.
     Properties,
-    /// Choose a volume for a panel, or for the active one.
-    Volumes(Option<usize>),
+    /// Choose a favorite folder or a volume for a panel, or for the active one.
+    Places(Option<usize>),
 }
 
 fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
@@ -206,14 +205,14 @@ fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
         7 if ctrl => Action::Sort(SortKey::Unsorted),
         12 if ctrl => Action::SortMenu,
         // As in FAR: for the left and the right panel.
-        1 if mods == KeyModifiers::ALT => Action::Volumes(Some(0)),
-        2 if mods == KeyModifiers::ALT => Action::Volumes(Some(1)),
+        1 if mods == KeyModifiers::ALT => Action::Places(Some(0)),
+        2 if mods == KeyModifiers::ALT => Action::Places(Some(1)),
         6 if shift => Action::Rename,
         8 if shift => Action::Delete,
         9 if shift => Action::Settings,
         _ if !mods.is_empty() => return None,
         1 => Action::Help,
-        2 => Action::Volumes(None),
+        2 => Action::Places(None),
         3 => Action::View,
         4 => Action::Edit,
         5 => Action::Copy,
@@ -230,7 +229,7 @@ fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
 fn ctrl_action(c: char) -> Option<Action> {
     Some(match c {
         'g' => Action::Help,
-        'z' => Action::Volumes(None),
+        'z' => Action::Places(None),
         'v' => Action::View,
         'e' => Action::Edit,
         'c' => Action::Copy,
@@ -633,7 +632,7 @@ impl App {
                             && p.y.abs_diff(at.y) <= 1
                     });
                     let answers = match self.dialog {
-                        Some(Dialog::Choice(_)) => true,
+                        Some(Dialog::Choice(_) | Dialog::Places(_)) => true,
                         // The arrows can be clicked quickly.
                         Some(Dialog::Settings(_)) => !matches!(key.code, KeyCode::Char('<' | '>')),
                         _ => false,
@@ -1051,7 +1050,7 @@ impl App {
             Action::Delete => self.confirm_delete(OpKind::Delete),
             Action::SortMenu => self.sort_menu(),
             Action::Settings => self.open_settings(),
-            Action::Volumes(panel) => self.volume_menu(panel.unwrap_or(self.active)),
+            Action::Places(panel) => self.open_places(panel.unwrap_or(self.active), None),
             Action::Sort(key) => self.panel_mut().sort_by(key),
             Action::Mask => {
                 let purpose = Purpose::Mask { mode: MaskMode::Select, folders: false };
@@ -1190,43 +1189,111 @@ impl App {
         }));
     }
 
-    fn volume_menu(&mut self, panel: usize) {
-        let volumes = match self.platform.volumes() {
-            Ok(v) => v,
-            Err(e) => return self.message("Error", e.to_string()),
-        };
+    // --- Places ---
+
+    /// Shows the favorites and volumes, with the focus on a row or else on where the panel is.
+    /// Doesn't look at the favorites' folders, because a file server that doesn't respond would
+    /// block the menu.
+    fn open_places(&mut self, panel: usize, focus: Option<usize>) {
+        let mut problems = Vec::new();
+        // Another tfm, or the user, may have changed them.
+        let settings = self.config.as_ref().map(|path| {
+            config::load(path).unwrap_or_else(|e| {
+                problems.push(format!("Settings not used: {}", display(e.as_ref())));
+                Config::default()
+            })
+        });
+        let favorites = settings.unwrap_or_default().favorites;
+        let volumes = self.platform.volumes().unwrap_or_else(|e| {
+            problems.push(format!("Volumes can't be listed: {e}"));
+            Vec::new()
+        });
         let here = self.panels[panel].panel.path();
         // Volumes can be mounted inside each other, so the longest path is the current one.
-        let focus = (0..volumes.len())
-            .filter(|&i| here.starts_with(&volumes[i].path))
-            .max_by_key(|&i| volumes[i].path.as_os_str().len());
-        let buttons: Vec<_> = volumes
-            .into_iter()
-            .zip(('1'..='9').chain('a'..='z'))
-            .map(|(v, number)| {
-                let letter = v.name.chars().next().filter(|_| cfg!(windows));
-                let hotkey = letter.map_or(number, |c| c.to_ascii_lowercase());
-                let name = crate::format::fit(&display(v.name.as_ref()), 24);
-                let space = v.space.map(|(free, total)| {
-                    let size = crate::format::size;
-                    format!("{:>6} free of {:>6}", size(free), size(total))
+        let volume = || {
+            (0..volumes.len())
+                .filter(|&i| here.starts_with(&volumes[i].path))
+                .max_by_key(|&i| volumes[i].path.as_os_str().len())
+                .map(|i| favorites.len() + i)
+        };
+        let last = (favorites.len() + volumes.len()).saturating_sub(1);
+        let focus = focus
+            .or_else(|| favorites.iter().position(|f| expand_home(&f.path) == here))
+            .or_else(volume)
+            .unwrap_or(0)
+            .min(last);
+        self.dialog = Some(Dialog::Places(Places { panel, favorites, volumes, focus, problems }));
+    }
+
+    fn places_action(&mut self, panel: usize, action: PlacesAction) {
+        match action {
+            PlacesAction::Close => {}
+            PlacesAction::Open(path) => {
+                self.active = panel;
+                self.open_dir(&path);
+            }
+            PlacesAction::Add => {
+                let path = self.panels[panel].panel.path().to_path_buf();
+                let Some(text) = shorten_home(&path) else {
+                    let text = "This folder's name can't be saved in the settings.";
+                    return self.message("Error", format!("{}\n{text}", display(path.as_os_str())));
+                };
+                self.change_favorites(panel, |list| {
+                    let known = list.iter().position(|f| expand_home(&f.path) == path);
+                    known.or_else(|| {
+                        list.push(Favorite::new(text));
+                        Some(list.len() - 1)
+                    })
                 });
-                let label = format!("{name} {}", space.unwrap_or_default());
-                button(label, hotkey, Reply::Volume(panel, v.path))
-            })
-            .collect();
-        if buttons.is_empty() {
-            return self.message("Error", "No volumes found.");
+            }
+            PlacesAction::Rename(favorite) => {
+                let label = format!("Name for {}:", display(favorite.path.as_ref()));
+                let name = favorite.name.clone();
+                self.ask(
+                    "Rename favorite",
+                    label,
+                    &name,
+                    Purpose::FavoriteName { panel, favorite },
+                );
+            }
+            PlacesAction::Remove(favorite) => self.change_favorites(panel, |list| {
+                let i = list.iter().position(|f| *f == favorite)?;
+                list.remove(i);
+                Some(i)
+            }),
+            PlacesAction::Move { favorite, down } => self.change_favorites(panel, |list| {
+                let i = list.iter().position(|f| *f == favorite)?;
+                let to = if down { i + 1 } else { i.saturating_sub(1) };
+                let to = to.min(list.len() - 1);
+                list.swap(i, to);
+                Some(to)
+            }),
         }
-        let side = ["left", "right"][panel];
-        self.dialog = Some(Dialog::Choice(Choice {
-            title: format!("{VOLUME} for the {side} panel"),
-            lines: Vec::new(),
-            buttons,
-            focus: focus.unwrap_or(0),
-            vertical: true,
-            danger: false,
-        }));
+    }
+
+    /// Without a name, the favorite gets the default one.
+    fn rename_favorite(&mut self, panel: usize, favorite: &Favorite, name: String) {
+        self.change_favorites(panel, |list| {
+            let i = list.iter().position(|f| f == favorite)?;
+            list[i].name =
+                if name.is_empty() { Favorite::new(favorite.path.clone()).name } else { name };
+            Some(i)
+        });
+    }
+
+    /// Changes the favorites in the file and shows the menu again, with the focus on the row that
+    /// `change` returns.
+    fn change_favorites(
+        &mut self,
+        panel: usize,
+        change: impl FnOnce(&mut Vec<Favorite>) -> Option<usize>,
+    ) {
+        let mut focus = None;
+        let save = |path: &Path| config::change_favorites(path, |list| focus = change(list));
+        match self.save(save) {
+            Ok(()) => self.open_places(panel, focus),
+            Err(text) => self.message("Error", text),
+        }
     }
 
     fn sort_menu(&mut self) {
@@ -1271,14 +1338,18 @@ impl App {
 
     fn save_settings(&mut self) {
         let name = self.theme.as_ref().map_or(theme::TERMINAL, |t| &t.name);
+        if let Err(text) = self.save(|path| config::save_theme(path, name)) {
+            self.message("Error", format!("{text}\nThe theme stays until you quit tfm."));
+        }
+    }
+
+    /// Changes the configuration file, or returns what to tell the user.
+    fn save(&self, change: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
         let (place, result) = match &self.config {
-            Some(path) => (display(path.as_os_str()), config::save_theme(path, name)),
+            Some(path) => (display(path.as_os_str()), change(path)),
             None => ("The settings".into(), Err("tfm can't tell where your folder is".into())),
         };
-        if let Err(e) = result {
-            let text = format!("{place}\nNot saved: {e}.\nThe theme stays until you quit tfm.");
-            self.message("Error", text);
-        }
+        result.map_err(|e| format!("{place}\nNot saved: {e}."))
     }
 
     // --- Dialogs ---
@@ -1325,8 +1396,27 @@ impl App {
                     return self.reply(reply);
                 }
             }
+            Dialog::Places(places) => {
+                let panel = places.panel;
+                if let Some(action) = places.key(key) {
+                    self.dialog = None;
+                    self.places_action(panel, action);
+                }
+            }
             Dialog::Input(d) => match key.code {
-                KeyCode::Esc => self.dialog = None,
+                KeyCode::Esc => {
+                    if let Some(Dialog::Input(InputDialog {
+                        purpose: Purpose::FavoriteName { panel, favorite },
+                        ..
+                    })) = self.dialog.take()
+                    {
+                        self.open_places(panel, None);
+                        if let Some(Dialog::Places(p)) = &mut self.dialog {
+                            let row = p.favorites.iter().position(|f| *f == favorite);
+                            p.focus = row.unwrap_or(p.focus);
+                        }
+                    }
+                }
                 KeyCode::Enter => {
                     if let Some(Dialog::Input(d)) = self.dialog.take() {
                         self.submit(d);
@@ -1358,10 +1448,6 @@ impl App {
             Reply::Settings => self.open_settings(),
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),
-            Reply::Volume(panel, path) => {
-                self.active = panel;
-                self.open_dir(&path);
-            }
             Reply::Start(kind, sources) => {
                 self.start_job(Request { kind, sources, destination: None });
             }
@@ -1390,6 +1476,9 @@ impl App {
                     self.show_job(id);
                 }
                 return;
+            }
+            Purpose::FavoriteName { panel, favorite } => {
+                return self.rename_favorite(panel, &favorite, text.trim().into());
             }
             _ if text.is_empty() => return,
             _ => {}
@@ -1428,7 +1517,7 @@ impl App {
                     self.notice = Some(format!("{n} {what}"));
                 }
             }
-            Purpose::ViewerSearch | Purpose::ConflictName(_) => {}
+            Purpose::ViewerSearch | Purpose::ConflictName(_) | Purpose::FavoriteName { .. } => {}
         }
     }
 
@@ -1576,6 +1665,16 @@ pub fn expand_home(text: &str) -> PathBuf {
             home.join(&rest[1..])
         }
         _ => text.into(),
+    }
+}
+
+/// The opposite of [`expand_home`], or `None` if the path isn't text.
+fn shorten_home(path: &Path) -> Option<String> {
+    let below = home().and_then(|home| Some(path.strip_prefix(home).ok()?.to_path_buf()));
+    match below {
+        Some(p) if p.as_os_str().is_empty() => Some("~".into()),
+        Some(p) => Some(format!("~{MAIN_SEPARATOR}{}", p.to_str()?)),
+        None => path.to_str().map(Into::into),
     }
 }
 

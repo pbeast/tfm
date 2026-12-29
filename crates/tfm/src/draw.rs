@@ -1,12 +1,13 @@
 //! Drawing. Uses only the terminal's own colours, so it follows light and dark ones. With a theme,
 //! `paint` replaces them at the end.
 
-use crate::app::{App, PanelView, PreviewView, RunningJob, VOLUME};
+use crate::app::{App, PanelView, PreviewView, RunningJob};
 use crate::dialog::{Choice, Dialog, InputDialog, Purpose, Settings, SettingsFocus};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::images::Images;
 use crate::input::TextInput;
 use crate::paint::{self, Part};
+use crate::places::Places;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
@@ -34,7 +35,7 @@ const TIME_WIDTH: usize = 12;
 
 const HELP: &str = "\
  F1   Ctrl+G   This help
- F2   Ctrl+Z   Volume (drive) menu
+ F2   Ctrl+Z   Places: favorite folders and volumes (drives)
  F3   Ctrl+V   View
  F4   Ctrl+E   Edit in $EDITOR
  F5   Ctrl+C   Copy
@@ -46,7 +47,7 @@ const HELP: &str = "\
  Shift+F6   Ctrl+R   Rename in place
  Shift+F8   Ctrl+W   Delete permanently
  Shift+F9            Settings: the colour theme
- Alt+F1   Alt+F2     Volume for the left, right panel
+ Alt+F1   Alt+F2     Places for the left, right panel
  Ctrl+F3…F7          Sort: name, extension, modified, size, none
 
 Panels
@@ -58,6 +59,11 @@ Panels
  Alt+Enter  Ctrl+I    Properties (Finder's Get Info); in some terminals
                       Ctrl+I is the same as Tab
  Ctrl+S  Alt+letter   Quick find; Ctrl+S next, Ctrl+P previous
+
+Places
+ +   Add the panel's folder to the favorites
+ F6  Ctrl+X   Rename a favorite      F8  Ctrl+D   Remove it from the list
+ Shift+↑↓     Move it; the first nine have the keys 1 to 9
 
 Selection
  Ctrl+T  Ins  Shift+↑↓   Select
@@ -102,6 +108,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Dialog::Input(d)) => app.buttons = draw_input(f, d, cursor(app)),
         Some(Dialog::Choice(c)) => app.buttons = draw_choice(f, c),
         Some(Dialog::Settings(s)) => app.buttons = draw_settings(f, s, app.theme.as_ref()),
+        Some(Dialog::Places(p)) => app.buttons = draw_places(f, p),
         Some(Dialog::Help { scroll }) => {
             draw_help(f, *scroll);
             // Any key closes the help, and so does a click anywhere.
@@ -156,7 +163,7 @@ fn draw_main(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     draw_command_line(f, app, command);
     let labels = [
         (1, "Help"),
-        (2, VOLUME),
+        (2, "Places"),
         (3, "View"),
         (4, "Edit"),
         (5, "Copy"),
@@ -785,6 +792,63 @@ fn draw_settings(f: &mut Frame, s: &Settings, theme: Option<&Theme>) -> Vec<(Rec
         places.push((place, KeyCode::Char(key).into()));
         x += place.width;
     }
+    places
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_places(f: &mut Frame, p: &Places) -> Vec<(Rect, KeyEvent)> {
+    const NAME: usize = 24;
+    let favorites = p.favorites.iter().map(|x| (&x.name, display(x.path.as_ref())));
+    let volumes = p.volumes.iter().map(|v| {
+        let space =
+            v.space.map(|(free, total)| format!("{:>6} free of {:>6}", size(free), size(total)));
+        (&v.name, space.unwrap_or_default())
+    });
+    // Headings are lines without a row.
+    let mut lines = Vec::new();
+    for (row, (name, detail)) in favorites.chain(volumes).enumerate() {
+        if row == p.favorites.len() {
+            lines.push((None, "Volumes".into(), String::new()));
+        } else if row == 0 {
+            lines.push((None, "Favorites".into(), String::new()));
+        }
+        lines.push((Some(row), fit(&display(name.as_ref()), NAME), detail));
+    }
+    let side = ["left", "right"][p.panel];
+    let title = format!("Places for the {side} panel");
+    const WIDTH: u16 = 70;
+    let problems = Paragraph::new(p.problems.join("\n")).fg(Color::Red).wrap(Wrap { trim: false });
+    let room = WIDTH.min(f.area().width).saturating_sub(4);
+    let problem_height = if p.problems.is_empty() { 0 } else { problems.line_count(room) as u16 };
+    let inner = frame(f, &title, ACCENT, WIDTH, problem_height + lines.len() as u16 + 2);
+    let [problem_area, list, _, hint] = Layout::vertical([
+        Constraint::Length(problem_height),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    f.render_widget(problems, problem_area);
+    // A menu longer than the screen scrolls to its focus.
+    let focus = lines.iter().position(|(row, ..)| *row == Some(p.focus)).unwrap_or(0);
+    let skip = (focus + 1).saturating_sub(list.height as usize);
+    let mut places = Vec::new();
+    for ((row, name, detail), line) in lines.into_iter().skip(skip).zip(list.rows()) {
+        let Some(row) = row else {
+            f.render_widget(Span::from(name).bold(), line);
+            continue;
+        };
+        let key = p.hotkey(row).unwrap_or(' ').to_ascii_uppercase();
+        let text = format!("  {key}  {name}  {detail}");
+        let style = if row == p.focus { CURSOR } else { Style::new() };
+        f.render_widget(Span::styled(fit(&text, line.width as usize), style), line);
+        places.push((line, Places::click_key(row).into()));
+    }
+    let mut keys = vec![("+ Add this folder", KeyCode::Char('+'))];
+    if p.focus < p.favorites.len() {
+        keys.extend([("F6 Rename", KeyCode::F(6)), ("F8 Remove", KeyCode::F(8))]);
+    }
+    places.extend(draw_hints(f, &keys, hint));
     places
 }
 

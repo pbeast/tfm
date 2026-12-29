@@ -33,8 +33,8 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | Key | Second shortcut | Action |
 |-----|-----------------|--------|
 | F1 | Ctrl+G | Help |
-| F2 | Ctrl+Z | Choose a volume (a drive on Windows) for the active panel |
-| Alt+F1, Alt+F2 | | Choose a volume for the left, right panel |
+| F2 | Ctrl+Z | Places: choose a favorite folder or a volume for the active panel |
+| Alt+F1, Alt+F2 | | Places for the left, right panel |
 | F3 | Ctrl+V | View |
 | F4 | Ctrl+E | Edit in `$EDITOR` |
 | F5 | Ctrl+C | Copy |
@@ -76,8 +76,11 @@ activates that panel and opens the sort menu. A second click at the same place w
 press a button, so that a double click can't answer the next question as well. tfm asks for clicks and the wheel, and
 for movement only while a button is held, and turns reporting off while a command or editor runs.
 
-The volume menu lists what Finder shows, with free space, from `getfsstat` without waiting, so a file server that
-doesn't respond can't hang tfm. Choosing a volume opens its top folder and activates that panel.
+The Places menu lists the user's favorite folders and then the volumes that Finder shows, with free space, from
+`getfsstat` without waiting. It doesn't check whether favorites exist, so a file server that doesn't respond can't hang
+the menu; opening a missing one shows the error and keeps it. Favorites have the user's order and the keys 1 to 9, and
+volumes have letters, so that adding a favorite changes no other key. In the menu `+` adds the panel's folder, F6 (Ctrl+X)
+renames a favorite, F8 (Ctrl+D) removes it from the list and Shift+↑/↓ moves it. Choosing a place activates that panel.
 
 The preview takes the place of the other panel and follows the cursor. It shows text with syntax highlighting (the
 first 256 KB), and for folders the total size and the number of files and folders inside; on `..` that is the panel's own
@@ -124,6 +127,16 @@ This is only for the colour; Enter also looks into the file.
 
 The settings are in `config.toml`, in `$XDG_CONFIG_HOME/tfm` or `~/.config/tfm`, or `%APPDATA%\tfm` on Windows. Saving
 keeps comments and settings that tfm doesn't know. A file with a mistake is reported, not used, and never overwritten.
+Favorites are a list, read again whenever the menu opens and before each change, because another tfm may have changed
+them. Without the list, Home is the only favorite; an empty list stays empty. They can also be written as
+`[[favorites]]` tables. Comments stay with their favorite when it moves, and go when it is removed.
+
+```toml
+favorites = [
+  { name = "Home", path = "~" },
+  { name = "tfm", path = "~/Work/tfm" },
+]
+```
 
 ## Commands
 

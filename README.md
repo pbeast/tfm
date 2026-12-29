@@ -19,6 +19,9 @@ viewer F5 or R does the same.
 **Ctrl+I** (or **Alt+Enter**) opens Finder's Get Info window for the current file or folder. In terminals that can't tell
 Ctrl+I from Tab, use Alt+Enter.
 
+**F2** (or **Ctrl+Z**) opens Places: your favorite folders and the volumes. There `+` adds the panel's folder to the
+favorites, F6 renames a favorite, F8 removes it from the list and Shift+↑/↓ moves it. The first nine open with 1 to 9.
+
 **Space** selects the current file or folder and moves to the next one, as long as the command line is empty.
 
 **Shift+F9** (or **Ctrl+L**, then T) opens the settings, to choose a colour theme. Light: Catppuccin Latte,

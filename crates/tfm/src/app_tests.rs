@@ -121,6 +121,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Help { .. } => "help".into(),
                 Dialog::Progress(_) => "progress".into(),
                 Dialog::Settings(_) => "settings".into(),
+                Dialog::Places(_) => "places".into(),
             });
             let viewer = t.app.viewer.is_some();
             assert!(effect.is_some() || dialog.is_some() || viewer, "F{n} does nothing");
@@ -611,19 +612,249 @@ fn a_double_click_answers_only_one_question() {
     assert_eq!(old(&t), 0);
 }
 
+impl Test {
+    /// With a configuration file, which is returned.
+    fn with_config(text: &str) -> (Test, PathBuf) {
+        let mut t = Test::new();
+        let config = t.path("config.toml");
+        fs::write(&config, text).unwrap();
+        t.app.configure(Some(config.clone()));
+        (t, config)
+    }
+
+    fn places(&self) -> &Places {
+        match &self.app.dialog {
+            Some(Dialog::Places(p)) => p,
+            _ => panic!("no places dialog"),
+        }
+    }
+
+    /// The name of the favorite that has the focus.
+    fn focused(&self) -> &str {
+        let p = self.places();
+        p.favorites.get(p.focus).map_or("(a volume)", |f| &f.name)
+    }
+
+    fn focus(&mut self, row: usize) {
+        while self.places().focus != row {
+            self.press(KeyCode::Up);
+        }
+    }
+
+    fn shift(&mut self, code: KeyCode) {
+        self.app.key(KeyEvent::new(code, KeyModifiers::SHIFT));
+    }
+}
+
+fn favorites(config: &Path) -> Vec<String> {
+    config::load(config).unwrap().favorites.into_iter().map(|f| f.name).collect()
+}
+
+const ABC: &str =
+    "favorites = [{ path = \"~/tfm-a\" }, { path = \"~/tfm-b\" }, { path = \"~/tfm-c\" }]\n";
+
 #[test]
-fn volume_menu_opens_a_volume_in_the_chosen_panel() {
+fn places_open_a_volume_in_the_chosen_panel() {
     let mut t = Test::new();
     let left = t.path("left");
     t.app.key(KeyEvent::new(KeyCode::F(2), KeyModifiers::ALT));
-    assert!(t.choice().title.ends_with("for the right panel"));
     // The menu starts on the volume the panel is on.
-    let c = t.choice();
-    let Reply::Volume(1, path) = c.buttons[c.focus].reply.clone() else { panic!("no volume") };
+    let p = t.places();
+    assert_eq!(p.panel, 1);
+    let path = p.volumes[p.focus - p.favorites.len()].path.clone();
     assert!(t.path("right").starts_with(&path));
     t.press(KeyCode::Enter);
     assert_eq!((t.app.active, t.app.panel().path()), (1, path.as_path()));
     assert_eq!(t.app.panels[0].panel.path(), left);
+    // By its letter.
+    t.press(KeyCode::F(2));
+    let letter = t.places().hotkey(t.places().favorites.len()).unwrap();
+    assert!(letter.is_ascii_lowercase());
+    let first = t.places().volumes[0].path.clone();
+    t.press(KeyCode::Char(letter));
+    assert_eq!(t.app.panel().path(), first);
+}
+
+#[test]
+fn places_start_with_home() {
+    let mut t = Test::new();
+    t.press(KeyCode::F(2));
+    let screen = t.screen(80, 24);
+    let at = |text| screen.find(text).unwrap_or_else(|| panic!("no {text} in\n{screen}"));
+    assert!(at("Places for the left panel") < at("Favorites"));
+    assert!(at("Favorites") < at("Home") && at("Home") < at("Volumes"));
+    t.press(KeyCode::Char('1'));
+    assert_eq!(t.app.panel().path(), home().unwrap());
+    t.press(KeyCode::F(2));
+    assert_eq!(t.focused(), "Home");
+}
+
+#[test]
+fn adds_a_favorite_once() {
+    let (mut t, config) = Test::with_config("");
+    for _ in 0..2 {
+        t.press(KeyCode::F(2));
+        t.press(KeyCode::Char('+'));
+        assert_eq!(favorites(&config), ["Home", "left"]);
+        assert_eq!(t.focused(), "left");
+        t.press(KeyCode::Esc);
+    }
+    t.app.key(KeyEvent::new(KeyCode::F(2), KeyModifiers::ALT));
+    t.click_text("+ Add this folder");
+    assert_eq!(favorites(&config), ["Home", "left", "right"]);
+    t.press(KeyCode::Char('2'));
+    assert_eq!((t.app.active, t.app.panel().path()), (1, t.path("left").as_path()));
+}
+
+#[test]
+fn paths_in_the_home_folder_start_with_a_tilde() {
+    let home = home().unwrap();
+    assert_eq!(shorten_home(&home).unwrap(), "~");
+    let path = home.join("a").join("b");
+    let short = shorten_home(&path).unwrap();
+    assert!(short.starts_with('~') && expand_home(&short) == path);
+    let outside = home.with_file_name("tfm-somebody-else");
+    assert_eq!(Path::new(&shorten_home(&outside).unwrap()), outside);
+}
+
+#[test]
+fn renames_favorites() {
+    let (mut t, config) = Test::with_config(ABC);
+    t.press(KeyCode::F(2));
+    t.focus(1);
+    t.press(KeyCode::F(6));
+    t.text("Bee");
+    t.press(KeyCode::Enter);
+    assert_eq!(favorites(&config), ["tfm-a", "Bee", "tfm-c"]);
+    assert_eq!(t.focused(), "Bee");
+    t.ctrl('x');
+    t.text("other");
+    t.press(KeyCode::Esc);
+    assert_eq!(t.focused(), "Bee");
+    // Without a name it gets the default one.
+    t.ctrl('x');
+    t.press(KeyCode::Backspace);
+    t.press(KeyCode::Enter);
+    assert_eq!(favorites(&config), ["tfm-a", "tfm-b", "tfm-c"]);
+    assert_eq!(t.focused(), "tfm-b");
+}
+
+#[test]
+fn moves_and_removes_favorites() {
+    let (mut t, config) = Test::with_config(ABC);
+    t.press(KeyCode::F(2));
+    t.focus(0);
+    t.shift(KeyCode::Up);
+    assert_eq!(favorites(&config), ["tfm-a", "tfm-b", "tfm-c"]);
+    t.shift(KeyCode::Down);
+    assert_eq!(favorites(&config), ["tfm-b", "tfm-a", "tfm-c"]);
+    t.shift(KeyCode::Down);
+    t.shift(KeyCode::Down);
+    assert_eq!(favorites(&config), ["tfm-b", "tfm-c", "tfm-a"]);
+    t.shift(KeyCode::Up);
+    assert_eq!(favorites(&config), ["tfm-b", "tfm-a", "tfm-c"]);
+    assert_eq!(t.focused(), "tfm-a");
+    t.press(KeyCode::F(8));
+    assert_eq!((favorites(&config), t.focused()), (vec!["tfm-b".into(), "tfm-c".into()], "tfm-c"));
+    t.ctrl('d');
+    assert_eq!(favorites(&config), ["tfm-b"]);
+}
+
+#[test]
+fn removed_home_stays_removed() {
+    let (mut t, config) = Test::with_config("");
+    t.press(KeyCode::F(2));
+    t.focus(0);
+    t.press(KeyCode::F(8));
+    assert!(favorites(&config).is_empty());
+    t.press(KeyCode::Esc);
+    t.press(KeyCode::F(2));
+    let screen = t.screen(80, 24);
+    assert!(screen.contains("Volumes") && !screen.contains("Favorites"), "{screen}");
+}
+
+#[test]
+fn a_missing_favorite_is_explained_and_kept() {
+    let (mut t, config) = Test::with_config(ABC);
+    t.press(KeyCode::F(2));
+    t.press(KeyCode::Char('2'));
+    assert_eq!(t.choice().title, "Error");
+    assert_eq!(t.app.panel().path(), t.path("left"));
+    assert_eq!(favorites(&config).len(), 3);
+}
+
+#[test]
+fn favorites_are_not_saved_over_a_broken_file() {
+    let (mut t, config) = Test::with_config("favorites = 5\n");
+    t.press(KeyCode::F(2));
+    t.press(KeyCode::Char('+'));
+    assert!(t.choice().lines[0].contains("Not saved"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "favorites = 5\n");
+    // Nor without a place for the file.
+    t.app.configure(None);
+    t.press(KeyCode::Esc);
+    t.press(KeyCode::F(2));
+    t.press(KeyCode::Char('+'));
+    assert!(t.choice().lines[0].contains("Not saved"));
+}
+
+#[test]
+fn a_mistake_made_while_running_is_shown_in_the_menu() {
+    let (mut t, config) = Test::with_config(ABC);
+    fs::write(&config, "favorites = [{ path = \"Work\" }]\n").unwrap();
+    t.press(KeyCode::F(2));
+    let screen = t.screen(80, 24);
+    assert!(screen.contains("Settings not used") && screen.contains("\"Work\""), "{screen}");
+    // Gone once it is corrected.
+    fs::write(&config, ABC).unwrap();
+    t.press(KeyCode::Esc);
+    t.press(KeyCode::F(2));
+    assert!(!t.screen(80, 24).contains("Settings not used"));
+}
+
+#[test]
+fn favorite_shortcuts_ignore_capitals() {
+    let (mut t, config) = Test::with_config(ABC);
+    t.press(KeyCode::F(2));
+    t.focus(0);
+    t.ctrl('X');
+    assert!(matches!(&t.app.dialog, Some(Dialog::Input(_))));
+    t.press(KeyCode::Esc);
+    t.ctrl('D');
+    assert_eq!(favorites(&config), ["tfm-b", "tfm-c"]);
+}
+
+#[test]
+fn many_favorites() {
+    let (mut t, config) = Test::with_config("favorites = []\n");
+    let folder = t.path("left/sub").to_str().unwrap().to_string();
+    config::change_favorites(&config, |f| {
+        f.extend((1..12).map(|i| Favorite::new(format!("~/tfm-{i}"))));
+        f.push(Favorite { name: "日本語 twelfth".repeat(5), path: folder });
+    })
+    .unwrap();
+    t.press(KeyCode::F(2));
+    t.focus(11);
+    assert_eq!((t.places().hotkey(8), t.places().hotkey(9)), (Some('9'), None));
+    let screen = t.screen(80, 12);
+    // Wide characters take two cells, and the second is shown as a space.
+    assert!(screen.contains("日") && screen.contains("F8 Remove"), "{screen}");
+    t.click_text("日");
+    assert_eq!(t.app.panel().path(), t.path("left/sub"));
+}
+
+#[test]
+fn volume_keys_do_not_change_favorites() {
+    let (mut t, config) = Test::with_config(ABC);
+    t.press(KeyCode::F(2));
+    assert_eq!(t.focused(), "(a volume)");
+    assert!(!t.screen(80, 24).contains("F8 Remove"));
+    t.press(KeyCode::F(6));
+    t.press(KeyCode::F(8));
+    t.shift(KeyCode::Down);
+    t.shift(KeyCode::Up);
+    assert_eq!(t.focused(), "(a volume)");
+    assert_eq!(fs::read_to_string(&config).unwrap(), ABC);
 }
 
 #[test]
@@ -647,7 +878,8 @@ fn a_long_menu_scrolls_to_its_focus() {
 #[test]
 fn all_footer_keys_fit_in_80_columns() {
     let mut t = Test::new();
-    assert!(t.screen(80, 20).contains("F10Quit"));
+    let screen = t.screen(80, 20);
+    assert!(screen.contains("F2Places") && screen.contains("F10Quit"));
     assert!(t.screen(100, 20).contains(" F10 Quit"));
 }
 

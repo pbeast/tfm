@@ -1,8 +1,10 @@
 //! Dialog state. Drawing is in `draw`, and what the choices do is in `app`.
 
 use crate::input::TextInput;
+use crate::places::Places;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
+use tfm_core::config::Favorite;
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::{Answer, OpKind};
 use tfm_core::panel::SortKey;
@@ -16,6 +18,7 @@ pub enum Dialog {
     Progress(JobId),
     Help { scroll: u16 },
     Settings(Settings),
+    Places(Places),
 }
 
 pub struct Settings {
@@ -105,6 +108,11 @@ pub enum Purpose {
     },
     /// A new name for the destination of a conflict.
     ConflictName(JobId),
+    /// A new name for a favorite, in the menu for a panel.
+    FavoriteName {
+        panel: usize,
+        favorite: Favorite,
+    },
     ViewerSearch,
 }
 
@@ -131,8 +139,6 @@ pub enum Reply {
     Answer(JobId, Answer),
     AskName(JobId),
     Sort(SortKey),
-    /// Show a volume in a panel (0 is the left one).
-    Volume(usize, PathBuf),
     Settings,
     Quit,
 }
