@@ -9,10 +9,19 @@ use tfm_core::config::Server;
 use tfm_core::sftp::address::is_server_name;
 use tfm_core::sftp::hosts::Host;
 
+/// Where a server in the list comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// A `Host` of the user's ssh configuration.
+    SshConfig,
+    Saved,
+    /// Only in a path that was opened, for as long as there is a connection.
+    Connected,
+}
+
 pub struct Row {
     pub server: Server,
-    /// Whether it is a `Host` of the user's ssh configuration.
-    pub from_ssh_config: bool,
+    pub group: Group,
     /// What is known about its address without asking ssh.
     pub detail: String,
     pub connected: bool,
@@ -21,7 +30,7 @@ pub struct Row {
 pub struct Servers {
     /// Where the chosen server is shown (0 is the left one).
     pub panel: usize,
-    /// First those of the ssh configuration.
+    /// In the order of the groups.
     pub rows: Vec<Row>,
     pub focus: usize,
     /// Whether Esc leads back to the menu of places.
@@ -33,14 +42,14 @@ pub struct Servers {
 pub enum ServersAction {
     Open(Server),
     New,
-    Edit { server: Server, from_ssh_config: bool },
-    Remove { server: Server, from_ssh_config: bool },
+    Edit(Server, Group),
+    Remove(Server, Group),
     Disconnect(String),
     Close,
 }
 
-/// Puts the servers of the ssh configuration, with tfm's settings for them, before the others.
-pub fn rows(hosts: Vec<Host>, saved: Vec<Server>, connected: impl Fn(&str) -> bool) -> Vec<Row> {
+/// The list, from the ssh configuration, tfm's settings and the names of the connected servers.
+pub fn rows(hosts: Vec<Host>, saved: Vec<Server>, connected: &[String]) -> Vec<Row> {
     let mut saved = saved;
     let mut rows = Vec::new();
     for host in hosts {
@@ -51,16 +60,29 @@ pub fn rows(hosts: Vec<Host>, saved: Vec<Server>, connected: impl Fn(&str) -> bo
         };
         let detail =
             detail(server.user.as_ref().or(host.user.as_ref()), host.hostname, server.port);
-        rows.push((server, true, detail));
+        rows.push((server, Group::SshConfig, detail));
     }
     for server in saved {
         let detail = detail(server.user.as_ref(), Some(server.host.clone()), server.port);
-        rows.push((server, false, detail));
+        rows.push((server, Group::Saved, detail));
+    }
+    for name in connected {
+        if rows.iter().any(|(server, ..)| server.address() == name) {
+            continue;
+        }
+        // Saving it must not change its name in paths, because favorites may have it.
+        let (user, host) = match name.rsplit_once('@') {
+            Some((user, host)) if !user.is_empty() && !host.is_empty() => (Some(user), host),
+            _ => (None, &**name),
+        };
+        let (id, user) = (Some(name.clone()), user.map(Into::into));
+        let server = Server { id, host: host.into(), user, ..Server::default() };
+        rows.push((server, Group::Connected, String::new()));
     }
     rows.into_iter()
-        .map(|(server, from_ssh_config, detail)| {
-            let connected = connected(server.address());
-            Row { server, from_ssh_config, detail, connected }
+        .map(|(server, group, detail)| {
+            let connected = connected.iter().any(|name| name == server.address());
+            Row { server, group, detail, connected }
         })
         .collect()
 }
@@ -74,7 +96,7 @@ fn detail(user: Option<&String>, host: Option<String>, port: Option<u16>) -> Str
 impl Row {
     pub fn title(&self) -> String {
         let (title, host) = (self.server.title(), &self.server.host);
-        if self.from_ssh_config && title != host {
+        if self.group == Group::SshConfig && title != host {
             format!("{title} ({host})")
         } else {
             title.into()
@@ -91,9 +113,9 @@ impl Servers {
     pub fn key(&mut self, key: KeyEvent) -> Option<ServersAction> {
         let n = self.rows.len().max(1);
         let row = self.rows.get(self.focus);
-        let chosen = row.map(|r| (r.server.clone(), r.from_ssh_config));
-        let edit = |(server, from_ssh_config)| ServersAction::Edit { server, from_ssh_config };
-        let remove = |(server, from_ssh_config)| ServersAction::Remove { server, from_ssh_config };
+        let chosen = row.map(|r| (r.server.clone(), r.group));
+        let edit = |(server, group)| ServersAction::Edit(server, group);
+        let remove = |(server, group)| ServersAction::Remove(server, group);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
@@ -152,6 +174,8 @@ pub struct ServerForm {
     pub before: Option<Server>,
     /// Then the host can't be changed, because it is a name there.
     pub from_ssh_config: bool,
+    /// Whether tfm only knows the server from a path.
+    pub unsaved: bool,
     /// In the order of [`TEXT_FIELDS`].
     texts: [TextInput; 6],
     /// Whether to delete the saved password.
@@ -181,6 +205,7 @@ impl ServerForm {
             from_places,
             before,
             from_ssh_config,
+            unsaved: false,
             texts,
             forget: false,
             focus: Field::Name,

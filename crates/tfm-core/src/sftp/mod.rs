@@ -70,6 +70,15 @@ impl Remotes {
         self.get(name).is_ok()
     }
 
+    /// The servers with a connection, in alphabetical order.
+    pub fn names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.with(|all| {
+            all.iter().filter(|(_, c)| !c.client.is_closed()).map(|(n, _)| n.clone()).collect()
+        });
+        names.sort();
+        names
+    }
+
     /// The folder of a server where the user's files are.
     pub fn home(&self, name: &str) -> io::Result<Vec<u8>> {
         let connection = self.get(name)?;

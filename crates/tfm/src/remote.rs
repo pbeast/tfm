@@ -4,7 +4,7 @@
 use crate::app::{App, expand_home, normalize};
 use crate::dialog::{Choice, Dialog, JobId, Reply, SecretDialog, button};
 use crate::input::TextInput;
-use crate::servers::{self, FormAction, ServerForm, Servers, ServersAction};
+use crate::servers::{self, FormAction, Group, ServerForm, Servers, ServersAction};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -449,8 +449,8 @@ impl App {
             })
         });
         let saved = settings.unwrap_or_default().servers;
-        let connected = |name: &str| self.files.remotes().is_connected(name);
-        let rows = servers::rows(self.ssh_hosts(), saved, connected);
+        let connected = self.files.remotes().names();
+        let rows = servers::rows(self.ssh_hosts(), saved, &connected);
         let here = address::split(self.panels[panel].panel.path()).map(|(server, _)| server);
         let focus = focus.or(here.as_deref());
         let focus = rows.iter().position(|r| Some(r.server.address()) == focus).unwrap_or(0);
@@ -468,30 +468,36 @@ impl App {
                 let form = ServerForm::new(panel, from_places, None, false);
                 self.dialog = Some(Dialog::ServerForm(Box::new(form)));
             }
-            ServersAction::Edit { server, from_ssh_config } => {
-                let form = ServerForm::new(panel, from_places, Some(server), from_ssh_config);
+            ServersAction::Edit(server, group) => {
+                let from_ssh_config = group == Group::SshConfig;
+                let mut form = ServerForm::new(panel, from_places, Some(server), from_ssh_config);
+                form.unsaved = group == Group::Connected;
                 self.dialog = Some(Dialog::ServerForm(Box::new(form)));
             }
-            ServersAction::Remove { server, from_ssh_config } => {
+            ServersAction::Remove(server, group) => {
                 let name = display(server.title().as_ref());
-                let (text, label) = if from_ssh_config {
-                    let text = format!(
-                        "Forget tfm's settings and saved password for {name}? \
+                let (text, label, key) = match group {
+                    Group::SshConfig => (
+                        format!(
+                            "Forget tfm's settings and saved password for {name}? \
                          It stays in ~/.ssh/config."
-                    );
-                    (text, "Forget")
-                } else {
-                    (format!("Remove {name} and its saved password?"), "Remove")
+                        ),
+                        "Forget",
+                        'f',
+                    ),
+                    Group::Saved => {
+                        (format!("Remove {name} and its saved password?"), "Remove", 'r')
+                    }
+                    Group::Connected => {
+                        let text = format!("Disconnect from {name} and forget its saved password?");
+                        (text, "Forget", 'f')
+                    }
                 };
                 self.dialog = Some(Dialog::Choice(Choice {
                     title: format!("{label} server"),
                     lines: vec![text],
                     buttons: vec![
-                        button(
-                            label,
-                            if from_ssh_config { 'f' } else { 'r' },
-                            Reply::RemoveServer(Box::new(server)),
-                        ),
+                        button(label, key, Reply::RemoveServer(Box::new(server))),
                         button("Cancel", 'c', Reply::Close),
                     ],
                     focus: 1,
@@ -504,6 +510,18 @@ impl App {
                 self.open_servers(panel, from_places, Some(&name));
             }
         }
+    }
+
+    /// Ends the connection to the server that the active panel shows.
+    pub fn disconnect(&mut self) {
+        let Some((server, _)) = address::split(self.panel().path()) else {
+            self.notice = Some("This panel doesn't show a server".into());
+            return;
+        };
+        let connected = self.files.remotes().is_connected(&server);
+        self.files.remotes().disconnect(&server);
+        let what = if connected { "Disconnected from" } else { "Not connected to" };
+        self.notice = Some(format!("{what} {}", display(server.as_ref())));
     }
 
     fn open_server(&mut self, panel: usize, server: &Server) {
@@ -552,6 +570,7 @@ impl App {
         let Some(Dialog::ServerForm(form)) = &self.dialog else { return };
         let (panel, from_places) = (form.panel, form.from_places);
         let (from_ssh_config, forget) = (form.from_ssh_config, form.forget);
+        let unsaved = form.unsaved;
         let before = form.before.clone();
         let old = before.as_ref().map(|s| s.address().to_string());
         let FormAction::Save { mut server, connect } = action else {
@@ -578,6 +597,9 @@ impl App {
                 form.problem = Some(display(e.as_ref()));
             }
             return;
+        }
+        if unsaved {
+            self.notice = Some(format!("Saved {} in tfm", display(server.title().as_ref())));
         }
         if let Some(before) = &before {
             let account = |s: &Server| (s.user.clone(), s.host.clone(), s.port);

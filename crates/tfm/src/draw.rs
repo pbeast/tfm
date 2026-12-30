@@ -10,7 +10,7 @@ use crate::input::TextInput;
 use crate::paint::{self, Part};
 use crate::palette::Palette;
 use crate::places::{Places, click_key};
-use crate::servers::{Field, ServerForm, Servers, TEXT_FIELDS};
+use crate::servers::{Field, Group, ServerForm, Servers, TEXT_FIELDS};
 use crate::transfer::{TransferDialog, TransferFocus};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -972,18 +972,18 @@ fn draw_places(f: &mut Frame, p: &Places) -> Vec<(Rect, KeyEvent)> {
             v.space.map(|(free, total)| format!("{:>6} free of {:>6}", size(free), size(total)));
         (&v.name, space.unwrap_or_default())
     });
-    // Headings are lines without a row.
     let mut lines: Vec<MenuLine> = Vec::new();
     for (row, (name, detail)) in favorites.chain(volumes).enumerate() {
         if row == p.favorites.len() {
-            lines.push((None, "Volumes".into()));
+            lines.push(MenuLine::Rule("Volumes"));
         } else if row == 0 {
-            lines.push((None, "Favorites".into()));
+            lines.push(MenuLine::Rule("Favorites"));
         }
         let text = format!("{}  {detail}", fit(&display(name.as_ref()), NAME));
-        lines.push((Some((row, p.hotkey(row).unwrap_or(' '))), text));
+        lines.push(MenuLine::Row(row, p.hotkey(row).unwrap_or(' '), text));
     }
-    lines.push((Some((p.servers_row(), '0')), "SFTP servers…".into()));
+    lines.push(MenuLine::Rule(""));
+    lines.push(MenuLine::Row(p.servers_row(), '0', "SFTP servers…".into()));
     let side = ["left", "right"][p.panel];
     let title = format!("Places for the {side} panel");
     let mut keys = vec![("+ Add this folder", KeyCode::Char('+'))];
@@ -999,22 +999,30 @@ fn draw_servers(f: &mut Frame, s: &Servers) -> Vec<(Rect, KeyEvent)> {
     const DETAIL: usize = 32;
     let mut lines: Vec<MenuLine> = Vec::new();
     for (i, row) in s.rows.iter().enumerate() {
-        let heading = if row.from_ssh_config { "From ~/.ssh/config" } else { "Saved in tfm" };
-        if i == 0 || s.rows[i - 1].from_ssh_config != row.from_ssh_config {
-            lines.push((None, heading.into()));
+        let heading = match row.group {
+            Group::SshConfig => "From ~/.ssh/config",
+            Group::Saved => "Saved in tfm",
+            Group::Connected => "Connected",
+        };
+        if i == 0 || s.rows[i - 1].group != row.group {
+            lines.push(MenuLine::Rule(heading));
         }
         let name = fit(&display(row.title().as_ref()), NAME);
         let detail = fit(&display(row.detail.as_ref()), DETAIL);
         let mark = if row.connected { '●' } else { ' ' };
         let key = Servers::hotkey(i).unwrap_or(' ');
-        lines.push((Some((i, key)), format!("{name}  {detail} {mark}")));
+        lines.push(MenuLine::Row(i, key, format!("{name}  {detail} {mark}")));
     }
     if lines.is_empty() {
-        lines.push((None, "There are no servers yet.".into()));
+        lines.push(MenuLine::Note("There are no servers yet."));
     }
     let mut keys = vec![("+ New", KeyCode::Char('+'))];
     if let Some(row) = s.rows.get(s.focus) {
-        keys.extend([("F4 Edit", KeyCode::F(4)), ("F8 Remove", KeyCode::F(8))]);
+        let (edit, remove) = match row.group {
+            Group::Connected => ("F4 Save in tfm", "F8 Forget"),
+            _ => ("F4 Edit", "F8 Remove"),
+        };
+        keys.extend([(edit, KeyCode::F(4)), (remove, KeyCode::F(8))]);
         if row.connected {
             keys.push(("- Disconnect", KeyCode::Char('-')));
         }
@@ -1027,7 +1035,11 @@ fn draw_server_form(f: &mut Frame, form: &ServerForm, cursor: Cursor) -> Vec<(Re
     const LABEL: u16 = 14;
     let new = form.before.is_none();
     let height = TEXT_FIELDS.len() as u16 + 3 + u16::from(!new);
-    let title = if new { "New server" } else { "Edit server" };
+    let title = match form.unsaved {
+        true => "Save server",
+        false if new => "New server",
+        false => "Edit server",
+    };
     let inner = frame(f, title, ACCENT, 70, height);
     let mut lines = inner.rows();
     let mut line = || lines.next().unwrap_or_default();
@@ -1090,8 +1102,13 @@ fn draw_server_form(f: &mut Frame, form: &ServerForm, cursor: Cursor) -> Vec<(Re
     places
 }
 
-/// A line of a menu: a row with its number and key, or a heading.
-type MenuLine = (Option<(usize, char)>, String);
+enum MenuLine {
+    /// Something to choose, with its number and key.
+    Row(usize, char, String),
+    /// A line across the menu before a group, with the group's title if it has one.
+    Rule(&'static str),
+    Note(&'static str),
+}
 
 /// Returns where the menu can be clicked.
 fn draw_menu(
@@ -1116,14 +1133,29 @@ fn draw_menu(
     .areas(inner);
     f.render_widget(text, problem_area);
     // A menu longer than the screen scrolls to its focus.
-    let is_focus = |line: &MenuLine| line.0.is_some_and(|(row, _)| row == focus);
+    let is_focus = |line: &MenuLine| matches!(line, MenuLine::Row(row, ..) if *row == focus);
     let skip =
         (lines.iter().position(is_focus).unwrap_or(0) + 1).saturating_sub(list.height as usize);
     let mut places = Vec::new();
-    for ((row, text), line) in lines.into_iter().skip(skip).zip(list.rows()) {
-        let Some((row, key)) = row else {
-            f.render_widget(Span::from(text).bold(), line);
-            continue;
+    for (item, line) in lines.into_iter().skip(skip).zip(list.rows()) {
+        let (row, key, text) = match item {
+            MenuLine::Row(row, key, text) => (row, key, text),
+            MenuLine::Rule(title) => {
+                // Over the padding, to meet the border on both sides.
+                let whole = Rect { x: line.x.saturating_sub(2), width: line.width + 4, ..line };
+                let rule = format!("├{}┤", "─".repeat(line.width as usize + 2));
+                f.render_widget(Span::from(rule).fg(ACCENT), whole.intersection(f.area()));
+                if !title.is_empty() {
+                    let title = format!(" {title} ");
+                    let place = part(line, 0, title.width() as u16);
+                    f.render_widget(Span::from(title).bold(), place);
+                }
+                continue;
+            }
+            MenuLine::Note(text) => {
+                f.render_widget(text, line);
+                continue;
+            }
         };
         let text = format!("  {}  {text}", key.to_ascii_uppercase());
         let style = if row == focus { CURSOR } else { Style::new() };

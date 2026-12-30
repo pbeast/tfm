@@ -1145,6 +1145,7 @@ impl App {
             Action::SortMenu => self.sort_menu(),
             Action::Settings => self.open_settings(),
             Action::Places(panel) => self.open_places(panel.unwrap_or(self.active), None),
+            Action::Disconnect => self.disconnect(),
             Action::Servers => self.open_servers(self.active, false, None),
             Action::Sort(key) => self.panel_mut().sort_by(key),
             Action::Mask => {

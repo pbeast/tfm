@@ -610,3 +610,53 @@ fn cancelling_an_upload_leaves_nothing() {
     assert!(summary.cancelled);
     assert_eq!(fs::read_dir(t.path("there")).unwrap().count(), 0);
 }
+
+/// A server can be this computer, so that both panels show one folder. Whatever the user answers,
+/// no file may get lost.
+#[test]
+fn nothing_gets_lost_when_the_server_is_this_computer() {
+    let names = ["a.txt", "b.txt", "c.txt"];
+    for kind in [OpKind::Copy, OpKind::Move] {
+        for (from_server, to_server) in [(false, true), (true, false), (true, true)] {
+            // The folder itself, a link to it, and other capitals, which macOS ignores.
+            for spelling in ["x", "link", "X"] {
+                for overwrite in [true, false] {
+                    let s = Setup::new();
+                    for name in names {
+                        s.write(&format!("x/{name}"), name);
+                    }
+                    std::os::unix::fs::symlink(s.path("x"), s.path("link")).unwrap();
+                    if !s.path(spelling).exists() {
+                        continue;
+                    }
+                    let place = |server: bool, p: &str| if server { s.web(p) } else { s.path(p) };
+                    let sources = names.map(|n| place(from_server, &format!("x/{n}")));
+                    let mut job = s.start(kind, &sources, into(place(to_server, spelling)));
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        match job.poll() {
+                            Some(Event::Finished(_)) => break,
+                            Some(Event::Question(Question::Conflict { can_overwrite, .. }))
+                                if overwrite && can_overwrite =>
+                            {
+                                job.answer(Answer::Overwrite { all: true });
+                            }
+                            Some(Event::Question(_)) => job.answer(Answer::Skip { all: true }),
+                            None => std::thread::sleep(Duration::from_millis(1)),
+                        }
+                        assert!(Instant::now() < deadline, "operation hangs");
+                    }
+                    for name in names {
+                        let found = fs::read_to_string(s.path(&format!("x/{name}")));
+                        assert_eq!(
+                            found.as_deref().ok(),
+                            Some(name),
+                            "{kind:?}, server {from_server} -> {to_server}, {spelling}, {overwrite}"
+                        );
+                    }
+                    assert_eq!(fs::read_dir(s.path("x")).unwrap().count(), 3);
+                }
+            }
+        }
+    }
+}

@@ -703,6 +703,24 @@ fn places_start_with_home() {
 }
 
 #[test]
+fn places_have_lines_between_their_parts() {
+    let mut t = Test::new();
+    t.press(KeyCode::F(2));
+    let screen = t.screen(80, 24);
+    let lines: Vec<_> = screen.lines().collect();
+    let at = |text: &str| {
+        lines.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{screen}"))
+    };
+    let rule = "─".repeat(20);
+    assert!(lines[at("Favorites")].contains(&format!("├─ Favorites {rule}")), "{screen}");
+    assert!(lines[at("Volumes")].contains(&format!("├─ Volumes {rule}")), "{screen}");
+    assert!(lines[at("Volumes")].contains("─┤"), "{screen}");
+    // The servers have a line without a title.
+    let above = lines[at("SFTP servers") - 1];
+    assert!(above.contains(&rule) && !above.contains(char::is_alphabetic), "{screen}");
+}
+
+#[test]
 fn adds_a_favorite_once() {
     let (mut t, config) = Test::with_config("");
     for _ in 0..2 {

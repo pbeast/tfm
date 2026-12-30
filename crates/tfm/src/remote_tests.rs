@@ -640,6 +640,19 @@ fn lists_hosts_and_saved_servers() {
 }
 
 #[test]
+fn an_empty_list_says_so() {
+    let (mut t, config, ssh) = Test::with_servers();
+    fs::write(config, "").unwrap();
+    fs::write(ssh, "").unwrap();
+    t.app.files.remotes().disconnect("web");
+    t.servers();
+    assert!(t.screen(90, 24).contains("│ There are no servers yet."));
+    t.press(KeyCode::Enter);
+    t.press(KeyCode::F(4));
+    assert!(matches!(t.app.dialog, Some(Dialog::Servers(_))));
+}
+
+#[test]
 fn edits_a_host_without_touching_ssh_config() {
     let (mut t, config, ssh) = Test::with_servers();
     t.servers();
@@ -834,4 +847,93 @@ fn disconnecting_keeps_the_panel() {
     t.press(KeyCode::Esc);
     assert_eq!(t.names(), ["..", "sub", "one.txt", "two.rs"]);
     assert!(t.screen(300, 12).contains("(disconnected)"));
+}
+
+#[test]
+fn a_server_from_cd_can_be_disconnected_and_saved() {
+    let (mut t, config, _) = Test::with_servers();
+    let name = "me@192.0.2.1";
+    t.app.files.remotes().insert(name, connection("192.0.2.1", client()));
+    let folder = address::join(name, t.real("left").as_os_str().as_encoded_bytes()).unwrap();
+    t.go(&folder);
+    t.servers();
+    let screen = t.screen(90, 24);
+    assert!(screen.contains("├─ Connected ─") && screen.contains("4  me@192.0.2.1"), "{screen}");
+    // The list starts there. Disconnecting removes the row, but not the panel's list.
+    t.press(KeyCode::Char('-'));
+    assert!(!t.screen(90, 24).contains("├─ Connected ─"));
+    assert!(!t.app.files.remotes().is_connected(name));
+    t.press(KeyCode::Esc);
+    t.press(KeyCode::Esc);
+    assert!(t.screen(300, 12).contains("(disconnected)"));
+
+    // Saved, it keeps its name in paths, so that favorites still work.
+    t.app.files.remotes().insert(name, connection("192.0.2.1", client()));
+    t.servers();
+    t.press(KeyCode::F(4));
+    t.field(Field::Name, "Mine");
+    t.press(KeyCode::Enter);
+    let screen = t.screen(90, 24);
+    assert!(!screen.contains("├─ Connected ─") && screen.contains("4  Mine"), "{screen}");
+    let saved = config::load(&config).unwrap().servers.pop().unwrap();
+    assert_eq!(
+        (saved.address(), &*saved.host, saved.user.as_deref()),
+        (name, "192.0.2.1", Some("me"))
+    );
+}
+
+#[test]
+fn a_server_from_cd_can_be_forgotten() {
+    let (mut t, config, _) = Test::with_servers();
+    let store = Arc::new(MemoryStore::default());
+    t.app.remote.vault = Vault::new(store.clone());
+    store.set(&password_key("me", "192.0.2.1", 22), &Secret("x".into())).unwrap();
+    t.app.files.remotes().insert("me@192.0.2.1", connection("192.0.2.1", client()));
+    t.servers();
+    t.press(KeyCode::Up);
+    t.press(KeyCode::F(8));
+    assert!(
+        t.screen(90, 24).contains("Disconnect from me@192.0.2.1 and forget its saved password?")
+    );
+    t.press(KeyCode::Char('f'));
+    t.settle();
+    assert_eq!(store.len(), 0);
+    assert!(!t.app.files.remotes().is_connected("me@192.0.2.1"));
+    assert_eq!(fs::read_to_string(config).unwrap(), SERVERS);
+}
+
+#[test]
+fn the_disconnect_command() {
+    let mut t = Test::with_server(client());
+    t.app.act(Action::Disconnect);
+    assert!(t.app.notice.as_ref().unwrap().contains("doesn't show a server"));
+    t.go(&t.web("left"));
+    t.app.act(Action::Disconnect);
+    assert_eq!(t.app.notice.as_deref(), Some("Disconnected from web"));
+    assert!(!t.app.files.remotes().is_connected("web"));
+    assert_eq!(t.names(), ["..", "sub", "one.txt", "two.rs"]);
+    t.app.act(Action::Disconnect);
+    assert_eq!(t.app.notice.as_deref(), Some("Not connected to web"));
+}
+
+#[test]
+fn a_connected_server_offers_to_be_saved() {
+    let (mut t, config, _) = Test::with_servers();
+    let name = "me@192.0.2.1";
+    t.app.files.remotes().insert(name, connection("192.0.2.1", client()));
+    t.servers();
+    assert!(t.screen(100, 20).contains("F4 Edit"));
+    t.press(KeyCode::Up);
+    let screen = t.screen(100, 20);
+    assert!(screen.contains("F4 Save in tfm") && screen.contains("F8 Forget"), "{screen}");
+    t.click_text("F4 Save in tfm");
+    let screen = t.screen(100, 20);
+    assert!(screen.contains("Save server") && screen.contains("192.0.2.1"), "{screen}");
+    // Nothing has to be filled in.
+    t.press(KeyCode::Enter);
+    assert_eq!(t.app.notice.as_deref(), Some("Saved me@192.0.2.1 in tfm"));
+    assert_eq!(config::load(&config).unwrap().servers[1].address(), name);
+    let screen = t.screen(100, 20);
+    assert!(!screen.contains("├─ Connected ─") && screen.contains("F4 Edit"), "{screen}");
+    assert!(t.app.files.remotes().is_connected(name));
 }
