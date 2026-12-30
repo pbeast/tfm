@@ -2,22 +2,29 @@
 //!
 //! Windows deletes for good what it can't recycle, such as files on network drives. So tfm asks it
 //! about each item just before the deletion, and stops it if the item wouldn't be recycled.
+//!
+//! Windows doesn't say so about an item that is too big, so tfm compares the sizes first. In case
+//! that misses something, Windows is told to ask before it deletes for good. It does that in a
+//! window of its own, which is still better than a lost file.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use windows::Win32::Foundation::{E_ABORT, E_NOTIMPL};
+use windows::Win32::Storage::FileSystem::{GetVolumeNameForVolumeMountPointW, GetVolumePathNameW};
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
     CoTaskMemFree, CoUninitialize,
 };
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Shell::{
     COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND,
     COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_PATH_TOO_LONG,
     COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, COPYENGINE_E_RECYCLE_UNKNOWN_ERROR,
-    COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_E_SHARING_VIOLATION_SRC, FOF_NO_CONNECTED_ELEMENTS,
-    FOF_NO_UI, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation,
-    IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+    COPYENGINE_E_REQUIRES_ELEVATION, COPYENGINE_E_SHARING_VIOLATION_SRC,
+    COPYENGINE_E_USER_CANCELLED, FOF_NO_CONNECTED_ELEMENTS, FOF_NO_UI, FOF_WANTNUKEWARNING,
+    FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows_core::{Error, HRESULT, HSTRING, PCWSTR, Result, implement};
@@ -31,6 +38,12 @@ pub fn recycle(path: &Path) -> io::Result<Option<PathBuf>> {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "Windows can't move an item with this name to the Recycle Bin. Use Shift+F8 (or Ctrl+W) to delete permanently.",
+        ));
+    }
+    if capacity(path).is_some_and(|c| size(path) > c) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This is too big for the Recycle Bin. Use Shift+F8 (or Ctrl+W) to delete permanently.",
         ));
     }
     let outcome = Arc::new(Mutex::new(Outcome::default()));
@@ -50,6 +63,46 @@ pub fn recycle(path: &Path) -> io::Result<Option<PathBuf>> {
     Ok(outcome.place)
 }
 
+/// How much the Recycle Bin of the item's volume holds, if the user's settings say it.
+fn capacity(path: &Path) -> Option<u64> {
+    // The longest path Windows has, and the length of "\\?\Volume{...}\", both with the final zero.
+    let mut mount = vec![0; 32768];
+    let mut volume = [0; 50];
+    let mut megabytes = 0u32;
+    let mut length = size_of::<u32>() as u32;
+    // SAFETY: the strings end with a zero, and the lengths are those of the buffers.
+    unsafe {
+        GetVolumePathNameW(&HSTRING::from(path), &mut mount).ok()?;
+        GetVolumeNameForVolumeMountPointW(PCWSTR(mount.as_ptr()), &mut volume).ok()?;
+        let volume = String::from_utf16_lossy(&volume);
+        let id = &volume[volume.find('{')?..=volume.find('}')?];
+        let key =
+            format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{id}");
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(key),
+            windows_core::w!("MaxCapacity"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut megabytes).cast()),
+            Some(&mut length),
+        )
+        .ok()
+        .ok()?;
+    }
+    Some(u64::from(megabytes) << 20)
+}
+
+/// The size of a file, or of everything in a folder. Doesn't follow links.
+fn size(path: &Path) -> u64 {
+    let Ok(meta) = path.symlink_metadata() else { return 0 };
+    if !meta.is_dir() {
+        return if meta.is_file() { meta.len() } else { 0 };
+    }
+    let Ok(entries) = path.read_dir() else { return 0 };
+    entries.flatten().map(|e| size(&e.path())).sum()
+}
+
 fn perform(path: &Path, outcome: Arc<Mutex<Outcome>>) -> Result<()> {
     // Declared first, so that everything else is released before it.
     let _com = Com::start();
@@ -60,6 +113,7 @@ fn perform(path: &Path, outcome: Arc<Mutex<Outcome>>) -> Result<()> {
         operation.SetOperationFlags(
             FOF_NO_UI
                 | FOF_NO_CONNECTED_ELEMENTS
+                | FOF_WANTNUKEWARNING
                 | FOFX_RECYCLEONDELETE
                 | FOFX_ADDUNDORECORD
                 | FOFX_EARLYFAILURE,
@@ -265,7 +319,10 @@ fn explain(code: HRESULT) -> io::Error {
     // Codes of the general Windows errors, as results of COM.
     const WIN32: u32 = 0x8007_0000;
     match code {
-        COPYENGINE_E_RECYCLE_BIN_NOT_FOUND
+        // The user said no when Windows asked whether to delete permanently.
+        E_ABORT
+        | COPYENGINE_E_USER_CANCELLED
+        | COPYENGINE_E_RECYCLE_BIN_NOT_FOUND
         | COPYENGINE_E_RECYCLE_FORCE_NUKE
         | COPYENGINE_E_RECYCLE_PATH_TOO_LONG
         | COPYENGINE_E_RECYCLE_SIZE_TOO_BIG

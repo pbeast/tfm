@@ -25,7 +25,7 @@ fn refuses(file: &Path) {
     let e = native().trash(file).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Unsupported, "{e}");
     assert!(e.to_string().contains("Shift+F8"), "{e}");
-    assert!(file.is_file());
+    assert!(file.symlink_metadata().is_ok());
 }
 
 /// In a process of its own, because Windows may remember the settings.
@@ -41,7 +41,9 @@ fn a_file_stays_if_the_settings_keep_it_out_of_the_recycle_bin() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("big.bin");
+    let folder = dir.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let file = folder.join("big.bin");
     fs::write(&file, vec![1; 5 << 20]).unwrap();
     let drive = dir.path().to_string_lossy()[..3].to_string();
     let volume = run("mountvol", &[&drive, "/L"]);
@@ -54,13 +56,15 @@ fn a_file_stays_if_the_settings_keep_it_out_of_the_recycle_bin() {
     for (what, size, never) in [("too big", "1", "0"), ("turned off", "1000", "1")] {
         set("MaxCapacity", size);
         set("NukeOnDelete", never);
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "child"])
-            .env(FILE, &file)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{what}: {output:?}");
-        assert!(file.is_file(), "{what}");
+        for item in [&file, &folder] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "child"])
+                .env(FILE, item)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{what}: {output:?}");
+            assert!(file.is_file(), "{what}");
+        }
     }
     run("reg", &["delete", &key, "/f"]);
 }
