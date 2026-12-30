@@ -199,6 +199,11 @@ fn file(section: tfm_core::git::Section, name: &str) -> Row {
     Row::File(section, name.into())
 }
 
+/// The commit in this line of the history.
+fn commit_row(t: &Test, n: usize) -> Row {
+    Row::Commit(t.app.git.history().unwrap()[n].id.clone())
+}
+
 /// The panel is open. `one.txt` is staged; `two.rs` is changed, and `sub/new.txt` is new.
 fn panel() -> Test {
     let mut t = repository();
@@ -313,7 +318,9 @@ fn keys_go_where_the_cursor_is() {
     t.press(KeyCode::Left);
     assert_eq!(t.cursor(), Row::Buttons);
     t.press(KeyCode::End);
-    assert_eq!(t.cursor(), file(Changes, "two.rs"));
+    assert!(matches!(t.cursor(), Row::Commit(_)));
+    t.press(KeyCode::Left);
+    assert_eq!(t.cursor(), file(Changes, "sub/new.txt"));
     t.press(KeyCode::Home);
     assert_eq!(t.cursor(), Row::Message);
     // Tab goes to the files and back.
@@ -421,9 +428,11 @@ fn the_cursor_survives_changes() {
     git(&t.path("left"), &["add", "--all"]);
     git(&t.path("left"), &["commit", "--quiet", "--message", "all"]);
     wait_for_git(&mut t);
-    assert_eq!(t.cursor(), Row::Buttons);
-    t.press(KeyCode::Down);
+    // Without files, it goes to what comes after them.
+    assert!(matches!(t.cursor(), Row::Commit(_)));
     t.press(KeyCode::Char(' '));
+    assert!(matches!(t.cursor(), Row::Commit(_)));
+    t.press(KeyCode::Left);
     assert_eq!(t.cursor(), Row::Buttons);
 }
 
@@ -455,8 +464,7 @@ fn works_with_little_room_and_the_mouse() {
         fs::write(t.path("left").join(format!("many{i:02}")), "").unwrap();
     }
     wait_for_git(&mut t);
-    t.press(KeyCode::Down);
-    t.press(KeyCode::End);
+    t.put(file(Changes, "two.rs"));
     for (width, height) in [(80, 24), (30, 8), (10, 3), (1, 1)] {
         t.screen(width, height);
     }
@@ -698,11 +706,11 @@ fn tree() -> Test {
     t
 }
 
-/// The lines of the panel's lists.
+/// The lines of the panel's changed files.
 fn lines(t: &mut Test) -> Vec<String> {
     let screen = t.screen(100, 24);
     let rows = screen.lines().skip(3).map(|l| l.chars().skip(53).take(46).collect::<String>());
-    rows.map(|l| l.trim_end().to_string()).take_while(|l| !l.is_empty()).collect()
+    rows.map(|l| l.trim_end().to_string()).take_while(|l| !l.contains(" History ─")).collect()
 }
 
 #[test]
@@ -804,4 +812,186 @@ fn the_last_folder_ends_the_tree_line() {
     // With little room, the name gets shorter, not the lines.
     t.put(file(Changes, "a/c/2.txt"));
     assert!(t.screen(30, 24).contains("  └── "));
+}
+
+// --- Pull requests ---
+
+use tfm_core::git::pulls::{Checks, PullRequest, Pulls};
+
+fn two_pulls(_: &Path) -> Pulls {
+    let pull = |number, title: &str, draft, checks| PullRequest {
+        number,
+        title: title.into(),
+        url: format!("https://github.com/a/b/pull/{number}"),
+        draft,
+        checks,
+    };
+    Pulls::Open(vec![
+        pull(12, "Add Git support", false, Checks::Passed),
+        pull(9, "Broken\u{1b}[31m", true, Checks::Failed),
+        pull(8, "Slow", false, Checks::Running),
+        pull(7, "Unchecked", false, Checks::None),
+    ])
+}
+
+/// The panel of a repository with these pull requests.
+fn with_pulls(read: fn(&Path) -> Pulls) -> Test {
+    let mut t = repository();
+    t.app.git.tools.pulls = read;
+    t.app.git.tools.open = |app, url| app.notice = Some(format!("opened {url}"));
+    t.ctrl('g');
+    wait_until(&mut t, |app| app.git.pulls().is_some());
+    wait_for_git(&mut t);
+    t
+}
+
+fn line_with(t: &mut Test, text: &str) -> String {
+    let screen = t.screen(100, 24);
+    let line = screen.lines().find(|l| l.contains(text)).unwrap_or_else(|| panic!("{screen}"));
+    line.trim_end_matches('"').to_string()
+}
+
+#[test]
+fn lists_pull_requests() {
+    let mut t = with_pulls(two_pulls);
+    assert!(t.screen(100, 24).contains("├─ Pull requests 4 ─"));
+    assert!(line_with(&mut t, "#12 Add Git support").ends_with(" ✓ │"));
+    let broken = line_with(&mut t, "#9 Broken");
+    assert!(broken.ends_with(" draft ✗ │") && !broken.contains('\u{1b}'), "{broken}");
+    assert!(line_with(&mut t, "#8 Slow").ends_with(" ● │"));
+    assert!(line_with(&mut t, "#7 Unchecked").ends_with("    │"));
+    t.put(Row::Pull(9));
+    assert!(t.press(KeyCode::Enter).is_none());
+    assert_eq!(t.notice(), "opened https://github.com/a/b/pull/9");
+    // Between the files and the history.
+    t.press(KeyCode::Right);
+    assert_eq!(t.cursor(), commit_row(&t, 0));
+    t.press(KeyCode::Left);
+    assert_eq!(t.cursor(), Row::Pull(12));
+    t.click_text("#8 Slow");
+    t.click_text("#8 Slow");
+    assert_eq!(t.notice(), "opened https://github.com/a/b/pull/8");
+}
+
+#[test]
+fn says_why_there_are_no_pull_requests() {
+    type Read = fn(&Path) -> Pulls;
+    let cases: [(Read, &str); 4] = [
+        (|_| Pulls::NoGh, "Install gh to see pull requests"),
+        (|_| Pulls::SignedOut, "Run gh auth login to see pull requests"),
+        (|_| Pulls::Failed("no\u{1b} network".into()), "no\u{fffd} network"),
+        (|_| Pulls::Open(Vec::new()), "None are open"),
+    ];
+    for (read, text) in cases {
+        let screen = with_pulls(read).screen(100, 24);
+        assert!(screen.contains(text) && screen.contains("├─ Pull requests ─"), "{screen}");
+    }
+    assert!(!with_pulls(|_| Pulls::NotGitHub).screen(100, 24).contains("Pull requests"));
+}
+
+#[test]
+fn reads_pull_requests_only_when_needed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    fn count(_: &Path) -> Pulls {
+        READ.fetch_add(1, Ordering::Relaxed);
+        Pulls::Open(Vec::new())
+    }
+    let mut t = repository();
+    t.app.git.tools.pulls = count;
+    wait_for_git(&mut t);
+    assert_eq!(READ.load(Ordering::Relaxed), 0, "the panel is closed");
+    t.ctrl('g');
+    wait_until(&mut t, |app| app.git.pulls().is_some());
+    t.ctrl('g');
+    t.ctrl('g');
+    wait_for_git(&mut t);
+    assert_eq!(READ.load(Ordering::Relaxed), 1, "it was read a moment ago");
+    t.app.git_finished(GitButton::Push, true);
+    wait_until(&mut t, |_| READ.load(Ordering::Relaxed) == 2);
+    // Another repository has others.
+    init(&t.path("right"));
+    t.press(KeyCode::Tab);
+    t.press(KeyCode::Tab);
+    t.app.open_dir(&t.path("right"));
+    t.app.tick();
+    assert!(t.app.git.pulls().is_none());
+    wait_until(&mut t, |_| READ.load(Ordering::Relaxed) == 3);
+}
+
+// --- History ---
+
+#[test]
+fn shows_the_history() {
+    let mut t = repository();
+    let left = t.path("left");
+    git(&left, &["checkout", "--quiet", "-b", "side"]);
+    git(&left, &["commit", "--quiet", "--allow-empty", "--message", "on the side"]);
+    git(&left, &["checkout", "--quiet", "main"]);
+    git(&left, &["merge", "--quiet", "--no-ff", "--message", "merged", "side"]);
+    git(&left, &["tag", "v1"]);
+    t.ctrl('g');
+    wait_for_git(&mut t);
+    let screen = t.screen(100, 24);
+    assert!(screen.contains("├─ History ─"), "{screen}");
+    assert!(line_with(&mut t, "merged").contains("│ ●─╮ [main] [v1] merged "), "{screen}");
+    assert!(line_with(&mut t, "on the side").contains("│ │ ● [side] on the side "), "{screen}");
+    let first = line_with(&mut t, " first ");
+    assert!(first.contains("│ ●─╯ first ") && first.ends_with(" Test │"), "{first}");
+    // The author gives way first.
+    let narrow = t.screen(60, 24);
+    let line = narrow.lines().find(|l| l.contains("on the side")).unwrap();
+    assert!(!line.contains("Test"), "{narrow}");
+    for (width, height) in [(30, 8), (10, 3), (1, 1)] {
+        t.screen(width, height);
+    }
+    t.put(commit_row(&t, 2));
+    t.press(KeyCode::Enter);
+    let Row::Commit(id) = commit_row(&t, 2) else { unreachable!() };
+    let shown = t.screen(100, 24);
+    assert!(shown.contains(&format!("{}.diff", &id[..7])) && shown.contains("+one"), "{shown}");
+}
+
+#[test]
+fn the_history_follows_new_commits() {
+    let mut t = Test::new();
+    init(&t.path("left"));
+    t.ctrl('g');
+    wait_for_git(&mut t);
+    assert!(t.screen(100, 24).contains("No commits yet"));
+    git(&t.path("left"), &["add", "--all"]);
+    git(&t.path("left"), &["commit", "--quiet", "--message", "begin"]);
+    wait_for_git(&mut t);
+    assert!(line_with(&mut t, "[main] begin").contains('●'));
+    // A branch with the same commit.
+    git(&t.path("left"), &["checkout", "--quiet", "-b", "next"]);
+    wait_for_git(&mut t);
+    assert!(t.screen(100, 24).contains("[next] [main] begin"));
+    // What the status doesn't tell is read when the panel is opened.
+    git(&t.path("left"), &["tag", "v2"]);
+    t.ctrl('g');
+    t.ctrl('g');
+    wait_for_git(&mut t);
+    assert!(t.screen(100, 24).contains("[v2]"));
+}
+
+#[test]
+fn a_wide_graph_leaves_room_for_the_titles() {
+    let mut t = repository();
+    let left = t.path("left");
+    for i in 0..12 {
+        git(&left, &["checkout", "--quiet", "-b", &format!("b{i}"), "main"]);
+        git(&left, &["commit", "--quiet", "--allow-empty", "--message", &format!("side {i}")]);
+    }
+    git(&left, &["checkout", "--quiet", "main"]);
+    let names: Vec<String> = (0..12).map(|i| format!("b{i}")).collect();
+    let mut merge = vec!["merge", "--quiet", "--no-ff", "--message", "octopus"];
+    merge.extend(names.iter().map(String::as_str));
+    git(&left, &merge);
+    t.ctrl('g');
+    wait_for_git(&mut t);
+    let line = line_with(&mut t, "octopus");
+    let graph = line.split("[main]").next().unwrap().rsplit("│ ").next().unwrap();
+    // Eight lanes, with a column between them.
+    assert_eq!(graph.trim_end().chars().count(), 15, "{line}");
 }

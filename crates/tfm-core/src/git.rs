@@ -1,12 +1,15 @@
 //! Git repositories, through the installed `git`, so that the user's settings, hooks and passwords
 //! work as in the terminal.
 
+pub mod history;
+pub mod pulls;
+
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -323,22 +326,28 @@ fn silent_ssh(root: &Path) -> Option<OsString> {
 
 /// Runs a command whose output nobody needs, for a minute at most.
 fn run_quietly(mut command: Command, cancel: &AtomicBool) -> Result<(), Problem> {
-    const PATIENCE: Duration = Duration::from_secs(60);
     let failed = |e: io::Error| Problem::Failed(format!("Can't start git: {e}"));
     command.stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(failed)?;
+    match wait(&mut child, cancel).map_err(failed)? {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => Err(Problem::Failed(format!("Git ended with {status}"))),
+        None => Err(Problem::Failed("Git was stopped".into())),
+    }
+}
+
+/// Waits for a minute at most, or until `cancel` is set. None: it was stopped.
+fn wait(child: &mut Child, cancel: &AtomicBool) -> io::Result<Option<ExitStatus>> {
+    const PATIENCE: Duration = Duration::from_secs(60);
     let start = Instant::now();
     loop {
-        if let Some(status) = child.try_wait().map_err(failed)? {
-            return match status.success() {
-                true => Ok(()),
-                false => Err(Problem::Failed(format!("Git ended with {status}"))),
-            };
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
         }
         if cancel.load(Ordering::Relaxed) || start.elapsed() > PATIENCE {
-            stop(&mut child);
+            stop(child);
             let _ = child.wait();
-            return Err(Problem::Failed("Git was stopped".into()));
+            return Ok(None);
         }
         thread::sleep(Duration::from_millis(20));
     }

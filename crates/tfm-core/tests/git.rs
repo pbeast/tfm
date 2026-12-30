@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use tfm_core::git::history::{Commit, Label, history, show};
 use tfm_core::git::{self, Change, Changed, Head, Section, Status, Upstream};
 
 struct Repository {
@@ -106,6 +107,10 @@ impl Repository {
 
     fn fetch(&self) -> Result<(), git::Problem> {
         git::fetch(&self.root(), &AtomicBool::new(false))
+    }
+
+    fn history(&self) -> Vec<Commit> {
+        history(&self.status()).unwrap()
     }
 
     fn status(&self) -> Status {
@@ -439,4 +444,80 @@ fn stages_many_files_at_once() {
     // Nothing must not mean everything.
     git::stage(&r.root(), &[]).unwrap();
     assert!(r.status().staged.is_empty());
+}
+
+#[test]
+fn history_of_a_branch() {
+    let r = Repository::new();
+    assert!(r.history().is_empty(), "no commits yet");
+    r.commit("a.txt", "a");
+    r.git(&["tag", "v1"]);
+    let title = "a \"title\"\twith tabs, and ünicode";
+    r.git(&["commit", "--quiet", "--allow-empty", "--message", title, "--message", "More"]);
+    // These settings of the user must not get in the way.
+    r.git(&["config", "log.showSignature", "true"]);
+    r.git(&["config", "color.ui", "always"]);
+    r.git(&["config", "log.decorate", "short"]);
+    let commits = r.history();
+    assert_eq!(commits.len(), 2);
+    assert_eq!((commits[0].title.as_str(), commits[0].author.as_str()), (title, "Test"));
+    assert_eq!(commits[0].labels, [Label::Head("main".into())]);
+    assert_eq!(commits[0].parents, [commits[1].id.clone()]);
+    assert_eq!(commits[0].id, r.git(&["rev-parse", "HEAD"]).trim());
+    assert_eq!(commits[1].labels, [Label::Tag("v1".into())]);
+    assert_eq!(commits[1].graph, [('●', 0)]);
+    r.git(&["checkout", "--quiet", "--detach"]);
+    assert_eq!(r.history()[0].labels[0], Label::Head("HEAD".into()));
+}
+
+#[test]
+fn history_knows_what_can_be_pulled() {
+    let r = Repository::with_remote();
+    let clone = r.clone();
+    run(&clone, &["commit", "--quiet", "--allow-empty", "--message", "theirs"]);
+    run(&clone, &["push", "--quiet"]);
+    r.fetch().unwrap();
+    r.commit("b.txt", "b");
+    let commits = r.history();
+    let mut titles: Vec<_> = commits.iter().map(|c| c.title.as_str()).collect();
+    titles.sort();
+    assert_eq!(titles, ["a.txt", "b.txt", "theirs"]);
+    let theirs = commits.iter().find(|c| c.title == "theirs").unwrap();
+    assert_eq!(theirs.labels, [Label::Remote("origin/main".into())]);
+    assert_eq!(commits[2].graph.iter().map(|(c, _)| c).collect::<String>(), "●─╯");
+    // Without the upstream's branch, only the own commits.
+    r.git(&["branch", "--quiet", "--unset-upstream"]);
+    assert_eq!(r.history().len(), 2);
+}
+
+#[test]
+fn history_ends_after_200_commits() {
+    let r = Repository::with_commit();
+    let mut stream = String::from("reset refs/heads/main\nfrom refs/heads/main^0\n\n");
+    for i in 0..250 {
+        stream += &format!("commit refs/heads/main\ncommitter T <t@example.com> {i} +0000\n");
+        stream += &format!("data 3\n{i:03}\n");
+    }
+    let file = r.dir.path().join("stream");
+    fs::write(&file, stream).unwrap();
+    let mut import = Command::new("git");
+    import.args(["fast-import", "--quiet"]).current_dir(r.root());
+    assert!(import.stdin(fs::File::open(&file).unwrap()).status().unwrap().success());
+    let commits = r.history();
+    assert_eq!((commits.len(), commits[0].title.as_str()), (200, "249"));
+}
+
+#[test]
+fn shows_a_commit_with_its_changes() {
+    let r = Repository::with_commit();
+    r.git(&["config", "diff.external", "false"]);
+    r.git(&["config", "format.pretty", "%Cred%h"]);
+    r.git(&["config", "color.ui", "always"]);
+    r.commit("ä b.txt", "new line\n");
+    let shown = String::from_utf8(show(&r.root(), &r.history()[0].id).unwrap()).unwrap();
+    for text in ["commit ", "Author: Test", "ä b.txt | 1 +", "+new line"] {
+        assert!(shown.contains(text), "{text}\n{shown}");
+    }
+    assert!(!shown.contains('\x1b'));
+    assert!(show(&r.root(), "--output=x").is_err() && !r.root().join("x").exists());
 }

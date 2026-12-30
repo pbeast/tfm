@@ -31,6 +31,8 @@ so you can still run any command.
   files, with a password if you like.
 - **Work with files on a server.** Open an SFTP server in one panel and copy between it and your computer. Your existing
   ssh settings and keys work.
+- **Commit without leaving.** In a Git repository, the command line shows the branch and what has changed. Press Shift+F2
+  to see the changed files, commit, pull and push, and to look at open pull requests and the history.
 - **Keep working during a long copy.** Press Enter to hide the progress window, and go on using TFM while the copy runs.
   Ctrl+B brings it back.
 
@@ -69,6 +71,7 @@ has no easy F-keys, use the ones in the second column.
 | Space | Ctrl+T | Select |
 | F1 | Ctrl+P | Palette: find and run any command |
 | F2 | Ctrl+Z | Places: favorite folders and volumes |
+| Shift+F2 | Ctrl+G | Git panel |
 | F3 | Ctrl+V | View |
 | F4 | Ctrl+E | Edit in `$EDITOR` |
 | F5 | Ctrl+C | Copy |
@@ -88,6 +91,9 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **Selecting:** Shift+↑/↓ also selects. Space does it only while the command line is empty.
 - **Selecting by mask** (Ctrl+A): masks look like `*.jpg,*.png|draft*`, where exclusions come after the `|`. Tab switches
   to deselecting and inverting, and Ctrl+F includes folders.
+- **Git panel** (Shift+F2): Tab goes to the file panel and back. ← and → go between the buttons, and from one list to the
+  next. Space stages or unstages a file or folder. Enter shows the changes of a file or commit, folds a folder, or opens a
+  pull request in the browser. F9 switches between a tree and a list of the files.
 - **Quick find:** Ctrl+S, or Alt and a letter. Then Ctrl+S goes to the next match and Ctrl+P to the previous one.
 - **Places** (F2): `+` adds the panel's folder to the favorites, F6 renames a favorite, F8 removes it, and Shift+↑/↓ moves
   it. The first nine have the keys 1 to 9. `0` opens the SFTP servers: there, Enter connects, `+` adds a server, `-`
@@ -124,6 +130,19 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **Deleting on a server is permanent.** Editing files and running commands don't work there yet.
 - **Passwords** are saved only if you ask for it, in the Keychain or Windows Credential Manager. After an update of TFM,
   macOS may ask again for access to them: choose Always Allow.
+
+### Git
+
+- **TFM uses the `git` of your system**, with your settings, hooks and passwords. It must be installed.
+- **The command line** shows the branch, then `↑` commits to push, `↓` commits to pull, `●` changed files and `!`
+  conflicts.
+- **To commit**, stage files with Space, type a message and press Enter. If nothing is staged, TFM offers to commit
+  everything. Without a message, your editor opens for one.
+- **Open pull requests** on GitHub need [`gh`](https://cli.github.com), signed in with `gh auth login`.
+- **While the panel is open**, TFM asks the server for new commits and pull requests every 5 minutes. This never changes
+  your files.
+- **For anything else**, such as switching branches or discarding changes, use the command line.
+- **On servers and in ZIP files**, Git isn't available.
 
 ### Settings and pictures
 

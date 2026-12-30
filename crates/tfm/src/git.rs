@@ -19,13 +19,16 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tfm_core::config;
+use tfm_core::git::history::{self, Commit};
+use tfm_core::git::pulls::{self, PullRequest, Pulls};
 use tfm_core::git::{self, Change, Changed, Head, Problem, Section, Status, Upstream};
+use tfm_core::panel::display;
 use tfm_core::sftp::address;
 
 const NO_BRANCH: &str = "You are not on a branch";
 pub const NO_GIT: &str = "Git isn't installed";
 const INTERVAL: Duration = Duration::from_secs(2);
-/// How often to ask the remote while the panel is open.
+/// How often to ask the remote, and GitHub for pull requests, while the panel is open.
 const FETCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How old the last answer must be to ask again when the panel is opened.
 const FETCH_AGAIN: Duration = Duration::from_secs(60);
@@ -42,6 +45,27 @@ struct Query {
 struct Fetch {
     result: Receiver<Result<(), Problem>>,
     cancel: Arc<AtomicBool>,
+}
+
+/// What reaches out of tfm, so that tests can replace it.
+#[derive(Clone, Copy)]
+pub struct Tools {
+    pub pulls: fn(&Path) -> Pulls,
+    /// Opens a page in the browser.
+    pub open: fn(&mut App, &str),
+}
+
+impl Default for Tools {
+    fn default() -> Tools {
+        Tools { pulls: pulls::pulls, open: |app, url| app.open_in_application(Path::new(url)) }
+    }
+}
+
+/// What the history depends on: the branch, its commit and how it compares with its upstream.
+type Point = (Head, Option<String>, Upstream);
+
+fn point(status: &Status) -> Point {
+    (status.head.clone(), status.oid.clone(), status.upstream)
 }
 
 #[derive(Default)]
@@ -61,6 +85,16 @@ pub struct Git {
     /// When the last fetch began. None: fetch as soon as the panel is open.
     fetched: Option<Instant>,
     pub fetch_failed: bool,
+    pulls: Option<Pulls>,
+    pulls_query: Option<Receiver<Pulls>>,
+    /// When the last reading of the pull requests began. None: read them as soon as the panel is
+    /// open.
+    pulls_read: Option<Instant>,
+    history: Option<Result<Vec<Commit>, Problem>>,
+    history_query: Option<Receiver<Result<Vec<Commit>, Problem>>>,
+    /// What the history was last read for. None: read it as soon as the panel is open.
+    history_of: Option<Point>,
+    pub tools: Tools,
     /// Whether changed files are shown as a flat list instead of a tree.
     pub flat: bool,
     /// Folders of the tree whose files aren't shown.
@@ -76,6 +110,31 @@ pub enum Row {
     Buttons,
     Folder(Section, PathBuf),
     File(Section, PathBuf),
+    /// A pull request, by its number.
+    Pull(u64),
+    /// A commit, by its id.
+    Commit(String),
+}
+
+/// The parts of the panel that ← and → go between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// The message and the buttons.
+    Top,
+    Files(Section),
+    Pulls,
+    History,
+}
+
+impl Row {
+    fn part(&self) -> Part {
+        match self {
+            Row::Message | Row::Buttons => Part::Top,
+            Row::Folder(section, _) | Row::File(section, _) => Part::Files(*section),
+            Row::Pull(_) => Part::Pulls,
+            Row::Commit(_) => Part::History,
+        }
+    }
 }
 
 /// A line of the lists in the Git panel.
@@ -84,7 +143,9 @@ pub enum Item<'a> {
     Folder(Section, Folder),
     /// With the lines of the tree before it. None: in the flat list.
     File(Section, &'a Changed, Option<String>),
-    Note(&'static str),
+    Pull(&'a PullRequest),
+    Commit(&'a Commit),
+    Note(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,12 +205,26 @@ impl GitView {
         }
     }
 
-    /// Keeps the cursor on its row. If that is gone, the one now in its place gets the cursor.
+    /// Keeps the cursor on its row. If that is gone, the nearest one in the same part gets the
+    /// cursor, or else the start of the part that is now in its place.
     fn settle(&mut self, rows: &[Row]) {
         match rows.iter().position(|r| *r == self.cursor) {
             Some(position) => self.position = position,
             None if rows.is_empty() => {}
-            None => self.go_to(rows, self.position),
+            None => {
+                let start = |part: Part| rows.iter().position(|r| r.part() == part);
+                let part = self.cursor.part();
+                let position = self.position.min(rows.len() - 1);
+                let to = match start(part) {
+                    Some(first) => {
+                        let last = rows.iter().rposition(|r| r.part() == part).unwrap_or(first);
+                        position.clamp(first, last)
+                    }
+                    None if rows[position].part() == Part::Top => position,
+                    None => start(rows[position].part()).unwrap_or(position),
+                };
+                self.go_to(rows, to);
+            }
         }
     }
 }
@@ -159,9 +234,16 @@ impl Item<'_> {
         match self {
             Item::Folder(section, folder) => Some(Row::Folder(*section, folder.path.clone())),
             Item::File(section, file, _) => Some(Row::File(*section, file.path.clone())),
+            Item::Pull(pull) => Some(Row::Pull(pull.number)),
+            Item::Commit(commit) => Some(Row::Commit(commit.id.clone())),
             Item::Rule(_) | Item::Note(_) => None,
         }
     }
+}
+
+/// The first line of what a program said.
+fn note(text: &str) -> Item<'static> {
+    Item::Note(display(text.lines().next().unwrap_or_default().as_ref()))
 }
 
 impl Git {
@@ -210,17 +292,102 @@ impl Git {
             }
         }
         if items.is_empty() {
-            items.extend([Item::Rule("Changes".into()), Item::Note("No changes")]);
+            items.extend([Item::Rule("Changes".into()), note("No changes")]);
+        }
+        self.add_pulls(&mut items);
+        items.push(Item::Rule("History".into()));
+        match &self.history {
+            None => items.push(note("Reading…")),
+            Some(Err(problem)) => items.push(note(&describe(problem))),
+            Some(Ok(commits)) if commits.is_empty() => items.push(note("No commits yet")),
+            Some(Ok(commits)) => items.extend(commits.iter().map(Item::Commit)),
         }
         items
+    }
+
+    fn add_pulls<'a>(&'a self, items: &mut Vec<Item<'a>>) {
+        let text = match &self.pulls {
+            None | Some(Pulls::NotGitHub) => return,
+            Some(Pulls::Open(list)) if !list.is_empty() => {
+                items.push(Item::Rule(format!("Pull requests {}", list.len())));
+                return items.extend(list.iter().map(Item::Pull));
+            }
+            Some(Pulls::Open(_)) => "None are open",
+            Some(Pulls::NoGh) => "Install gh to see pull requests",
+            Some(Pulls::SignedOut) => "Run gh auth login to see pull requests",
+            Some(Pulls::Failed(text)) => text,
+        };
+        items.extend([Item::Rule("Pull requests".into()), note(text)]);
+    }
+
+    /// The pull requests, as soon as they are known.
+    #[cfg(test)]
+    pub fn pulls(&self) -> Option<&Pulls> {
+        self.pulls.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn history(&self) -> Option<&[Commit]> {
+        self.history.as_ref()?.as_deref().ok()
+    }
+
+    fn update_pulls(&mut self) {
+        if let Some(query) = &self.pulls_query {
+            self.pulls = Some(match query.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Pulls::Failed("gh gave no answer".into()),
+                Ok(pulls) => pulls,
+            });
+            self.pulls_query = None;
+        }
+        let Some(root) = self.status.as_ref().map(|s| s.root.clone()) else { return };
+        if self.pulls_read.is_some_and(|t| t.elapsed() < FETCH_INTERVAL) {
+            return;
+        }
+        let (sender, result) = mpsc::channel();
+        let read = self.tools.pulls;
+        thread::spawn(move || {
+            // Nobody listens any more if the user went to another repository.
+            let _ = sender.send(read(&root));
+        });
+        self.pulls_read = Some(Instant::now());
+        self.pulls_query = Some(result);
+    }
+
+    /// Reads the history again when the branch or its upstream changes. The old one stays until
+    /// then.
+    fn update_history(&mut self) {
+        if let Some(query) = &self.history_query {
+            self.history = Some(match query.try_recv() {
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    Err(Problem::Failed("Git gave no answer".into()))
+                }
+                Ok(history) => history,
+            });
+            self.history_query = None;
+        }
+        let Some(status) = &self.status else { return };
+        let point = point(status);
+        if self.history_of.as_ref() == Some(&point) {
+            return;
+        }
+        let (sender, result) = mpsc::channel();
+        let status = status.clone();
+        thread::spawn(move || {
+            // Nobody listens any more if the user went to another repository.
+            let _ = sender.send(history::history(&status));
+        });
+        self.history_of = Some(point);
+        self.history_query = Some(result);
     }
 
     fn rows(&self) -> Vec<Row> {
         if self.status.is_none() {
             return Vec::new();
         }
-        let files = self.items();
-        [Row::Message, Row::Buttons].into_iter().chain(files.iter().filter_map(Item::row)).collect()
+        let items = self.items();
+        [Row::Message, Row::Buttons].into_iter().chain(items.iter().filter_map(Item::row)).collect()
     }
 
     pub fn fetch_soon(&mut self) {
@@ -269,7 +436,7 @@ impl Git {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.query.is_some()
+        self.query.is_some() || self.history_query.is_some()
     }
 
     /// Forgets everything that is known about another repository.
@@ -282,8 +449,8 @@ impl Git {
         let repository = real.as_deref().and_then(git::find_repository).map(Path::to_path_buf);
         if repository != self.repository {
             let messages = std::mem::take(&mut self.messages);
-            let (folder, flat) = (self.folder.take(), self.flat);
-            *self = Git { folder, repository, messages, flat, ..Git::default() };
+            let (folder, flat, tools) = (self.folder.take(), self.flat, self.tools);
+            *self = Git { folder, repository, messages, flat, tools, ..Git::default() };
         }
     }
 
@@ -329,6 +496,18 @@ impl Git {
     }
 }
 
+fn describe(problem: &Problem) -> String {
+    match problem {
+        Problem::NoGit => NO_GIT.into(),
+        Problem::Failed(text) => text.clone(),
+    }
+}
+
+/// A commit's id as people write it.
+fn short(id: &str) -> &str {
+    id.get(..7).unwrap_or(id)
+}
+
 impl App {
     pub(crate) fn poll_git(&mut self) {
         let folder = self.panel().path();
@@ -336,8 +515,10 @@ impl App {
         let folder = on_disk.then(|| folder.to_path_buf());
         self.git.update(folder.as_deref());
         if let Some(view) = &mut self.git_view {
-            view.settle(&self.git.rows());
             self.git.update_fetch();
+            self.git.update_pulls();
+            self.git.update_history();
+            view.settle(&self.git.rows());
         }
     }
 
@@ -357,6 +538,11 @@ impl App {
         if self.git.fetched.is_some_and(|t| t.elapsed() > FETCH_AGAIN) {
             self.git.fetch_soon();
         }
+        if self.git.pulls_read.is_some_and(|t| t.elapsed() > FETCH_AGAIN) {
+            self.git.pulls_read = None;
+        }
+        // The status doesn't tell about new tags and other branches.
+        self.git.history_of = None;
         self.git_view = if self.git_view.is_some() { None } else { Some(GitView::default()) };
     }
 
@@ -386,7 +572,7 @@ impl App {
     fn chosen_files(&self) -> Option<(Section, PathBuf, Vec<Changed>)> {
         let status = self.git.status()?;
         let (section, files): (_, Vec<_>) = match &self.git_view.as_ref()?.cursor {
-            Row::Message | Row::Buttons => return None,
+            Row::Message | Row::Buttons | Row::Pull(_) | Row::Commit(_) => return None,
             Row::File(section, path) => {
                 (*section, status.section(*section).iter().filter(|f| f.path == *path).collect())
             }
@@ -452,10 +638,6 @@ impl App {
         view.settle(&rows);
         let at = view.position;
         let page = usize::from(view.area.height.max(7)) - 6;
-        let section = |row: &Row| match row {
-            Row::File(section, _) | Row::Folder(section, _) => Some(*section),
-            Row::Message | Row::Buttons => None,
-        };
         let to = match code {
             KeyCode::Left | KeyCode::Right if view.cursor == Row::Buttons => {
                 let i = BUTTONS.iter().position(|b| *b == view.button).unwrap_or(0);
@@ -471,15 +653,16 @@ impl App {
             KeyCode::End => usize::MAX,
             // To the start of the next section, or of the previous one.
             KeyCode::Right => {
-                let here = section(&view.cursor);
-                (at..rows.len()).find(|i| section(&rows[*i]) != here).unwrap_or(at)
+                let here = view.cursor.part();
+                (at..rows.len()).find(|i| rows[*i].part() != here).unwrap_or(at)
             }
             KeyCode::Left => {
-                let here = section(&view.cursor);
-                let before = (0..at).rev().find(|i| section(&rows[*i]) != here);
-                let first = |i: usize| rows.iter().position(|r| section(r) == section(&rows[i]));
-                match before {
-                    Some(i) if section(&rows[i]).is_some() => first(i).unwrap_or(at),
+                let here = view.cursor.part();
+                match (0..at).rev().find(|i| rows[*i].part() != here) {
+                    Some(i) if rows[i].part() != Part::Top => {
+                        let first = rows.iter().position(|r| r.part() == rows[i].part());
+                        first.unwrap_or(at)
+                    }
                     Some(i) => i,
                     None => at,
                 }
@@ -505,6 +688,22 @@ impl App {
                 let folder = (section, path);
                 if !self.git.folded.remove(&folder) {
                     self.git.folded.insert(folder);
+                }
+                None
+            }
+            Row::Pull(number) => {
+                if let Some(Pulls::Open(list)) = &self.git.pulls
+                    && let Some(url) =
+                        list.iter().find(|p| p.number == number).map(|p| p.url.clone())
+                {
+                    (self.git.tools.open)(self, &url);
+                }
+                None
+            }
+            Row::Commit(id) => {
+                match history::show(&self.git.status()?.root, &id) {
+                    Ok(patch) => self.view_patch(Path::new(short(&id)), &patch),
+                    Err(problem) => self.git_problem(&problem),
                 }
                 None
             }
@@ -641,7 +840,11 @@ impl App {
                 "Committed"
             }
             GitButton::Pull => "Pulled",
-            GitButton::Push => "Pushed",
+            GitButton::Push => {
+                // The checks of a pull request start again.
+                self.git.pulls_read = None;
+                "Pushed"
+            }
         };
         self.notice = Some(done.into());
     }
@@ -729,11 +932,7 @@ impl App {
     }
 
     fn git_problem(&mut self, problem: &Problem) {
-        let text = match problem {
-            Problem::NoGit => NO_GIT.into(),
-            Problem::Failed(text) => text.clone(),
-        };
-        self.message("Git", text);
+        self.message("Git", describe(problem));
     }
 
     /// Stages the file or folder under the cursor, or unstages it.

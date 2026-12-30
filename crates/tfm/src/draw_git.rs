@@ -10,9 +10,17 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Padding, Paragraph, Wrap};
+use tfm_core::git::history::{Commit, Label};
+use tfm_core::git::pulls::{Checks, PullRequest};
 use tfm_core::git::{Change, Changed, Head, Problem, Status, Upstream};
 use tfm_core::panel::display;
 use unicode_width::UnicodeWidthStr;
+
+/// The colours of the history's lanes.
+const LANES: [Color; 6] =
+    [Color::Cyan, Color::Magenta, Color::Yellow, Color::Green, Color::Blue, Color::Red];
+/// More lanes than this would leave no room for the titles. Each has two columns, but the last.
+const MAX_LANES: usize = 8;
 
 /// The branch and what there is to do, in at most `room` columns.
 pub fn prompt_line(status: &Status, room: usize) -> Line<'static> {
@@ -150,12 +158,14 @@ pub fn draw_git_panel(f: &mut Frame, app: &mut App, area: Rect, cursor: Cursor) 
                 let whole = Rect { x: area.x, width: area.width, ..line };
                 draw_rule(f, whole, title, border);
             }
-            Item::Note(text) => f.render_widget(Span::from(*text).style(DIM), line),
-            Item::Folder(..) | Item::File(..) => {
+            Item::Note(text) => f.render_widget(Span::from(text.as_str()).style(DIM), line),
+            Item::Folder(..) | Item::File(..) | Item::Pull(_) | Item::Commit(_) => {
                 let width = line.width as usize;
                 let mut text = match item {
                     Item::File(_, file, lines) => file_line(file, lines.as_deref(), width),
                     Item::Folder(_, folder) => folder_line(folder, width),
+                    Item::Pull(pull) => pull_line(pull, width),
+                    Item::Commit(commit) => commit_line(commit, width),
                     Item::Rule(_) | Item::Note(_) => Line::default(),
                 };
                 if on_it {
@@ -207,4 +217,48 @@ fn file_line(file: &Changed, lines: Option<&str>, width: usize) -> Line<'static>
         Span::from(place).style(DIM),
         letter,
     ])
+}
+
+/// The number and the title, with the state of the checks at the right edge.
+fn pull_line(pull: &PullRequest, width: usize) -> Line<'static> {
+    let draft = if pull.draft { " draft" } else { "" };
+    let (sign, colour) = match pull.checks {
+        Checks::None => (' ', Color::Reset),
+        Checks::Running => ('●', Color::Yellow),
+        Checks::Passed => ('✓', Color::Green),
+        Checks::Failed => ('✗', Color::Red),
+    };
+    let room = width.saturating_sub(2 + draft.width());
+    let title = format!("#{} {}", pull.number, display(pull.title.as_ref()));
+    Line::from(vec![
+        fit(&title, room).into(),
+        Span::from(draft).style(DIM),
+        Span::from(format!(" {sign}")).fg(colour),
+    ])
+}
+
+/// The graph, the names that point to the commit, its title, and the author if there is room.
+fn commit_line(commit: &Commit, width: usize) -> Line<'static> {
+    let graph = commit.graph.iter().take((2 * MAX_LANES - 1).min(width));
+    let mut spans: Vec<Span> =
+        graph.map(|(c, lane)| Span::from(c.to_string()).fg(LANES[lane % LANES.len()])).collect();
+    spans.push(" ".into());
+    for label in &commit.labels {
+        let (name, style) = match label {
+            Label::Head(name) => (name, Style::new().fg(ACCENT).bold()),
+            Label::Branch(name) | Label::Remote(name) | Label::Tag(name) => (name, DIM),
+        };
+        spans.push(Span::styled(format!("[{}] ", shorten(name, width / 3)), style));
+    }
+    let used: usize = spans.iter().map(Span::width).sum();
+    let left = width.saturating_sub(used);
+    let title = display(commit.title.as_ref());
+    let author = format!("  {}", display(commit.author.as_ref()));
+    let fits = title.width() + author.width() <= left;
+    let room = if fits { left - author.width() } else { left };
+    spans.push(fit(&title, room).into());
+    if fits {
+        spans.push(Span::from(author).style(DIM));
+    }
+    Line::from(spans)
 }
