@@ -1,26 +1,29 @@
 name: Release
 
-# Every merge into master whose version has no release yet becomes a GitHub release vX.Y.Z of the merge commit, with
+# Every pull request merged into master whose version has no release yet becomes a GitHub release vX.Y.Z of the merge commit, with
 # the built programs, and the Homebrew and Scoop recipes are updated to it. Merges that keep the version (documentation
 # only) find the release and do nothing.
-# On push, not on closed pull requests: those from forks get no secrets and can't create a release.
+# Pull requests from forks go into development: merged into master directly, they get no secrets and can't release.
 on:
-  push:
+  pull_request:
+    types: [closed]
     branches: [master]
 
 permissions:
   contents: read
 
-# One release at a time. A newer run replaces a waiting one, and releases the version then current.
+# One release at a time. A newer run replaces a waiting one, and releases the version then current; pull requests closed
+# without merging must not do that.
 concurrency:
-  group: release
+  group: ${{ github.event.pull_request.merged && 'release' || github.run_id }}
 
 env:
   CARGO_TERM_COLOR: always
-  SHA: ${{ github.sha }}
+  SHA: ${{ github.event.pull_request.merge_commit_sha }}
 
 jobs:
   version:
+    if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
