@@ -7,7 +7,6 @@ use tfm_core::panel::SortKey;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Palette,
-    Help,
     View,
     Edit,
     Copy,
@@ -35,6 +34,10 @@ pub enum Action {
     /// End the connection to the panel's server.
     Disconnect,
     Preview,
+    /// The Git panel instead of the other panel.
+    Git,
+    /// Changed files in the Git panel as a tree, or as a flat list.
+    GitLayout,
     /// Source or rendered view of Markdown.
     Rendered,
     SwapPanels,
@@ -125,6 +128,8 @@ pub static COMMANDS: &[UserCommand] = &[
     command("Quick find", Action::QuickFind, None, ctrl('s')),
     command("Toggle hidden files", Action::Hidden, None, ctrl('h')),
     command("Toggle preview", Action::Preview, None, ctrl('q')),
+    command("Git panel", Action::Git, shift_f(2), ctrl('g')),
+    command("Git: tree or list", Action::GitLayout, None, None),
     command("Toggle rendered Markdown", Action::Rendered, None, ctrl(']')),
     command("Properties", Action::Properties, alt(KeyCode::Enter), ctrl('i')),
     command("Swap panels", Action::SwapPanels, None, ctrl('u')),
@@ -157,7 +162,6 @@ pub static COMMANDS: &[UserCommand] = &[
         Some((KeyCode::Esc, KeyModifiers::NONE)),
         ctrl('y'),
     ),
-    command("Help", Action::Help, None, ctrl('g')),
 ];
 
 /// What a key does in the panels, except for moving around and typing.

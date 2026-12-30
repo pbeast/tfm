@@ -15,6 +15,8 @@ pub struct Config {
     pub theme: Option<String>,
     /// Whether to ask GitHub regularly for a new version.
     pub check_for_updates: bool,
+    /// Whether the Git panel shows changed files as a tree.
+    pub git_tree: bool,
     /// In the user's order.
     pub favorites: Vec<Favorite>,
     pub servers: Vec<Server>,
@@ -25,6 +27,7 @@ impl Default for Config {
         Config {
             theme: None,
             check_for_updates: true,
+            git_tree: true,
             favorites: vec![Favorite::new("~".into())],
             servers: Vec::new(),
         }
@@ -97,8 +100,11 @@ pub fn default_path() -> Option<PathBuf> {
 pub fn load(path: &Path) -> Result<Config, String> {
     let file = read(path)?;
     let mut config = Config { theme: theme(&file)?, servers: servers(&file)?, ..Config::default() };
-    if let Some(check) = check_for_updates(&file)? {
+    if let Some(check) = on_or_off(&file, UPDATES)? {
         config.check_for_updates = check;
+    }
+    if let Some(tree) = on_or_off(&file, GIT_TREE)? {
+        config.git_tree = tree;
     }
     if let Some(favorites) = favorites(&file)? {
         config.favorites = favorites;
@@ -121,17 +127,29 @@ pub fn save_theme(path: &Path, name: &str) -> Result<(), String> {
     write(path, &file.to_string()).map_err(|e| e.to_string())
 }
 
-fn check_for_updates(file: &DocumentMut) -> Result<Option<bool>, String> {
-    let Some(item) = file.get("check_for_updates") else { return Ok(None) };
-    item.as_bool().map(Some).ok_or("check_for_updates must be true or false".into())
+const UPDATES: &str = "check_for_updates";
+const GIT_TREE: &str = "git_tree";
+
+fn on_or_off(file: &DocumentMut, key: &str) -> Result<Option<bool>, String> {
+    let Some(item) = file.get(key) else { return Ok(None) };
+    item.as_bool().map(Some).ok_or(format!("{key} must be true or false"))
+}
+
+fn save_on_or_off(path: &Path, key: &str, on: bool) -> Result<(), String> {
+    let mut file = read(path)?;
+    on_or_off(&file, key)?;
+    set(&mut file, key, on.into());
+    write(path, &file.to_string()).map_err(|e| e.to_string())
 }
 
 /// Saves whether to look for new versions, as `save_theme` does the theme.
 pub fn save_check_for_updates(path: &Path, on: bool) -> Result<(), String> {
-    let mut file = read(path)?;
-    check_for_updates(&file)?;
-    set(&mut file, "check_for_updates", on.into());
-    write(path, &file.to_string()).map_err(|e| e.to_string())
+    save_on_or_off(path, UPDATES, on)
+}
+
+/// Saves whether the Git panel shows a tree.
+pub fn save_git_tree(path: &Path, on: bool) -> Result<(), String> {
+    save_on_or_off(path, GIT_TREE, on)
 }
 
 /// Sets a value, and keeps the spaces and the comment around the old one.
@@ -539,6 +557,10 @@ mod tests {
         fs::write(&path, "check_for_updates = \"no\"\n").unwrap();
         assert_eq!(load(&path).unwrap_err(), "check_for_updates must be true or false");
         assert!(save_check_for_updates(&path, false).is_err());
+        fs::write(&path, "").unwrap();
+        assert!(load(&path).unwrap().git_tree);
+        save_git_tree(&path, false).unwrap();
+        assert!(!load(&path).unwrap().git_tree);
     }
 
     #[test]

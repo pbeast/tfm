@@ -3,9 +3,14 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Why there is no answer from git.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +30,27 @@ pub enum Change {
     /// Not known to git yet.
     New,
     Conflict,
+}
+
+impl Change {
+    pub fn letter(self) -> char {
+        match self {
+            Change::Modified => 'M',
+            Change::Added => 'A',
+            Change::Deleted => 'D',
+            Change::Renamed => 'R',
+            Change::New => 'U',
+            Change::Conflict => '!',
+        }
+    }
+}
+
+/// Which list of a [`Status`] a file is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    Conflicts,
+    Staged,
+    Changes,
 }
 
 /// A changed file. Paths are relative to the root of the repository.
@@ -72,6 +98,14 @@ impl Status {
     /// Whether the branch has no commits yet.
     pub fn unborn(&self) -> bool {
         self.oid.is_none()
+    }
+
+    pub fn section(&self, section: Section) -> &[Changed] {
+        match section {
+            Section::Conflicts => &self.conflicts,
+            Section::Staged => &self.staged,
+            Section::Changes => &self.changes,
+        }
     }
 
     /// How many files have changes. One with staged and other changes counts once.
@@ -151,6 +185,184 @@ pub fn status(folder: &Path) -> Result<Option<Status>, Problem> {
     command.args(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
     let out = output(command)?;
     Ok(Some(parse(root, &out)))
+}
+
+/// Runs a command about files, in parts, because a command line can't be too long. Renaming a file
+/// concerns both of its names.
+fn about(root: &Path, args: &[&str], files: &[Changed]) -> Result<Vec<u8>, Problem> {
+    let mut out = Vec::new();
+    for files in files.chunks(50) {
+        let mut command = query(root)?;
+        command.args(args).arg("--");
+        for file in files {
+            command.args(&file.old_path).arg(&file.path);
+        }
+        out.extend(output(command)?);
+    }
+    Ok(out)
+}
+
+/// Puts changes into the next commit. For a conflict, this says that it is resolved.
+pub fn stage(root: &Path, files: &[Changed]) -> Result<(), Problem> {
+    about(root, &["add", "--all"], files).map(drop)
+}
+
+/// Takes changes out of the next commit. The files stay as they are.
+pub fn unstage(root: &Path, files: &[Changed]) -> Result<(), Problem> {
+    // Unlike `git restore`, this also works before the first commit.
+    about(root, &["reset", "--quiet"], files).map(drop)
+}
+
+/// No programs that a repository may name in its settings, and no colours.
+const PLAIN: [&str; 3] = ["--no-ext-diff", "--no-textconv", "--no-color"];
+
+/// What changed in a file, as a patch.
+pub fn diff(root: &Path, file: &Changed, section: Section) -> Result<Vec<u8>, Problem> {
+    let mut args = vec!["diff"];
+    args.extend(PLAIN);
+    if section == Section::Staged {
+        args.push("--cached");
+    }
+    about(root, &args, std::slice::from_ref(file))
+}
+
+/// A git command that the user watches in the terminal, so git can ask questions there and
+/// everything works as if they had typed it.
+fn command(root: &Path) -> Result<Command, Problem> {
+    let mut command = Command::new(program().ok_or(Problem::NoGit)?);
+    command.current_dir(root);
+    Ok(command)
+}
+
+/// What commits the staged changes, or all of them. Without a message, git opens the editor.
+pub fn commit_commands(root: &Path, message: &str, all: bool) -> Result<Vec<Command>, Problem> {
+    let mut commands = Vec::new();
+    if all {
+        let mut add = command(root)?;
+        add.args(["add", "--all"]);
+        commands.push(add);
+    }
+    let mut commit = command(root)?;
+    commit.arg("commit");
+    if !message.trim().is_empty() {
+        commit.arg(format!("--message={message}"));
+    }
+    commands.push(commit);
+    Ok(commands)
+}
+
+/// Merges or rebases, whichever the user has set.
+pub fn pull_command(root: &Path) -> Result<Command, Problem> {
+    let mut pull = command(root)?;
+    pull.arg("pull");
+    Ok(pull)
+}
+
+/// Pushes the branch, to a remote that doesn't have it yet if `publish_to` is given.
+pub fn push_command(root: &Path, publish_to: Option<&str>) -> Result<Command, Problem> {
+    let mut push = command(root)?;
+    push.arg("push");
+    if let Some(remote) = publish_to {
+        push.args(["--set-upstream", remote, "HEAD"]);
+    }
+    Ok(push)
+}
+
+pub fn remotes(root: &Path) -> Result<Vec<String>, Problem> {
+    let mut command = query(root)?;
+    command.arg("remote");
+    let out = output(command)?;
+    Ok(String::from_utf8_lossy(&out).lines().map(String::from).collect())
+}
+
+/// Whether a merge is waiting for its commit.
+pub fn is_merging(root: &Path) -> bool {
+    let Ok(mut command) = query(root) else { return false };
+    command.args(["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]);
+    output(command).is_ok()
+}
+
+/// Asks the remote what is new, without changing any files or branches. It never asks for a
+/// password, and gives up after a minute, or when `cancel` is set.
+pub fn fetch(root: &Path, cancel: &AtomicBool) -> Result<(), Problem> {
+    if remotes(root)?.is_empty() {
+        return Ok(());
+    }
+    let mut command = query(root)?;
+    command
+        .args(["fetch", "--quiet", "--no-write-fetch-head"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        // Empty, so that git doesn't look for another program that asks.
+        .env("GIT_ASKPASS", "")
+        .env("GCM_INTERACTIVE", "never");
+    if let Some(ssh) = silent_ssh(root) {
+        command.env("GIT_SSH_COMMAND", ssh);
+    }
+    run_quietly(command, cancel)
+}
+
+/// The user's ssh command for git, told not to ask. None: leave it alone.
+fn silent_ssh(root: &Path) -> Option<OsString> {
+    let own = std::env::var_os("GIT_SSH_COMMAND").or_else(|| {
+        let mut command = query(root).ok()?;
+        command.args(["config", "--get", "core.sshCommand"]);
+        let text = String::from_utf8(output(command).ok()?).ok()?;
+        Some(text.trim_end_matches('\n').into())
+    });
+    if own.is_none() && std::env::var_os("GIT_SSH").is_some() {
+        return None;
+    }
+    let mut ssh = own.unwrap_or_else(|| "ssh".into());
+    // PuTTY's program doesn't know the option.
+    if ssh.to_string_lossy().to_ascii_lowercase().contains("plink") {
+        return None;
+    }
+    ssh.push(" -o BatchMode=yes");
+    Some(ssh)
+}
+
+/// Runs a command whose output nobody needs, for a minute at most.
+fn run_quietly(mut command: Command, cancel: &AtomicBool) -> Result<(), Problem> {
+    const PATIENCE: Duration = Duration::from_secs(60);
+    let failed = |e: io::Error| Problem::Failed(format!("Can't start git: {e}"));
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = command.spawn().map_err(failed)?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(failed)? {
+            return match status.success() {
+                true => Ok(()),
+                false => Err(Problem::Failed(format!("Git ended with {status}"))),
+            };
+        }
+        if cancel.load(Ordering::Relaxed) || start.elapsed() > PATIENCE {
+            stop(&mut child);
+            let _ = child.wait();
+            return Err(Problem::Failed("Git was stopped".into()));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Ends git so that it can still remove its locks.
+#[cfg(unix)]
+fn stop(child: &mut Child) {
+    // SAFETY: the child wasn't waited for yet, so its number can't belong to another process.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+}
+
+#[cfg(not(unix))]
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+}
+
+/// Whether git's marks of a conflict are still in the file, as far as its first 4 MB show.
+pub fn has_conflict_markers(file: &Path) -> bool {
+    let mut text = Vec::new();
+    let read = File::open(file).and_then(|f| f.take(4_000_000).read_to_end(&mut text));
+    read.is_ok() && text.split(|b| *b == b'\n').any(|line| line.starts_with(b"<<<<<<< "))
 }
 
 /// A path as git writes it.

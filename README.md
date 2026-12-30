@@ -59,8 +59,8 @@ Then start it with `tfm`, or with the folders to show: `tfm ~/Downloads ~/Docume
 
 ## Keys
 
-You don't have to remember them: **F1** (or Ctrl+P) finds any command by name, and **Ctrl+G** lists all keys. If your
-keyboard has no easy F-keys, use the ones in the second column.
+You don't have to remember them: **F1** (or Ctrl+P) finds any command by name and shows its keys. If your keyboard
+has no easy F-keys, use the ones in the second column.
 
 | Main key | Or | What it does |
 |----------|----|--------------|
@@ -68,7 +68,6 @@ keyboard has no easy F-keys, use the ones in the second column.
 | Enter | | Open the folder, file or ZIP file |
 | Space | Ctrl+T | Select |
 | F1 | Ctrl+P | Palette: find and run any command |
-| Ctrl+G | | Show all keys |
 | F2 | Ctrl+Z | Places: favorite folders and volumes |
 | F3 | Ctrl+V | View |
 | F4 | Ctrl+E | Edit in `$EDITOR` |
@@ -79,6 +78,28 @@ keyboard has no easy F-keys, use the ones in the second column.
 | Ctrl+Q | | Preview in the other panel |
 | Shift+F9 | | Settings: the theme |
 | F10 | `exit` | Quit |
+
+### More keys
+
+F1 lists the keys of all commands. These are the ones it doesn't show.
+
+- **Panels:** Enter on a ZIP file goes inside; the command `open name.zip` opens it in its application instead. With the
+  preview open, Tab goes there and back, to scroll it.
+- **Selecting:** Shift+↑/↓ also selects. Space does it only while the command line is empty.
+- **Selecting by mask** (Ctrl+A): masks look like `*.jpg,*.png|draft*`, where exclusions come after the `|`. Tab switches
+  to deselecting and inverting, and Ctrl+F includes folders.
+- **Quick find:** Ctrl+S, or Alt and a letter. Then Ctrl+S goes to the next match and Ctrl+P to the previous one.
+- **Places** (F2): `+` adds the panel's folder to the favorites, F6 renames a favorite, F8 removes it, and Shift+↑/↓ moves
+  it. The first nine have the keys 1 to 9. `0` opens the SFTP servers: there, Enter connects, `+` adds a server, `-`
+  disconnects, F4 changes or saves one, and F8 removes it.
+- **Command line:** Enter runs the command. `cd sftp://name/folder` opens a folder on a server, and `cd ~` comes back.
+- **Viewer** (F3): F2 or `w` wraps lines, F4 or `h` shows bytes, F5 or `r` switches between source and rendered Markdown, F7
+  or `/` searches, `n` finds the next match, and Esc or `q` closes it.
+- **Mouse:** click to move, double-click to open, right-click to select, and drag with the right button to select several.
+  The F-keys, dialog buttons and the sort order in a panel's corner can be clicked. To select text, hold Shift, Option
+  or Fn, depending on the terminal.
+- **In some terminals**, Ctrl+I is the same as Tab, and Ctrl+Enter the same as Enter. Use Alt+Enter for Properties, and
+  Ctrl+J and Ctrl+F to insert the name and the path.
 
 ## Good to know
 

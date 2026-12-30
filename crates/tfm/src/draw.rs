@@ -2,9 +2,9 @@
 //! `paint` replaces them at the end.
 
 use crate::app::{App, PanelView, PreviewView, RunningJob};
-use crate::commands::{MOVE_TO_TRASH, key_name};
+use crate::commands::key_name;
 use crate::dialog::{Choice, Dialog, InputDialog, Purpose, SecretDialog, Settings, SettingsFocus};
-use crate::draw_git::prompt_line;
+use crate::draw_git::{draw_git_panel, prompt_line};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::images::Images;
 use crate::input::TextInput;
@@ -34,7 +34,7 @@ use tfm_core::viewer::Row;
 use unicode_width::UnicodeWidthStr;
 
 pub const ACCENT: Color = Color::Cyan;
-const CURSOR: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
+pub const CURSOR: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
 pub const DIM: Style = Style::new().fg(Color::DarkGray);
 
 const RENDERED: &str = "rendered";
@@ -42,82 +42,6 @@ const SOURCE: &str = "source";
 
 const SIZE_WIDTH: usize = 6;
 const TIME_WIDTH: usize = 12;
-
-/// Of the longest line in the help.
-const HELP_WIDTH: u16 = 72;
-const HELP: &str = "\
- F1   Ctrl+P   Palette: find and run any command
-      Ctrl+G   This help
- F2   Ctrl+Z   Places: favorite folders and volumes (drives)
- F3   Ctrl+V   View
- F4   Ctrl+E   Edit in $EDITOR
- F5   Ctrl+C   Copy
- F6   Ctrl+X   Move or rename
-               Both: Ctrl+T makes a ZIP file, Ctrl+E sets its encryption
- F7   Ctrl+K   Make folder
- F8   Ctrl+D   Move to Trash (in a ZIP file: delete permanently)
- F9   Ctrl+L   Sort menu
- F10  exit     Quit (type exit on the command line)
- Shift+F6   Ctrl+R   Rename in place
- Shift+F8   Ctrl+W   Delete permanently
- Shift+F9            Settings: the colour theme, new versions
- F1   update         Update TFM: look for a new version, install it
- Alt+F1   Alt+F2     Places for the left, right panel
- Ctrl+F3…F7          Sort: name, extension, modified, size, none
-
-Panels
- Tab         Other panel          Ctrl+U   Swap panels
- Enter       Open, run            Ctrl+\\   Root folder
-             On a ZIP file: go inside. Everything but F4 works there
-             The command open name.zip uses its application
- Ctrl+PgUp   Parent folder        Ctrl+H   Hidden files on/off
- Ctrl+Q      Preview in the other panel; Tab there and back to scroll it
- Ctrl+]      Source or rendered Markdown, in the preview and viewer
- Alt+Enter  Ctrl+I    Properties (on a Mac, Finder's Get Info); in some
-                      terminals Ctrl+I is the same as Tab
- Ctrl+S  Alt+letter   Quick find; Ctrl+S next, Ctrl+P previous
-
-Places
- +   Add the panel's folder to the favorites
- F6  Ctrl+X   Rename a favorite      F8  Ctrl+D   Remove a favorite
- Shift+↑↓     Move it; the first nine have the keys 1 to 9
- 0   SFTP servers: Enter connects, + adds one, - disconnects,
-     F4 changes or saves one, F8 removes it
-
-Servers (SFTP)
- cd sftp://name/folder   Open a folder on a server
- cd ~                    Back to this computer
- F8 deletes permanently there. F4 and commands don't work there
-
-Selection
- Ctrl+T  Ins  Shift+↑↓   Select
- Space                   Select, when the command line is empty
- Ctrl+A   By mask; there Tab switches to deselect and invert,
-          and Ctrl+F includes folders
- Masks: *.jpg,*.png|draft*  (after | come exclusions)
-
-Mouse
- Click   Move there      Right click    Select, deselect
- Wheel   Scroll          Double click   Open, run
- Drag with the right button to select or deselect several
- The F-keys in the bottom line and dialog buttons can be clicked
- Click the sort order in a panel's corner for the sort menu
- To select text, hold Shift, Option or Fn (depends on the terminal)
-
-Command line
- Enter    Run               Esc  Ctrl+Y      Clear
- Ctrl+O   Show output       Alt+↑            Earlier command
- Alt+↓  Ctrl+N    Later command
- Ctrl+Enter  Ctrl+J          Insert name
- Ctrl+Shift+Enter  Ctrl+F    Insert full path
-             In some terminals only Ctrl+J and Ctrl+F do this
-
-Background operations
- Ctrl+B   Show progress, answer questions, cancel
-
-Viewer
- F2 w  Wrap    F4 h  Hex    F5 r  Source or rendered (Markdown)
- F7 /  Search  n  Next      Esc q  Close";
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let parts = if app.viewer.is_some() { draw_viewer(f, app) } else { draw_main(f, app) };
@@ -141,11 +65,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Dialog::Places(p)) => app.buttons = draw_places(f, p),
         Some(Dialog::Servers(s)) => app.buttons = draw_servers(f, s),
         Some(Dialog::ServerForm(form)) => app.buttons = draw_server_form(f, form, show),
-        Some(Dialog::Help { scroll }) => {
-            draw_help(f, *scroll);
-            // Any key closes the help, and so does a click anywhere.
-            app.buttons.push((f.area(), KeyCode::Esc.into()));
-        }
         Some(Dialog::Opening) => {
             if let Some(opening) = &app.opening {
                 app.buttons = draw_opening(f, &opening.archive);
@@ -186,7 +105,16 @@ fn draw_main(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     let halves: [Rect; 2] = Layout::horizontal([Constraint::Fill(1); 2]).areas(panels);
     app.page = halves[0].height.saturating_sub(4) as usize;
     let mut switch = None;
+    let show = cursor(app);
     for (i, area) in halves.into_iter().enumerate() {
+        if i != app.active && app.git_view.is_some() {
+            // Covered, so nothing there can be clicked.
+            app.panels[i].list = Rect::default();
+            app.panels[i].sort_label = Rect::default();
+            draw_git_panel(f, app, area, show);
+            continue;
+        }
+        let git_focused = app.git_focused();
         match &mut app.preview {
             Some(view) if i != app.active => {
                 // Covered by the preview, so nothing there can be clicked.
@@ -198,7 +126,8 @@ fn draw_main(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
                 view.room.height = view.room.height.saturating_sub(u16::from(status.is_none()));
             }
             preview => {
-                let focused = i == app.active && !preview.as_ref().is_some_and(|v| v.focused);
+                let elsewhere = git_focused || preview.as_ref().is_some_and(|v| v.focused);
+                let focused = i == app.active && !elsewhere;
                 let disconnected = address::split(app.panels[i].panel.path())
                     .is_some_and(|(server, _)| !app.files.remotes().is_connected(&server));
                 let view = &mut app.panels[i];
@@ -219,7 +148,14 @@ fn draw_main(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
         (6, "Move"),
         (7, "Folder"),
         (8, if cfg!(windows) { "Recycle" } else { "Trash" }),
-        (9, "Sort"),
+        (
+            9,
+            match (app.git_focused(), app.git.flat) {
+                (false, _) => "Sort",
+                (true, false) => "List",
+                (true, true) => "Tree",
+            },
+        ),
         (10, "Quit"),
     ];
     let labels = labels.each_ref().map(if app.shift { shift_key } else { plain_key });
@@ -245,6 +181,7 @@ fn plain_key(&(n, label): &(u8, &'static str)) -> KeyLabel {
 /// What the F-key does together with Shift.
 fn shift_key(&(n, label): &(u8, &'static str)) -> KeyLabel {
     let label = match n {
+        2 => "Git",
         6 => "Rename",
         8 => "Delete",
         9 => "Settings",
@@ -664,7 +601,7 @@ fn group(n: u64) -> String {
 
 /// How to show the cursor of a text field.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Cursor {
+pub enum Cursor {
     Terminal,
     /// The terminal has one colour for its cursor, which can be invisible on a theme's background,
     /// so with a theme tfm draws its own.
@@ -677,7 +614,7 @@ fn cursor(app: &App) -> Cursor {
 }
 
 /// Draws a text field, scrolled so that the cursor is visible, and places the cursor.
-fn draw_text_input(f: &mut Frame, input: &TextInput, area: Rect, style: Style, show: Cursor) {
+pub fn draw_text_input(f: &mut Frame, input: &TextInput, area: Rect, style: Style, show: Cursor) {
     let width = area.width.max(1) as usize;
     let cursor = input.before_cursor().width();
     let scroll = (cursor + 1).saturating_sub(width);
@@ -725,6 +662,7 @@ fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
             | Dialog::Secret(_)
             | Dialog::ServerForm(_),
         ) => Cursor::Hidden,
+        None if app.types_message() => Cursor::Hidden,
         _ => cursor(app),
     };
     draw_text_input(f, &app.command, right, Style::new(), cursor);
@@ -776,7 +714,7 @@ fn draw_hints(f: &mut Frame, hints: &[(&str, KeyCode)], area: Rect) -> Vec<(Rect
 }
 
 /// The part of a line that starts at `x` and is `width` wide, as far as it fits.
-fn part(line: Rect, x: u16, width: u16) -> Rect {
+pub fn part(line: Rect, x: u16, width: u16) -> Rect {
     let x = x.min(line.width);
     Rect { x: line.x + x, width: width.min(line.width - x), ..line }
 }
@@ -1140,6 +1078,17 @@ enum MenuLine {
     Note(&'static str),
 }
 
+/// Draws a line across a frame, from border to border, with a title if it has one.
+pub fn draw_rule(f: &mut Frame, whole: Rect, title: &str, style: Style) {
+    let rule = format!("├{}┤", "─".repeat(whole.width.saturating_sub(2) as usize));
+    f.render_widget(Span::styled(rule, style), whole);
+    if !title.is_empty() {
+        let title = format!(" {title} ");
+        let place = part(whole, 2, title.width() as u16);
+        f.render_widget(Span::from(title).bold(), place);
+    }
+}
+
 /// Returns where the menu can be clicked.
 fn draw_menu(
     f: &mut Frame,
@@ -1173,13 +1122,7 @@ fn draw_menu(
             MenuLine::Rule(title) => {
                 // Over the padding, to meet the border on both sides.
                 let whole = Rect { x: line.x.saturating_sub(2), width: line.width + 4, ..line };
-                let rule = format!("├{}┤", "─".repeat(line.width as usize + 2));
-                f.render_widget(Span::from(rule).fg(ACCENT), whole.intersection(f.area()));
-                if !title.is_empty() {
-                    let title = format!(" {title} ");
-                    let place = part(line, 0, title.width() as u16);
-                    f.render_widget(Span::from(title).bold(), place);
-                }
+                draw_rule(f, whole.intersection(f.area()), title, Style::new().fg(ACCENT));
                 continue;
             }
             MenuLine::Note(text) => {
@@ -1232,19 +1175,6 @@ fn draw_palette(f: &mut Frame, p: &mut Palette, cursor: Cursor) -> Vec<(Rect, Ke
     let keys = [("Enter run", KeyCode::Enter), ("Esc close", KeyCode::Esc)];
     places.extend(draw_hints(f, &keys, hint));
     places
-}
-
-fn help() -> String {
-    HELP.replace("Move to Trash", MOVE_TO_TRASH)
-}
-
-fn draw_help(f: &mut Frame, scroll: u16) {
-    let lines = HELP.lines().count() as u16;
-    let cut_off = lines + 2 > f.area().height;
-    let title = if cut_off { "Help · ↑↓ scroll" } else { "Help" };
-    let inner = frame(f, title, ACCENT, HELP_WIDTH + 4, lines);
-    let scroll = scroll.min(lines.saturating_sub(inner.height));
-    f.render_widget(Paragraph::new(help()).scroll((scroll, 0)), inner);
 }
 
 /// Returns where the dialog can be clicked.
@@ -1429,16 +1359,4 @@ fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
         Part::Keys
     };
     vec![(header, Part::Main), (body, Part::Main), (footer, bottom)]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_help_fits_its_dialog() {
-        for line in help().lines() {
-            assert!(line.width() <= HELP_WIDTH.into(), "{line}");
-        }
-    }
 }

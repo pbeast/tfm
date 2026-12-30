@@ -7,7 +7,7 @@ use crate::dialog::{
     Choice, Dialog, InputDialog, JobId, Purpose, Reply, Settings, SettingsAction, SettingsFocus,
     button,
 };
-use crate::git::Git;
+use crate::git::{Git, GitButton, GitView};
 use crate::images::Images;
 use crate::input::TextInput;
 use crate::palette::{Palette, PaletteAction};
@@ -41,7 +41,7 @@ use tfm_core::update::Version;
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// Something only the owner of the terminal can do.
 pub enum Effect {
@@ -59,6 +59,12 @@ pub enum Effect {
     Run {
         title: String,
         command: Command,
+    },
+    /// Run git commands on the normal screen until one fails. Wait for a key only then.
+    Git {
+        title: String,
+        commands: Vec<Command>,
+        button: GitButton,
     },
     /// Run the editor, without waiting for a key afterwards.
     Edit(Command),
@@ -186,6 +192,8 @@ pub struct App {
     pub updates: Updates,
     pub remote: Remote,
     pub git: Git,
+    /// The Git panel, if it is open. The preview has the same place, so only one of them is.
+    pub git_view: Option<GitView>,
     pub quick_find: Option<String>,
     /// Places on the screen that act like a key when clicked; kept up to date by drawing.
     pub buttons: Vec<(Rect, KeyEvent)>,
@@ -243,6 +251,7 @@ impl App {
             updates: Updates::default(),
             remote: Remote::default(),
             git: Git::default(),
+            git_view: None,
             quick_find: None,
             last_click: None,
             last_press: None,
@@ -267,6 +276,7 @@ impl App {
         match config::load(path) {
             Ok(settings) => {
                 self.check_for_updates = settings.check_for_updates;
+                self.git.flat = !settings.git_tree;
                 let name = settings.theme.filter(|n| !n.eq_ignore_ascii_case(theme::TERMINAL));
                 let Some(name) = name else { return };
                 self.theme = theme::find(&name).cloned();
@@ -662,6 +672,9 @@ impl App {
     // --- Keys ---
 
     pub fn paste(&mut self, text: &str) {
+        if self.dialog.is_none() && self.viewer.is_none() && self.types_message() {
+            return self.git.message().insert(text);
+        }
         match &mut self.dialog {
             Some(Dialog::Input(d)) => d.input.insert(text),
             Some(Dialog::Palette(p)) => p.insert(text),
@@ -745,7 +758,13 @@ impl App {
         {
             view.focused = view.area.contains(Position::new(mouse.column, mouse.row));
         }
-        if matches!(self.dialog, None | Some(Dialog::Help { .. } | Dialog::Palette(_))) {
+        if let Some(view) = &mut self.git_view
+            && self.dialog.is_none()
+            && self.viewer.is_none()
+        {
+            view.focused = view.area.contains(Position::new(mouse.column, mouse.row));
+        }
+        if matches!(self.dialog, None | Some(Dialog::Palette(_))) {
             self.key(arrow.into());
         }
     }
@@ -756,6 +775,12 @@ impl App {
         let last = self.last_click.take();
         if let Some(view) = &mut self.preview {
             view.focused = view.area.contains(at);
+        }
+        if let Some(view) = &mut self.git_view {
+            view.focused = view.area.contains(at);
+            if view.focused {
+                return self.git_click(button, at);
+            }
         }
         let on_sort = self.panels.iter().position(|v| v.sort_label.contains(at));
         if let (MouseButton::Left, Some(i)) = (button, on_sort) {
@@ -813,6 +838,16 @@ impl App {
     fn panel_key(&mut self, key: KeyEvent) -> Option<Effect> {
         let page = self.page.max(2) - 1;
         let rendered = self.rendered;
+        if self.git_focused() {
+            return self.git_key(key);
+        }
+        if let Some(view) = &mut self.git_view
+            && key.code == KeyCode::Tab
+            && key.modifiers.is_empty()
+        {
+            view.focused = true;
+            return None;
+        }
         if let Some(view) = &mut self.preview
             && key.modifiers.is_empty()
         {
@@ -1122,7 +1157,7 @@ impl App {
         }
     }
 
-    fn run_command_line(&mut self) -> Option<Effect> {
+    pub fn run_command_line(&mut self) -> Option<Effect> {
         let line = self.command.text().trim().to_string();
         let own = line == "exit" || parse_cd(&line).is_some();
         // The command stays, to run it elsewhere.
@@ -1163,10 +1198,14 @@ impl App {
 
     // --- Actions ---
 
-    fn act(&mut self, action: Action) -> Option<Effect> {
+    pub fn act(&mut self, action: Action) -> Option<Effect> {
+        if self.git_focused()
+            && let Some(done) = self.git_action(action)
+        {
+            return done;
+        }
         match action {
             Action::Palette => self.dialog = Some(Dialog::Palette(Palette::default())),
-            Action::Help => self.dialog = Some(Dialog::Help { scroll: 0 }),
             Action::View => self.view(),
             Action::Edit => return self.edit(),
             Action::Copy => self.ask_transfer(OpKind::Copy),
@@ -1197,7 +1236,10 @@ impl App {
                 self.panel_mut().set_show_hidden(show);
             }
             Action::Select => self.select_down(),
+            Action::Git => self.toggle_git_panel(),
+            Action::GitLayout => self.switch_git_layout(),
             Action::Preview => {
+                self.git_view = None;
                 self.preview = if self.preview.is_some() { None } else { Some(Default::default()) }
             }
             Action::Rendered => self.toggle_rendered(),
@@ -1557,13 +1599,6 @@ impl App {
 
     fn dialog_key(&mut self, key: KeyEvent) -> Option<Effect> {
         match self.dialog.as_mut()? {
-            Dialog::Help { scroll } => match key.code {
-                KeyCode::Up => *scroll = scroll.saturating_sub(1),
-                KeyCode::Down => *scroll += 1,
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                KeyCode::PageDown => *scroll += 10,
-                _ => self.dialog = None,
-            },
             Dialog::Opening => {
                 if key.code == KeyCode::Esc {
                     self.stop_opening();
@@ -1739,6 +1774,9 @@ impl App {
             }
             Reply::TrustServer => self.answer_server(Secret("yes".into()), None),
             Reply::Update(version) => return self.install_update(version),
+            Reply::GitStage => self.stage_or_unstage(),
+            Reply::GitCommitAll => return self.commit(true),
+            Reply::GitPublish(remote) => return self.publish(&remote),
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),
             Reply::Start(kind, sources) => {

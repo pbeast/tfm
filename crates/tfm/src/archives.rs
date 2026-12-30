@@ -32,6 +32,16 @@ pub struct Unpacked {
     pub view: bool,
 }
 
+impl Unpacked {
+    /// A temporary file with this content, to view it under the name `path`.
+    pub fn temporary(path: PathBuf, name: &str, content: &[u8]) -> io::Result<Unpacked> {
+        let dir = tempfile::Builder::new().prefix("tfm-").tempdir()?;
+        let file = dir.path().join(name);
+        std::fs::write(&file, content)?;
+        Ok(Unpacked { _dir: dir, file, path, view: true })
+    }
+}
+
 impl App {
     /// Whether the panel shows the inside of an archive.
     pub fn in_archive(&self) -> bool {

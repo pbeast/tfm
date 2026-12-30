@@ -129,7 +129,6 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Input(d) => d.title.clone(),
                 Dialog::Transfer(d) => d.title().into(),
                 Dialog::Choice(c) => c.title.clone(),
-                Dialog::Help { .. } => "help".into(),
                 Dialog::Progress(_) => "progress".into(),
                 Dialog::Opening => "opening".into(),
                 Dialog::Connecting => "connecting".into(),
@@ -601,10 +600,6 @@ fn dialog_buttons_can_be_clicked() {
     t.text("new");
     t.click_text("Enter OK");
     assert!(t.path("left/new").is_dir());
-    // The help.
-    t.ctrl('g');
-    t.click_text("Copy");
-    assert!(t.app.dialog.is_none());
 }
 
 #[test]
@@ -1036,7 +1031,7 @@ fn pictures_come_and_go() {
         t.app.notice = Some("hello".into());
         assert!(!t.picture());
         // A dialog hides it, and it comes back.
-        t.ctrl('g');
+        t.ctrl('p');
         assert!(t.app.update_images() && !t.picture_visible());
         t.press(KeyCode::Esc);
         assert!(!t.app.update_images() && t.picture_visible());
@@ -2164,11 +2159,11 @@ fn the_palette_without_a_match_or_with_little_room() {
     assert!(matches!(t.app.dialog, Some(Dialog::Palette(_))));
     t.ctrl('y');
     // The list scrolls to the focus.
-    assert!(!t.screen(80, 24).contains("Ctrl-G"));
+    assert!(!t.screen(80, 24).contains("Clear command line"));
     for _ in 0..100 {
         t.press(KeyCode::Down);
     }
-    assert!(t.screen(80, 24).contains("Ctrl-G"));
+    assert!(t.screen(80, 24).contains("Clear command line"));
     for (width, height) in [(80, 24), (30, 8), (10, 3), (1, 1)] {
         t.screen(width, height);
     }
@@ -2193,14 +2188,12 @@ fn the_palette_with_the_mouse() {
 }
 
 #[test]
-fn quick_find_keeps_ctrl_p_and_help_ctrl_g() {
+fn quick_find_keeps_ctrl_p() {
     let mut t = Test::new();
     t.ctrl('s');
     t.text("o");
     t.ctrl('p');
     assert!(t.app.dialog.is_none() && t.app.quick_find.is_some());
-    t.ctrl('g');
-    assert!(matches!(t.app.dialog, Some(Dialog::Help { .. })));
 }
 
 #[test]

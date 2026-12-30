@@ -8,6 +8,7 @@ mod draw;
 mod draw_git;
 mod format;
 mod git;
+mod git_tree;
 mod images;
 mod input;
 mod paint;
@@ -52,7 +53,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
         Some("-h" | "--help") => {
-            println!("{USAGE}\n\nPress F1 in tfm for all commands, or Ctrl+G for the keys.");
+            println!("{USAGE}\n\nPress F1 in tfm for all commands and their keys.");
             return ExitCode::SUCCESS;
         }
         Some("-V" | "--version") => {
@@ -212,6 +213,17 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<Option<Strin
                 on_normal_screen(terminal, || run_command(&folder, &title, command))?;
                 app.reload();
             }
+            Some(Effect::Git { title, commands, button }) => {
+                let folder = app.panel().path().display().to_string();
+                let mut ok = false;
+                on_normal_screen(terminal, || {
+                    println!("{folder}> {title}");
+                    ok = run_all(commands)?;
+                    Ok(())
+                })?;
+                app.reload();
+                app.git_finished(button, ok);
+            }
             Some(Effect::Edit(mut command)) => {
                 let mut result = None;
                 on_normal_screen(terminal, || {
@@ -270,11 +282,30 @@ fn on_normal_screen(
 
 fn run_command(folder: &str, title: &str, mut command: Command) -> io::Result<()> {
     println!("{folder}> {title}");
-    let outcome = match command.status() {
-        Ok(s) if s.success() => "Done".to_string(),
-        Ok(s) => format!("Ended with {s}"),
-        Err(e) => format!("Can't run: {e}"),
-    };
+    wait_after(&outcome(&mut command).err().unwrap_or_else(|| "Done".into()))
+}
+
+/// Runs commands until one fails, and then waits for a key. Returns whether all worked.
+fn run_all(commands: Vec<Command>) -> io::Result<bool> {
+    for mut command in commands {
+        if let Err(problem) = outcome(&mut command) {
+            wait_after(&problem)?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn outcome(command: &mut Command) -> Result<(), String> {
+    match command.status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("Ended with {s}")),
+        Err(e) => Err(format!("Can't run: {e}")),
+    }
+}
+
+/// Lets the user read what a command wrote.
+fn wait_after(outcome: &str) -> io::Result<()> {
     print!("\n\x1b[7m {outcome} · press any key \x1b[0m");
     stdout().flush()?;
     enable_raw_mode()?;

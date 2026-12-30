@@ -28,9 +28,6 @@ pub enum Dialog {
     /// GitHub is being asked for the latest version.
     CheckingUpdates,
     Secret(SecretDialog),
-    Help {
-        scroll: u16,
-    },
     Palette(Palette),
     Settings(Settings),
     Places(Places),
@@ -208,6 +205,11 @@ pub enum Reply {
     },
     /// Install this version of tfm.
     Update(Version),
+    /// Stage the file under the cursor in the Git panel, although it has conflict markers.
+    GitStage,
+    GitCommitAll,
+    /// Push the branch to a remote that doesn't have it.
+    GitPublish(String),
     Quit,
 }
 

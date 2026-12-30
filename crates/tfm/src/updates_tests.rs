@@ -135,7 +135,11 @@ fn the_announcement_waits_until_nothing_is_in_the_way() {
     // What is in the way, each alone, and how it goes away.
     type Change = fn(&mut Test);
     let cases: [(&str, Change, Change); 5] = [
-        ("dialog", |t| t.app.dialog = Some(Dialog::Help { scroll: 0 }), |t| t.app.dialog = None),
+        (
+            "dialog",
+            |t| t.app.dialog = Some(Dialog::Palette(Palette::default())),
+            |t| t.app.dialog = None,
+        ),
         (
             "viewer",
             |t| {

@@ -4,7 +4,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use tfm_core::git::{self, Change, Head, Status, Upstream};
+use std::sync::atomic::AtomicBool;
+use tfm_core::git::{self, Change, Changed, Head, Section, Status, Upstream};
 
 struct Repository {
     dir: tempfile::TempDir,
@@ -62,6 +63,49 @@ impl Repository {
         self.write(name, text);
         self.git(&["add", "--all"]);
         self.git(&["commit", "--quiet", "--message", name]);
+    }
+
+    /// The files of a section, with their letters.
+    fn files(&self, section: Section) -> Vec<String> {
+        let status = self.status();
+        let files = status.section(section).iter();
+        files.map(|f| format!("{} {}", f.change.letter(), f.path.to_str().unwrap())).collect()
+    }
+
+    fn file(&self, section: Section, name: &str) -> Changed {
+        let status = self.status();
+        let mut files = status.section(section).iter();
+        files.find(|f| f.path == Path::new(name)).expect(name).clone()
+    }
+
+    fn stage(&self, name: &str) {
+        git::stage(&self.root(), &[self.file(Section::Changes, name)]).unwrap();
+    }
+
+    fn unstage(&self, name: &str) {
+        git::unstage(&self.root(), &[self.file(Section::Staged, name)]).unwrap();
+    }
+
+    fn diff(&self, section: Section, name: &str) -> String {
+        let diff = git::diff(&self.root(), &self.file(section, name), section).unwrap();
+        String::from_utf8(diff).unwrap()
+    }
+
+    /// Runs commands made for the user's terminal, as long as they succeed.
+    fn run(&self, commands: Vec<Command>) -> bool {
+        commands.into_iter().all(|mut c| c.output().unwrap().status.success())
+    }
+
+    /// Another clone of the remote.
+    fn clone(&self) -> PathBuf {
+        run(self.dir.path(), &["clone", "--quiet", "remote", "clone"]);
+        let clone = self.dir.path().join("clone");
+        self.settings(&clone);
+        clone
+    }
+
+    fn fetch(&self) -> Result<(), git::Problem> {
+        git::fetch(&self.root(), &AtomicBool::new(false))
     }
 
     fn status(&self) -> Status {
@@ -184,4 +228,215 @@ fn names_that_are_not_utf8() {
     let name = std::ffi::OsStr::from_bytes(b"caf\xe9");
     fs::write(r.root().join(name), "").unwrap();
     assert_eq!(r.status().changes[0].path, Path::new(name));
+}
+
+use Section::{Changes, Conflicts, Staged};
+
+#[test]
+fn stages_and_unstages_every_kind_of_change() {
+    let r = Repository::with_commit();
+    r.commit("gone.txt", "gone");
+    r.commit("old.txt", "a text that git recognizes after renaming\n");
+    r.write("a.txt", "changed");
+    r.write("new.txt", "");
+    fs::remove_file(r.root().join("gone.txt")).unwrap();
+    let before = r.files(Changes);
+    assert_eq!(before, ["M a.txt", "D gone.txt", "U new.txt"]);
+    for name in ["a.txt", "gone.txt", "new.txt"] {
+        r.stage(name);
+    }
+    assert_eq!(r.files(Staged), ["M a.txt", "D gone.txt", "A new.txt"]);
+    assert!(r.files(Changes).is_empty());
+    for name in ["a.txt", "gone.txt", "new.txt"] {
+        r.unstage(name);
+    }
+    assert_eq!(r.files(Changes), before);
+    // Both names belong to one change.
+    r.git(&["mv", "old.txt", "renamed.txt"]);
+    assert_eq!(r.files(Staged), ["R renamed.txt"]);
+    r.unstage("renamed.txt");
+    assert!(r.files(Staged).is_empty());
+}
+
+#[test]
+fn stages_before_the_first_commit() {
+    let r = Repository::new();
+    r.write("a.txt", "");
+    r.stage("a.txt");
+    assert_eq!(r.files(Staged), ["A a.txt"]);
+    r.unstage("a.txt");
+    assert_eq!(r.files(Changes), ["U a.txt"]);
+}
+
+#[test]
+fn unusual_names_mean_only_that_file() {
+    let r = Repository::new();
+    r.write("other.txt", "");
+    let mut names = vec!["a b", "-x", "[o]ther.txt"];
+    if cfg!(unix) {
+        names.extend(["*", "new\nline", "quote\"", ":(top)x"]);
+    }
+    for name in names {
+        r.write(name, "text\n");
+        r.stage(name);
+        assert_eq!(r.files(Staged), [format!("A {name}")]);
+        assert!(r.diff(Staged, name).contains("+text"), "{name}");
+        r.unstage(name);
+        assert!(r.files(Staged).is_empty());
+    }
+}
+
+#[test]
+fn a_diff_shows_only_its_section() {
+    let r = Repository::with_commit();
+    r.write("a.txt", "a\nstaged\n");
+    r.stage("a.txt");
+    r.write("a.txt", "a\nstaged\nlater\n");
+    let (staged, changes) = (r.diff(Staged, "a.txt"), r.diff(Changes, "a.txt"));
+    assert!(staged.contains("+staged") && !staged.contains("later"));
+    assert!(changes.contains("+later") && !changes.contains("+staged"));
+}
+
+#[test]
+fn a_conflict_is_resolved_by_staging() {
+    let r = Repository::with_commit();
+    r.git(&["checkout", "--quiet", "-b", "other"]);
+    r.commit("a.txt", "theirs\n");
+    r.git(&["checkout", "--quiet", "main"]);
+    r.commit("a.txt", "ours\n");
+    let merge = Command::new("git").current_dir(r.root()).args(["merge", "other"]).output();
+    assert!(!merge.unwrap().status.success());
+    assert_eq!(r.files(Conflicts), ["! a.txt"]);
+    assert!(r.diff(Conflicts, "a.txt").contains("theirs"));
+    assert!(git::has_conflict_markers(&r.root().join("a.txt")));
+    r.write("a.txt", "both\n");
+    assert!(!git::has_conflict_markers(&r.root().join("a.txt")));
+    git::stage(&r.root(), &[r.file(Conflicts, "a.txt")]).unwrap();
+    assert_eq!(r.files(Staged), ["M a.txt"]);
+}
+
+#[test]
+fn commits_with_exactly_this_message() {
+    let r = Repository::new();
+    r.write("a.txt", "");
+    r.write("b.txt", "");
+    r.stage("a.txt");
+    let message = "-m \"quoted\" #1 $HOME";
+    assert!(r.run(git::commit_commands(&r.root(), message, false).unwrap()));
+    assert_eq!(r.git(&["log", "--format=%B"]).trim(), message);
+    assert_eq!(r.files(Changes), ["U b.txt"]);
+    // Everything, with new files.
+    r.write("a.txt", "changed");
+    assert!(r.run(git::commit_commands(&r.root(), "#2", true).unwrap()));
+    assert_eq!(r.git(&["log", "-1", "--format=%B"]).trim(), "#2");
+    assert_eq!(r.status().changed_files(), 0);
+    let empty = git::commit_commands(&r.root(), "  ", false).unwrap();
+    assert_eq!(empty[0].get_args().collect::<Vec<_>>(), ["commit"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hook_can_refuse_a_commit() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repository::with_commit();
+    let hook = r.root().join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    r.write("a.txt", "changed");
+    assert!(!r.run(git::commit_commands(&r.root(), "no", true).unwrap()));
+    assert_eq!(r.files(Staged), ["M a.txt"]);
+}
+
+#[test]
+fn publishes_pushes_fetches_and_pulls() {
+    let r = Repository::with_remote();
+    assert_eq!(git::remotes(&r.root()).unwrap(), ["origin"]);
+    r.git(&["checkout", "--quiet", "-b", "new"]);
+    r.commit("b.txt", "b");
+    assert_eq!(r.status().upstream, Upstream::None);
+    assert!(r.run(vec![git::push_command(&r.root(), Some("origin")).unwrap()]));
+    assert_eq!(r.status().upstream, Upstream::At { ahead: 0, behind: 0 });
+    r.commit("c.txt", "c");
+    assert!(r.run(vec![git::push_command(&r.root(), None).unwrap()]));
+    assert_eq!(r.status().upstream, Upstream::At { ahead: 0, behind: 0 });
+
+    let other = r.clone();
+    run(&other, &["checkout", "--quiet", "new"]);
+    fs::write(other.join("d.txt"), "").unwrap();
+    run(&other, &["add", "--all"]);
+    run(&other, &["commit", "--quiet", "--message", "d"]);
+    run(&other, &["push", "--quiet"]);
+    r.fetch().unwrap();
+    assert_eq!(r.status().upstream, Upstream::At { ahead: 0, behind: 1 });
+    // The user may still need what the last fetch of their own left there.
+    assert!(!r.root().join(".git/FETCH_HEAD").exists());
+    assert!(r.run(vec![git::pull_command(&r.root()).unwrap()]));
+    assert!(r.root().join("d.txt").exists());
+}
+
+#[test]
+fn fetching_can_fail_or_have_nothing_to_do() {
+    let r = Repository::with_commit();
+    assert_eq!(git::remotes(&r.root()).unwrap(), Vec::<String>::new());
+    r.fetch().unwrap();
+    r.git(&["remote", "add", "origin", "../missing"]);
+    assert!(matches!(r.fetch(), Err(git::Problem::Failed(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn fetching_can_be_cancelled_and_never_asks() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repository::with_commit();
+    // Plays ssh: writes down its arguments, and then hangs.
+    let (ssh, trace) = (r.dir.path().join("ssh"), r.dir.path().join("trace"));
+    let script = format!("#!/bin/sh\necho \"$@\" > '{}'\nexec sleep 30\n", trace.display());
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    r.git(&["config", "core.sshCommand", ssh.to_str().unwrap()]);
+    r.git(&["config", "ssh.variant", "ssh"]);
+    r.git(&["remote", "add", "origin", "ssh://nobody@invalid.invalid/x"]);
+    let cancel = AtomicBool::new(false);
+    let start = std::time::Instant::now();
+    std::thread::scope(|s| {
+        let fetch = s.spawn(|| git::fetch(&r.root(), &cancel));
+        while !fs::read_to_string(&trace).is_ok_and(|t| t.ends_with('\n')) {
+            assert!(start.elapsed().as_secs() < 20 && !fetch.is_finished());
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(fetch.join().unwrap().is_err());
+    });
+    assert!(start.elapsed().as_secs() < 20);
+    assert!(fs::read_to_string(&trace).unwrap().contains("-o BatchMode=yes"));
+}
+
+#[test]
+fn knows_that_a_merge_is_waiting() {
+    let r = Repository::with_commit();
+    assert!(!git::is_merging(&r.root()));
+    r.git(&["checkout", "--quiet", "-b", "other"]);
+    r.commit("b.txt", "b");
+    r.git(&["checkout", "--quiet", "main"]);
+    r.git(&["merge", "--quiet", "--no-ff", "--no-commit", "other"]);
+    assert!(git::is_merging(&r.root()));
+}
+
+#[test]
+fn stages_many_files_at_once() {
+    let r = Repository::new();
+    // More than fits in one command line on Windows.
+    let folder = "a-long-folder-name".repeat(5);
+    fs::create_dir(r.root().join(&folder)).unwrap();
+    for i in 0..500 {
+        r.write(&format!("{folder}/{i}"), "");
+    }
+    git::stage(&r.root(), &r.status().changes).unwrap();
+    assert_eq!(r.status().staged.len(), 500);
+    git::unstage(&r.root(), &r.status().staged).unwrap();
+    assert_eq!((r.status().staged.len(), r.status().changes.len()), (0, 500));
+    // Nothing must not mean everything.
+    git::stage(&r.root(), &[]).unwrap();
+    assert!(r.status().staged.is_empty());
 }
