@@ -5,6 +5,8 @@ use ratatui::backend::TestBackend;
 use std::fs;
 use tfm_core::pack::Encryption;
 
+#[path = "git_tests.rs"]
+mod git;
 #[cfg(unix)]
 #[path = "remote_tests.rs"]
 mod remote;

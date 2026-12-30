@@ -5,6 +5,7 @@ pub mod archive;
 pub mod certificate;
 pub mod config;
 pub mod files;
+pub mod git;
 pub mod highlight;
 pub mod markdown;
 pub mod mask;

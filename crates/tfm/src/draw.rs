@@ -4,6 +4,7 @@
 use crate::app::{App, PanelView, PreviewView, RunningJob};
 use crate::commands::{MOVE_TO_TRASH, key_name};
 use crate::dialog::{Choice, Dialog, InputDialog, Purpose, SecretDialog, Settings, SettingsFocus};
+use crate::draw_git::prompt_line;
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::images::Images;
 use crate::input::TextInput;
@@ -32,9 +33,9 @@ use tfm_core::theme::{TERMINAL, Theme};
 use tfm_core::viewer::Row;
 use unicode_width::UnicodeWidthStr;
 
-const ACCENT: Color = Color::Cyan;
+pub const ACCENT: Color = Color::Cyan;
 const CURSOR: Style = Style::new().fg(Color::Black).bg(Color::Cyan);
-const DIM: Style = Style::new().fg(Color::DarkGray);
+pub const DIM: Style = Style::new().fg(Color::DarkGray);
 
 const RENDERED: &str = "rendered";
 const SOURCE: &str = "source";
@@ -696,11 +697,25 @@ fn draw_text_input(f: &mut Frame, input: &TextInput, area: Rect, style: Style, s
 
 fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
     let path = address::show(app.panel().path());
-    let prompt = format!("{}> ", shorten(&path, area.width as usize / 3));
+    let width = area.width as usize;
+    let mut prompt = Line::default();
+    if let Some(status) = app.git.status() {
+        // At least half of the line is for typing, and the path and the status share the rest.
+        let room = (width / 2).saturating_sub(5);
+        let status_width = prompt_line(status, room).width();
+        let path = shorten(&path, (room - status_width).max(room / 2).min(width / 3));
+        let status = prompt_line(status, room - path.width());
+        prompt.push_span(Span::from(path + " (").style(DIM));
+        prompt.extend(status);
+        prompt.push_span(Span::from(")").style(DIM));
+    } else {
+        prompt.push_span(Span::from(shorten(&path, width / 3)).style(DIM));
+    }
+    prompt.push_span(Span::from("> ").style(DIM));
     let [left, right] =
         Layout::horizontal([Constraint::Length(prompt.width() as u16), Constraint::Min(1)])
             .areas(area);
-    f.render_widget(Span::from(prompt).style(DIM), left);
+    f.render_widget(prompt, left);
     let cursor = match &app.dialog {
         // The dialog's field has the cursor.
         Some(

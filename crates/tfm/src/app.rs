@@ -7,6 +7,7 @@ use crate::dialog::{
     Choice, Dialog, InputDialog, JobId, Purpose, Reply, Settings, SettingsAction, SettingsFocus,
     button,
 };
+use crate::git::Git;
 use crate::images::Images;
 use crate::input::TextInput;
 use crate::palette::{Palette, PaletteAction};
@@ -184,6 +185,7 @@ pub struct App {
     pub check_for_updates: bool,
     pub updates: Updates,
     pub remote: Remote,
+    pub git: Git,
     pub quick_find: Option<String>,
     /// Places on the screen that act like a key when clicked; kept up to date by drawing.
     pub buttons: Vec<(Rect, KeyEvent)>,
@@ -240,6 +242,7 @@ impl App {
             check_for_updates: false,
             updates: Updates::default(),
             remote: Remote::default(),
+            git: Git::default(),
             quick_find: None,
             last_click: None,
             last_press: None,
@@ -303,6 +306,7 @@ impl App {
             }
         }
         self.reload_disk();
+        self.git.refresh();
     }
 
     fn reload_disk(&mut self) {
@@ -337,6 +341,7 @@ impl App {
             self.last_check = Instant::now();
         }
         self.update_preview();
+        self.poll_git();
     }
 
     /// Whether holding Shift would change what the screen shows.
@@ -362,7 +367,7 @@ impl App {
         Duration::from_millis(match preview {
             Some(p) if !p.is_done() => 50,
             Some(_) if self.images.is_waiting() => 20,
-            _ if self.opening.is_some() || self.remote.is_busy() => 50,
+            _ if self.opening.is_some() || self.remote.is_busy() || self.git.is_busy() => 50,
             _ if matches!(self.dialog, Some(Dialog::CheckingUpdates)) => 50,
             _ if !self.jobs.is_empty() => 100,
             _ => 500,
