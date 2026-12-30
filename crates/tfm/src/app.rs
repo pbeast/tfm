@@ -628,6 +628,11 @@ impl App {
             Some(Dialog::Input(d)) => d.input.insert(text),
             Some(Dialog::Palette(p)) => p.insert(text),
             Some(Dialog::Secret(d)) => d.input.insert(text),
+            Some(Dialog::ServerForm(d)) => {
+                if let Some(input) = d.input() {
+                    input.insert(text);
+                }
+            }
             Some(Dialog::Transfer(d)) => {
                 if let Some(input) = d.input() {
                     input.insert(text);
@@ -1140,6 +1145,7 @@ impl App {
             Action::SortMenu => self.sort_menu(),
             Action::Settings => self.open_settings(),
             Action::Places(panel) => self.open_places(panel.unwrap_or(self.active), None),
+            Action::Servers => self.open_servers(self.active, false, None),
             Action::Sort(key) => self.panel_mut().sort_by(key),
             Action::Mask => {
                 let purpose = Purpose::Mask { mode: MaskMode::Select, folders: false };
@@ -1336,7 +1342,7 @@ impl App {
     /// Shows the favorites and volumes, with the focus on a row or else on where the panel is.
     /// Doesn't look at the favorites' folders, because a file server that doesn't respond would
     /// block the menu.
-    fn open_places(&mut self, panel: usize, focus: Option<usize>) {
+    pub fn open_places(&mut self, panel: usize, focus: Option<usize>) {
         let mut problems = Vec::new();
         // Another tfm, or the user, may have changed them.
         let settings = self.config.as_ref().map(|path| {
@@ -1358,12 +1364,13 @@ impl App {
                 .max_by_key(|&i| volumes[i].path.as_os_str().len())
                 .map(|i| favorites.len() + i)
         };
-        let last = (favorites.len() + volumes.len()).saturating_sub(1);
+        let servers = favorites.len() + volumes.len();
         let focus = focus
             .or_else(|| favorites.iter().position(|f| expand_home(&f.path) == here))
+            .or_else(|| address::is_remote(here).then_some(servers))
             .or_else(volume)
             .unwrap_or(0)
-            .min(last);
+            .min(servers);
         self.dialog = Some(Dialog::Places(Places { panel, favorites, volumes, focus, problems }));
     }
 
@@ -1374,6 +1381,7 @@ impl App {
                 self.active = panel;
                 self.open_dir(&path);
             }
+            PlacesAction::Servers => self.open_servers(panel, true, None),
             PlacesAction::Add => {
                 let path = self.panels[panel].panel.path().to_path_buf();
                 let Some(text) = shorten_home(&path) else {
@@ -1484,7 +1492,7 @@ impl App {
     }
 
     /// Changes the configuration file, or returns what to tell the user.
-    fn save(&self, change: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    pub fn save(&self, change: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
         let (place, result) = match &self.config {
             Some(path) => (address::show(path), change(path)),
             None => ("The settings".into(), Err("tfm can't tell where your folder is".into())),
@@ -1578,6 +1586,17 @@ impl App {
                     self.places_action(panel, action);
                 }
             }
+            Dialog::Servers(servers) => {
+                let (panel, from_places) = (servers.panel, servers.from_places);
+                if let Some(action) = servers.key(key) {
+                    self.servers_action(panel, from_places, action);
+                }
+            }
+            Dialog::ServerForm(form) => {
+                if let Some(action) = form.key(key) {
+                    self.form_action(action);
+                }
+            }
             Dialog::Transfer(d) => match d.key(key) {
                 None => {}
                 Some(TransferAction::Cancel) => self.dialog = None,
@@ -1655,6 +1674,7 @@ impl App {
             // For a job's question this means "later": it stays in the background.
             Reply::Close if self.server_asks() => self.stop_trip(),
             Reply::Close => {}
+            Reply::RemoveServer(server) => self.remove_server(&server),
             Reply::TrustServer => self.answer_server(Secret("yes".into()), None),
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),

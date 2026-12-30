@@ -2,9 +2,10 @@
 
 use super::*;
 use crate::remote::Connect;
+use crate::servers::Field;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tfm_core::secrets::{MemoryStore, Vault};
+use tfm_core::secrets::{MemoryStore, SecretKey, SecretStore, Vault};
 use tfm_core::sftp::address;
 use tfm_core::sftp::client::Client;
 use tfm_core::sftp::prompt::Prompt;
@@ -20,8 +21,13 @@ type Questions = Vec<(Prompt, &'static str, &'static str)>;
 /// Connects to a new `sftp-server`, if the questions are answered. A wrong answer is asked again.
 fn asking(questions: Questions) -> Connect {
     Arc::new(move |target, ask, _cancel| {
-        let resolved =
-            Resolved { user: "pavel".into(), host: target.host.clone(), port: 22, strict: false };
+        let resolved = Resolved {
+            user: "pavel".into(),
+            host: target.host.clone(),
+            port: 22,
+            strict: false,
+            keys: Vec::new(),
+        };
         for (prompt, text, right) in &questions {
             loop {
                 let ask_now = Ask {
@@ -546,4 +552,286 @@ fn paths_as_text_begin_with_sftp() {
     t.ctrl('z');
     t.press(KeyCode::Char('+'));
     assert!(fs::read_to_string(config).unwrap().contains(&format!("\"{shown}\"")));
+}
+
+// --- The list of servers ---
+
+const SSH_CONFIG: &str = "Host web\n  HostName web.example.com\n  User deploy\nHost nas\nHost *\n";
+const SERVERS: &str = "# mine\n[[servers]]\nid = \"customer\"\nhost = \"203.0.113.7\"\nport = 2222\nuser = \"ftpuser\"\n";
+
+impl Test {
+    /// Also returns tfm's configuration file and that of ssh.
+    fn with_servers() -> (Test, PathBuf, PathBuf) {
+        let mut t = Test::with_server(client());
+        let (config, ssh) = (t.path("config.toml"), t.path("ssh_config"));
+        fs::write(&config, SERVERS).unwrap();
+        fs::write(&ssh, SSH_CONFIG).unwrap();
+        t.app.configure(Some(config.clone()));
+        t.app.remote.ssh_config = Some(ssh.clone());
+        t.app.remote.resolve = Arc::new(|target, _| {
+            Ok(Resolved {
+                user: target.user.clone().unwrap_or("deploy".into()),
+                host: target.host.clone(),
+                port: target.port.unwrap_or(22),
+                strict: false,
+                keys: vec!["/k".into()],
+            })
+        });
+        (t, config, ssh)
+    }
+
+    fn servers(&mut self) {
+        self.press(KeyCode::F(2));
+        self.press(KeyCode::Char('0'));
+        assert!(matches!(self.app.dialog, Some(Dialog::Servers(_))));
+    }
+
+    fn field(&mut self, field: Field, text: &str) {
+        for _ in 0..12 {
+            let Some(Dialog::ServerForm(form)) = &self.app.dialog else { panic!("no form") };
+            if form.focus == field {
+                self.ctrl('y');
+                return self.text(text);
+            }
+            self.press(KeyCode::Tab);
+        }
+        panic!("no field {field:?}");
+    }
+
+    fn problem(&self) -> String {
+        let Some(Dialog::ServerForm(form)) = &self.app.dialog else { panic!("no form") };
+        form.problem.clone().unwrap_or_default()
+    }
+}
+
+fn password_key(user: &str, host: &str, port: u16) -> SecretKey {
+    SecretKey::Password { user: user.into(), host: host.into(), port }
+}
+
+#[test]
+fn places_lead_to_the_servers() {
+    let (mut t, ..) = Test::with_servers();
+    t.press(KeyCode::F(2));
+    assert!(t.screen(80, 24).contains("0  SFTP servers"));
+    let last = t.places().favorites.len() + t.places().volumes.len();
+    t.focus(last);
+    t.press(KeyCode::Enter);
+    assert!(matches!(t.app.dialog, Some(Dialog::Servers(_))));
+    // Back to where it came from.
+    t.press(KeyCode::Esc);
+    assert_eq!(t.places().focus, last);
+    t.press(KeyCode::Esc);
+    t.app.act(Action::Servers);
+    t.press(KeyCode::Esc);
+    assert!(t.app.dialog.is_none());
+}
+
+#[test]
+fn lists_hosts_and_saved_servers() {
+    let (mut t, ..) = Test::with_servers();
+    t.servers();
+    let screen = t.screen(90, 24);
+    let line =
+        |text: &str| screen.lines().find(|l| l.contains(text)).unwrap_or(&screen).to_string();
+    assert!(screen.find("From ~/.ssh/config") < screen.find("Saved in tfm"), "{screen}");
+    assert!(line("1  web").contains("deploy@web.example.com") && line("1  web").contains('●'));
+    assert!(!line("2  nas").contains('●'), "{screen}");
+    assert!(line("3  customer").contains("ftpuser@203.0.113.7:2222"), "{screen}");
+}
+
+#[test]
+fn edits_a_host_without_touching_ssh_config() {
+    let (mut t, config, ssh) = Test::with_servers();
+    t.servers();
+    t.press(KeyCode::Down);
+    t.press(KeyCode::F(4));
+    assert!(t.screen(90, 24).contains("from ~/.ssh/config"));
+    t.field(Field::Name, "Backup");
+    t.field(Field::Start, "/volume1/photos");
+    t.press(KeyCode::Enter);
+    let text = fs::read_to_string(&config).unwrap();
+    let new = "\n[[servers]]\nhost = \"nas\"\nname = \"Backup\"\nstart = \"/volume1/photos\"\n";
+    assert_eq!(text, format!("{SERVERS}{new}"));
+    assert_eq!(fs::read_to_string(ssh).unwrap(), SSH_CONFIG);
+    assert!(t.screen(90, 24).contains("2  Backup (nas)"));
+    // Without settings, there is nothing to keep.
+    t.ctrl('e');
+    t.field(Field::Name, "");
+    t.field(Field::Start, "");
+    t.press(KeyCode::Enter);
+    assert_eq!(fs::read_to_string(&config).unwrap(), SERVERS);
+}
+
+#[test]
+fn the_start_folder_is_opened() {
+    let (mut t, config, _) = Test::with_servers();
+    let start = t.real("left");
+    config::change_servers(&config, |all| {
+        let start = Some(start.to_str().unwrap().into());
+        all.push(config::Server { host: "web".into(), start, ..Default::default() });
+    })
+    .unwrap();
+    t.app.key(KeyEvent::new(KeyCode::F(2), KeyModifiers::ALT));
+    t.press(KeyCode::Char('0'));
+    t.press(KeyCode::Char('1'));
+    t.settle();
+    assert_eq!((t.app.active, t.app.panel().path()), (1, t.web("left").as_path()));
+    // Without one, it is the home folder, which for a program started here is this folder.
+    config::change_servers(&config, |all| all.retain(|s| s.host != "web")).unwrap();
+    let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+    let here = address::join("web", here.as_os_str().as_encoded_bytes()).unwrap();
+    t.servers();
+    t.press(KeyCode::Char('1'));
+    t.settle();
+    assert_eq!(t.app.panel().path(), here);
+    // From the home folder.
+    config::change_servers(&config, |all| {
+        let start = Some("~/src".into());
+        all.push(config::Server { host: "web".into(), start, ..Default::default() });
+    })
+    .unwrap();
+    t.servers();
+    t.press(KeyCode::Char('1'));
+    t.settle();
+    assert_eq!(t.app.panel().path(), here.join("src"));
+}
+
+#[test]
+fn a_missing_start_folder_is_named() {
+    let (mut t, config, _) = Test::with_servers();
+    config::change_servers(&config, |all| {
+        let start = Some("/no/such".into());
+        all.push(config::Server { host: "web".into(), start, ..Default::default() });
+    })
+    .unwrap();
+    t.servers();
+    t.press(KeyCode::Char('1'));
+    t.settle();
+    let screen = t.screen(90, 24);
+    assert!(screen.contains("sftp://web/no/such"), "{screen}");
+}
+
+#[test]
+fn wrong_fields_are_reported() {
+    let (mut t, config, _) = Test::with_servers();
+    t.servers();
+    t.press(KeyCode::Char('+'));
+    t.press(KeyCode::Enter);
+    assert!(t.problem().contains("host"));
+    t.field(Field::Host, "example.com");
+    for (field, wrong, right) in [
+        (Field::Host, "-oProxyCommand=x", "example.com"),
+        (Field::Host, "a b", "example.com"),
+        (Field::Port, "0", ""),
+        (Field::Port, "70000", ""),
+        (Field::Port, "ssh", "22"),
+        (Field::Start, "www", "/www"),
+        (Field::Key, "/no/such/key", ""),
+    ] {
+        t.field(field, wrong);
+        t.press(KeyCode::Enter);
+        assert!(!t.problem().is_empty(), "{wrong}");
+        t.field(field, right);
+        assert!(t.problem().is_empty());
+    }
+    assert_eq!(fs::read_to_string(&config).unwrap(), SERVERS);
+    t.press(KeyCode::Enter);
+    assert!(matches!(t.app.dialog, Some(Dialog::Servers(_))));
+}
+
+#[test]
+fn removing_a_server_removes_its_secrets() {
+    let (mut t, config, _) = Test::with_servers();
+    let store = Arc::new(MemoryStore::default());
+    t.app.remote.vault = Vault::new(store.clone());
+    let secret = Secret("x".into());
+    store.set(&password_key("ftpuser", "203.0.113.7", 2222), &secret).unwrap();
+    store.set(&password_key("other", "203.0.113.7", 2222), &secret).unwrap();
+    store.set(&SecretKey::Passphrase { key: "/k".into() }, &secret).unwrap();
+    t.servers();
+    t.press(KeyCode::Up);
+    t.press(KeyCode::F(8));
+    assert!(t.screen(90, 24).contains("Remove customer and its saved password?"));
+    // Enter alone removes nothing.
+    t.press(KeyCode::Enter);
+    assert_eq!(config::load(&config).unwrap().servers.len(), 1);
+    t.servers();
+    t.press(KeyCode::Up);
+    t.ctrl('d');
+    t.press(KeyCode::Char('r'));
+    t.settle();
+    assert!(config::load(&config).unwrap().servers.is_empty());
+    assert_eq!(store.len(), 1);
+    assert!(store.get(&password_key("other", "203.0.113.7", 2222)).unwrap().is_some());
+}
+
+#[test]
+fn forgetting_and_changing_the_user_delete_the_password() {
+    let (mut t, ..) = Test::with_servers();
+    let store = Arc::new(MemoryStore::default());
+    t.app.remote.vault = Vault::new(store.clone());
+    let secret = Secret("x".into());
+    store.set(&password_key("deploy", "web", 22), &secret).unwrap();
+    store.set(&password_key("ftpuser", "203.0.113.7", 2222), &secret).unwrap();
+    t.servers();
+    t.press(KeyCode::F(4));
+    while !matches!(&t.app.dialog, Some(Dialog::ServerForm(f)) if f.focus == Field::Forget) {
+        t.press(KeyCode::Tab);
+    }
+    t.press(KeyCode::Char(' '));
+    assert_eq!(store.len(), 2);
+    t.press(KeyCode::Tab);
+    t.press(KeyCode::Enter);
+    t.settle();
+    assert_eq!(store.len(), 1);
+    t.press(KeyCode::Up);
+    t.press(KeyCode::F(4));
+    t.field(Field::User, "me");
+    t.press(KeyCode::Enter);
+    t.settle();
+    assert_eq!(store.len(), 0);
+}
+
+#[test]
+fn a_new_server_connects() {
+    let (mut t, config, _) = Test::with_servers();
+    let seen = Arc::new(Mutex::new(None));
+    let target = seen.clone();
+    t.app.remote.connect = Arc::new(move |to, _, _| {
+        *target.lock().unwrap() = Some(to.clone());
+        Ok(connection("example.com", client()))
+    });
+    t.servers();
+    t.press(KeyCode::Char('+'));
+    t.field(Field::Name, "My server");
+    t.field(Field::Host, "example.com");
+    t.field(Field::Port, "2022");
+    t.field(Field::User, "me");
+    let start = t.real("left");
+    t.field(Field::Start, start.to_str().unwrap());
+    t.screen(90, 24);
+    t.click_text("Connect");
+    t.settle();
+    assert_eq!(
+        t.app.panel().path(),
+        address::join("my-server", start.as_os_str().as_encoded_bytes()).unwrap()
+    );
+    let seen = seen.lock().unwrap().clone().unwrap();
+    assert_eq!((&*seen.name, &*seen.host, seen.port), ("my-server", "example.com", Some(2022)));
+    assert_eq!(seen.user.as_deref(), Some("me"));
+    assert_eq!(config::load(&config).unwrap().servers[1].id.as_deref(), Some("my-server"));
+}
+
+#[test]
+fn disconnecting_keeps_the_panel() {
+    let (mut t, ..) = Test::with_servers();
+    t.go(&t.web("left"));
+    t.servers();
+    // It starts on the panel's server.
+    t.press(KeyCode::Char('-'));
+    assert!(!t.screen(90, 24).contains('●'));
+    t.press(KeyCode::Esc);
+    t.press(KeyCode::Esc);
+    assert_eq!(t.names(), ["..", "sub", "one.txt", "two.rs"]);
+    assert!(t.screen(300, 12).contains("(disconnected)"));
 }

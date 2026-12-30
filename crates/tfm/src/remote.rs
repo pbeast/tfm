@@ -4,6 +4,7 @@
 use crate::app::{App, expand_home, normalize};
 use crate::dialog::{Choice, Dialog, JobId, Reply, SecretDialog, button};
 use crate::input::TextInput;
+use crate::servers::{self, FormAction, ServerForm, Servers, ServersAction};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,17 +12,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
-use tfm_core::config;
+use tfm_core::config::{self, Config, Server};
 use tfm_core::files::{Files, Listing};
 use tfm_core::ops::{Answer, Question, Secret};
 use tfm_core::panel::display;
-use tfm_core::secrets::{Answers, SystemStore, Vault};
+use tfm_core::secrets::{Answers, SecretKey, SystemStore, Vault};
 use tfm_core::sftp::prompt::Prompt;
-use tfm_core::sftp::ssh::{self, Ask, Programs, Target};
-use tfm_core::sftp::{Connection, address, disconnected_server};
+use tfm_core::sftp::ssh::{self, Ask, Programs, Resolved, Target};
+use tfm_core::sftp::{Connection, address, disconnected_server, hosts};
 
 /// How often a folder on a server is read again. No server tells about changes.
 const REFRESH: Duration = Duration::from_secs(10);
+
+/// Asks ssh what its configuration says about a server. Tests replace it.
+pub type Resolve = Arc<dyn Fn(&Target, &AtomicBool) -> io::Result<Resolved> + Send + Sync>;
 
 type AskUser<'a> = dyn FnMut(Ask) -> Option<Secret> + 'a;
 /// Connects to a server. Tests replace it.
@@ -32,6 +36,11 @@ pub type Connect =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AfterConnecting {
     Open(PathBuf),
+    /// Show the start folder of the server with this name, or else the user's folder there.
+    Start {
+        server: String,
+        folder: Option<String>,
+    },
     /// Tell a job to try again.
     Retry(JobId),
 }
@@ -76,6 +85,11 @@ struct Reading {
 pub struct Remote {
     pub connect: Connect,
     pub vault: Vault,
+    pub resolve: Resolve,
+    /// Where the names of the user's servers are.
+    pub ssh_config: Option<PathBuf>,
+    /// Secrets that are being deleted.
+    forgetting: Vec<Receiver<Result<(), String>>>,
     trip: Option<Trip>,
     readings: [Option<Reading>; 2],
     /// A new folder, to move to once the active panel shows it.
@@ -87,7 +101,11 @@ pub struct Remote {
 impl Default for Remote {
     fn default() -> Remote {
         let programs = Programs::default();
+        let same = programs.clone();
         Remote {
+            resolve: Arc::new(move |target, cancel| ssh::resolve(&same, target, cancel)),
+            ssh_config: hosts::default_path(),
+            forgetting: Vec::new(),
             connect: Arc::new(move |target, ask, cancel| {
                 ssh::connect(&programs, target, ask, cancel)
             }),
@@ -103,7 +121,9 @@ impl Default for Remote {
 impl Remote {
     /// Whether something is on its way.
     pub fn is_busy(&self) -> bool {
-        self.trip.is_some() || self.readings.iter().any(Option::is_some)
+        self.trip.is_some()
+            || !self.forgetting.is_empty()
+            || self.readings.iter().any(Option::is_some)
     }
 
     /// The server that the user is waiting for.
@@ -136,16 +156,49 @@ impl Traveller {
         if !was_connected {
             self.sign_in(unsaved)?;
         }
-        let AfterConnecting::Open(path) = &self.then else { return Ok(None) };
-        let listing = match self.files.list(path) {
+        match self.look() {
             // The connection was dead, but nothing had noticed.
             Err(e) if was_connected && disconnected_server(&e).is_some() => {
                 self.sign_in(unsaved)?;
-                self.files.list(path)
+                self.look()
             }
             result => result,
+        }
+    }
+
+    fn look(&self) -> io::Result<Option<(PathBuf, Listing)>> {
+        let path = match &self.then {
+            AfterConnecting::Retry(_) => return Ok(None),
+            AfterConnecting::Open(path) => path.clone(),
+            AfterConnecting::Start { server, folder } => {
+                let folder = folder.as_deref().unwrap_or("~");
+                let mut there = Vec::new();
+                let below = match folder.strip_prefix('~') {
+                    Some(rest) => {
+                        there = self.files.remotes().home(server)?;
+                        rest
+                    }
+                    None => folder,
+                };
+                there.push(b'/');
+                there.extend(below.as_bytes());
+                let path = address::join(server, &there).ok_or_else(|| {
+                    io::Error::other("The start folder's name isn't possible on this computer.")
+                })?;
+                address::normalize(&path)
+            }
         };
-        Ok(Some((path.clone(), listing?)))
+        match self.files.list(&path) {
+            Ok(listing) => Ok(Some((path, listing))),
+            // Nobody typed this path just now, so say which one it is.
+            Err(e)
+                if matches!(self.then, AfterConnecting::Start { .. })
+                    && disconnected_server(&e).is_none() =>
+            {
+                Err(io::Error::other(format!("{}: {e}", address::show(&path))))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn sign_in(&self, unsaved: &mut Option<String>) -> io::Result<()> {
@@ -169,6 +222,16 @@ impl Traveller {
         self.files.remotes().insert(&self.target.name, connection);
         *unsaved = answers.signed_in().err();
         Ok(())
+    }
+}
+
+fn target(server: &Server) -> Target {
+    Target {
+        name: server.address().into(),
+        host: server.host.clone(),
+        user: server.user.clone(),
+        port: server.port,
+        key: server.key.as_ref().map(|k| expand_home(k)),
     }
 }
 
@@ -234,14 +297,7 @@ impl App {
     fn target(&self, server: &str) -> Target {
         let saved = self.config.as_ref().and_then(|path| config::load(path).ok());
         let found = saved.and_then(|c| c.servers.into_iter().find(|s| s.address() == server));
-        let found = found.unwrap_or(config::Server { host: server.into(), ..Default::default() });
-        Target {
-            name: server.into(),
-            host: found.host,
-            user: found.user,
-            port: found.port,
-            key: found.key.map(|k| expand_home(&k)),
-        }
+        target(&found.unwrap_or(Server { host: server.into(), ..Server::default() }))
     }
 
     pub fn connect_then(&mut self, server: &str, then: AfterConnecting) {
@@ -322,6 +378,17 @@ impl App {
 
     pub fn poll_remote(&mut self) {
         self.poll_trip();
+        let mut problems = Vec::new();
+        self.remote.forgetting.retain(|result| match result.try_recv() {
+            Ok(result) => {
+                problems.extend(result.err());
+                false
+            }
+            Err(e) => e == TryRecvError::Empty,
+        });
+        if let Some(e) = problems.pop() {
+            self.notice = Some(format!("The saved password couldn't be removed: {e}"));
+        }
         for panel in 0..2 {
             self.poll_reading(panel);
             let path = self.panels[panel].panel.path();
@@ -364,6 +431,179 @@ impl App {
         {
             self.move_to_new(&path);
         }
+    }
+
+    // --- The list of servers ---
+
+    fn ssh_hosts(&self) -> Vec<hosts::Host> {
+        self.remote.ssh_config.as_deref().map(hosts::read).unwrap_or_default()
+    }
+
+    /// Shows the servers, with the focus on the one with this name, or else on the panel's.
+    pub fn open_servers(&mut self, panel: usize, from_places: bool, focus: Option<&str>) {
+        let mut problems = Vec::new();
+        let settings = self.config.as_ref().map(|path| {
+            config::load(path).unwrap_or_else(|e| {
+                problems.push(format!("Settings not used: {}", display(e.as_ref())));
+                Config::default()
+            })
+        });
+        let saved = settings.unwrap_or_default().servers;
+        let connected = |name: &str| self.files.remotes().is_connected(name);
+        let rows = servers::rows(self.ssh_hosts(), saved, connected);
+        let here = address::split(self.panels[panel].panel.path()).map(|(server, _)| server);
+        let focus = focus.or(here.as_deref());
+        let focus = rows.iter().position(|r| Some(r.server.address()) == focus).unwrap_or(0);
+        self.dialog = Some(Dialog::Servers(Servers { panel, rows, focus, from_places, problems }));
+    }
+
+    pub fn servers_action(&mut self, panel: usize, from_places: bool, action: ServersAction) {
+        match action {
+            ServersAction::Close if from_places => {
+                self.open_places(panel, Some(usize::MAX));
+            }
+            ServersAction::Close => self.dialog = None,
+            ServersAction::Open(server) => self.open_server(panel, &server),
+            ServersAction::New => {
+                let form = ServerForm::new(panel, from_places, None, false);
+                self.dialog = Some(Dialog::ServerForm(Box::new(form)));
+            }
+            ServersAction::Edit { server, from_ssh_config } => {
+                let form = ServerForm::new(panel, from_places, Some(server), from_ssh_config);
+                self.dialog = Some(Dialog::ServerForm(Box::new(form)));
+            }
+            ServersAction::Remove { server, from_ssh_config } => {
+                let name = display(server.title().as_ref());
+                let (text, label) = if from_ssh_config {
+                    let text = format!(
+                        "Forget tfm's settings and saved password for {name}? \
+                         It stays in ~/.ssh/config."
+                    );
+                    (text, "Forget")
+                } else {
+                    (format!("Remove {name} and its saved password?"), "Remove")
+                };
+                self.dialog = Some(Dialog::Choice(Choice {
+                    title: format!("{label} server"),
+                    lines: vec![text],
+                    buttons: vec![
+                        button(
+                            label,
+                            if from_ssh_config { 'f' } else { 'r' },
+                            Reply::RemoveServer(Box::new(server)),
+                        ),
+                        button("Cancel", 'c', Reply::Close),
+                    ],
+                    focus: 1,
+                    vertical: false,
+                    danger: true,
+                }));
+            }
+            ServersAction::Disconnect(name) => {
+                self.files.remotes().disconnect(&name);
+                self.open_servers(panel, from_places, Some(&name));
+            }
+        }
+    }
+
+    fn open_server(&mut self, panel: usize, server: &Server) {
+        self.active = panel;
+        let name = server.address().to_string();
+        let folder = server.start.clone();
+        self.connect_then(&name, AfterConnecting::Start { server: name.clone(), folder });
+    }
+
+    pub fn remove_server(&mut self, server: &Server) {
+        let change = |all: &mut Vec<Server>| all.retain(|s| s.address() != server.address());
+        if let Err(e) = self.save(|path| config::change_servers(path, change)) {
+            return self.message("Error", e);
+        }
+        if server.id.is_some() {
+            // Its name means nothing any more.
+            self.files.remotes().disconnect(server.address());
+        }
+        self.forget(server, true);
+    }
+
+    /// Deletes the saved password for a server, and the passphrases of its keys.
+    fn forget(&mut self, server: &Server, passphrases: bool) {
+        let (sender, result) = mpsc::channel();
+        let (resolve, vault) = (self.remote.resolve.clone(), self.remote.vault.clone());
+        let target = target(server);
+        thread::spawn(move || {
+            // Only ssh knows the user and the address that the password is saved for.
+            let never = AtomicBool::new(false);
+            let result = resolve(&target, &never).map_err(|e| e.to_string()).and_then(|resolved| {
+                let mut result = vault.forget(&SecretKey::password(&resolved));
+                if passphrases {
+                    for key in &resolved.keys {
+                        let key = SecretKey::Passphrase { key: expand_home(key) };
+                        result = result.and(vault.forget(&key));
+                    }
+                }
+                result
+            });
+            let _ = sender.send(result);
+        });
+        self.remote.forgetting.push(result);
+    }
+
+    pub fn form_action(&mut self, action: FormAction) {
+        let Some(Dialog::ServerForm(form)) = &self.dialog else { return };
+        let (panel, from_places) = (form.panel, form.from_places);
+        let (from_ssh_config, forget) = (form.from_ssh_config, form.forget);
+        let before = form.before.clone();
+        let old = before.as_ref().map(|s| s.address().to_string());
+        let FormAction::Save { mut server, connect } = action else {
+            return self.open_servers(panel, from_places, old.as_deref());
+        };
+        if !from_ssh_config && server.id.is_none() {
+            // An edited server keeps its name in paths, also if it gets another host.
+            server.id = Some(old.clone().unwrap_or_else(|| self.free_id(server.title())));
+        }
+        let empty = Server { host: server.host.clone(), ..Server::default() };
+        let keep = server != empty;
+        let change = |all: &mut Vec<Server>| {
+            let there = all.iter().position(|s| Some(s.address()) == old.as_deref());
+            match there {
+                Some(i) if keep => all[i] = server.clone(),
+                Some(i) => drop(all.remove(i)),
+                None if keep => all.push(server.clone()),
+                None => {}
+            }
+        };
+        if let Err(e) = self.save(|path| config::change_servers(path, change)) {
+            // It stays open, so that nothing has to be typed again.
+            if let Some(Dialog::ServerForm(form)) = &mut self.dialog {
+                form.problem = Some(display(e.as_ref()));
+            }
+            return;
+        }
+        if let Some(before) = &before {
+            let account = |s: &Server| (s.user.clone(), s.host.clone(), s.port);
+            let moved = account(before) != account(&server);
+            if forget || moved {
+                self.forget(before, forget);
+            }
+            let connected = self.files.remotes().is_connected(server.address());
+            if connected && (moved || before.key != server.key) {
+                let text = "The changes take effect the next time tfm connects to this server";
+                self.notice = Some(text.into());
+            }
+        }
+        if connect {
+            self.open_server(panel, &server);
+        } else {
+            self.open_servers(panel, from_places, Some(server.address()));
+        }
+    }
+
+    /// A name for the paths of a new server.
+    fn free_id(&self, title: &str) -> String {
+        let saved = self.config.as_ref().and_then(|path| config::load(path).ok());
+        let mut taken: Vec<String> = self.ssh_hosts().into_iter().map(|h| h.name).collect();
+        taken.extend(saved.unwrap_or_default().servers.iter().map(|s| s.address().into()));
+        config::new_id(title, &taken.iter().map(|t| &**t).collect::<Vec<_>>())
     }
 
     fn poll_trip(&mut self) {
@@ -415,9 +655,12 @@ impl App {
                 self.show_job(id);
             }
             // The user gave up.
-            (AfterConnecting::Open(_), Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
+            (_, Err(e)) if e.kind() == io::ErrorKind::Interrupted => {}
             (AfterConnecting::Open(path), Err(e)) => self.error(&path, &e),
-            (AfterConnecting::Open(_), Ok(None)) => {}
+            (AfterConnecting::Start { server, .. }, Err(e)) => {
+                self.message("Error", format!("{}\n{e}", display(server.as_ref())));
+            }
+            (_, Ok(None)) => {}
         }
     }
 }

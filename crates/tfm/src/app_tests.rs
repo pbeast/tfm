@@ -133,6 +133,8 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Palette(_) => "palette".into(),
                 Dialog::Settings(_) => "settings".into(),
                 Dialog::Places(_) => "places".into(),
+                Dialog::Servers(_) => "servers".into(),
+                Dialog::ServerForm(_) => "server".into(),
             });
             let viewer = t.app.viewer.is_some();
             assert!(effect.is_some() || dialog.is_some() || viewer, "F{n} does nothing");

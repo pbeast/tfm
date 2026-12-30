@@ -52,6 +52,8 @@ pub struct Resolved {
     pub port: u16,
     /// Whether the user's configuration refuses unknown servers without asking.
     pub strict: bool,
+    /// The key files that ssh may use.
+    pub keys: Vec<String>,
 }
 
 /// A question of ssh for the user.
@@ -175,7 +177,8 @@ impl Messages {
     }
 }
 
-fn resolve(programs: &Programs, target: &Target, cancel: &AtomicBool) -> io::Result<Resolved> {
+/// What the user's ssh configuration makes of a server. Doesn't connect.
+pub fn resolve(programs: &Programs, target: &Target, cancel: &AtomicBool) -> io::Result<Resolved> {
     let mut command = Command::new(&programs.ssh);
     command.arg("-G").args(options(target, true)).args(["--", &target.host]);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -215,6 +218,11 @@ fn parse_resolved(text: &str) -> Option<Resolved> {
         host: value("hostname")?.into(),
         port: value("port")?.parse().ok()?,
         strict: matches!(value("stricthostkeychecking"), Some("yes" | "true")),
+        keys: text
+            .lines()
+            .filter_map(|l| l.strip_prefix("identityfile "))
+            .map(Into::into)
+            .collect(),
     })
 }
 
@@ -363,10 +371,15 @@ mod tests {
 
     #[test]
     fn reads_what_ssh_would_do() {
-        let text = "host x\nuser a b\nhostname Web.example\nport 22\nstricthostkeychecking true\n";
+        let text = "host x\nuser a b\nhostname Web.example\nport 22\nidentityfile ~/a b\nstricthostkeychecking true\n";
         let resolved = parse_resolved(text).unwrap();
-        let expected =
-            Resolved { user: "a b".into(), host: "Web.example".into(), port: 22, strict: true };
+        let expected = Resolved {
+            user: "a b".into(),
+            host: "Web.example".into(),
+            port: 22,
+            strict: true,
+            keys: vec!["~/a b".into()],
+        };
         assert_eq!(resolved, expected);
         assert!(!parse_resolved("user a\nhostname b\nport 1\n").unwrap().strict);
         assert!(parse_resolved("user a\n").is_none());

@@ -70,6 +70,13 @@ impl Remotes {
         self.get(name).is_ok()
     }
 
+    /// The folder of a server where the user's files are.
+    pub fn home(&self, name: &str) -> io::Result<Vec<u8>> {
+        let connection = self.get(name)?;
+        let home = connection.client.real_path(b".");
+        home.map_err(|e| if connection.client.is_closed() { lost(name) } else { e })
+    }
+
     pub fn disconnect(&self, name: &str) {
         let _old = self.with(|all| all.remove(name));
     }

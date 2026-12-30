@@ -116,6 +116,12 @@ pub fn client_through(
 
 /// A connection to a server that calls itself `host`.
 pub fn connection(host: &str, client: Client) -> Connection {
-    let resolved = Resolved { user: "pavel".into(), host: host.into(), port: 22, strict: false };
+    let resolved = Resolved {
+        user: "pavel".into(),
+        host: host.into(),
+        port: 22,
+        strict: false,
+        keys: Vec::new(),
+    };
     Connection::from_client(client, resolved)
 }

@@ -12,6 +12,7 @@ mod paint;
 mod palette;
 mod places;
 mod remote;
+mod servers;
 mod transfer;
 
 use app::{App, Effect};

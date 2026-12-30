@@ -223,8 +223,13 @@ mod tests {
     use super::*;
 
     fn ask(prompt: Prompt, text: &str) -> Ask {
-        let resolved =
-            Resolved { user: "deploy".into(), host: "Web".into(), port: 22, strict: false };
+        let resolved = Resolved {
+            user: "deploy".into(),
+            host: "Web".into(),
+            port: 22,
+            strict: false,
+            keys: Vec::new(),
+        };
         Ask { text: text.into(), prompt, resolved }
     }
 

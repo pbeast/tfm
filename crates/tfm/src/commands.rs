@@ -28,6 +28,8 @@ pub enum Action {
     Properties,
     /// Choose a favorite folder or a volume for a panel, or for the active one.
     Places(Option<usize>),
+    /// Choose or edit an SFTP server.
+    Servers,
     Preview,
     /// Source or rendered view of Markdown.
     Rendered,
@@ -99,6 +101,7 @@ pub static COMMANDS: &[UserCommand] = &[
     command("Settings", Action::Settings, shift_f(9), None),
     command("Places for the left panel", Action::Places(Some(0)), alt(KeyCode::F(1)), None),
     command("Places for the right panel", Action::Places(Some(1)), alt(KeyCode::F(2)), None),
+    command("SFTP servers", Action::Servers, None, None),
     command("Sort by name", Action::Sort(SortKey::Name), ctrl_f(3), None),
     command("Sort by extension", Action::Sort(SortKey::Extension), ctrl_f(4), None),
     command("Sort by time modified", Action::Sort(SortKey::Modified), ctrl_f(5), None),

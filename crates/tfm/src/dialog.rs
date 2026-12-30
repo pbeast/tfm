@@ -3,10 +3,11 @@
 use crate::input::TextInput;
 use crate::palette::Palette;
 use crate::places::Places;
+use crate::servers::{ServerForm, Servers};
 use crate::transfer::TransferDialog;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
-use tfm_core::config::Favorite;
+use tfm_core::config::{Favorite, Server};
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::{Answer, OpKind};
 use tfm_core::panel::SortKey;
@@ -30,6 +31,8 @@ pub enum Dialog {
     Palette(Palette),
     Settings(Settings),
     Places(Places),
+    Servers(Servers),
+    ServerForm(Box<ServerForm>),
 }
 
 pub struct Settings {
@@ -168,6 +171,8 @@ pub enum Reply {
     Sort(SortKey),
     /// Connect to a server with an unknown key.
     TrustServer,
+    /// Remove tfm's settings and secrets for a server.
+    RemoveServer(Box<Server>),
     Quit,
 }
 
