@@ -1,6 +1,6 @@
-# tfm
+# TFM
 
-**A two-panel file manager for your terminal, in the spirit of FAR and Norton Commander.**
+**An old-school file manager in the modern terminal**
 
 <p>
   <a href="https://github.com/pbeast/tfm/releases"><img src="https://img.shields.io/github/v/release/pbeast/tfm?color=7dcfff&label=release" alt="Latest release"></a>
@@ -9,10 +9,33 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-28c840" alt="MIT licence"></a>
 </p>
 
-![tfm with two panels: three files selected in a project folder on the left, a backup folder on the right](docs/images/panels.svg)
+![TFM with two panels: three files selected in a project folder on the left, a backup folder on the right](docs/images/panels.svg)
 
-See two folders side by side, and copy, move, view and pack files between them without leaving the keyboard or the
-command line.
+TFM shows two folders next to each other. Select files in one, press a key, and they are copied or moved to the other.
+You see what you have and where it goes, with no long paths to type. The command line stays at the bottom of the screen,
+so you can still run any command.
+
+If you have used Norton Commander, FAR or Midnight Commander, you already know how it works. If not, trust me, you will
+figure it out in a second :-)
+
+## Why use it
+
+- **Copy and move without typing paths.** The other panel is the destination. Select ten files, press F5, and check the
+  destination before you start.
+- **Don't lose files by mistake.** Before replacing a file, TFM asks. If a copy is interrupted, the file that was already
+  there stays intact. On macOS, deleted files go to the Trash.
+- **See what's in a file without opening it.** Press Ctrl+Q, and the other panel shows the file under the cursor: text,
+  code in colour, formatted Markdown or a picture. For a folder, it shows the total size.
+- **Use ZIP files like folders.** Press Enter on one to look inside, and copy files in or out. You can also create ZIP
+  files, with a password if you like.
+- **Work with files on a server.** Open an SFTP server in one panel and copy between it and your computer. Your existing
+  ssh settings and keys work.
+- **Keep working during a long copy.** Press Enter to hide the progress window, and go on using TFM while the copy runs.
+  Ctrl+B brings it back.
+
+You can also save favorite folders, use the mouse, and choose from 18 colour themes.
+
+![TFM showing a rendered Markdown file in the other panel](docs/images/preview.svg)
 
 ## Install
 
@@ -22,7 +45,7 @@ command line.
 brew install pbeast/tap/tfm
 ```
 
-**Windows**, with [Scoop](https://scoop.sh). Support is early: there is no Recycle Bin yet, so tfm can only delete
+**Windows**, with [Scoop](https://scoop.sh). Support is early: there is no Recycle Bin yet, so TFM can only delete
 permanently there.
 
 ```sh
@@ -34,26 +57,13 @@ Or build it with [Rust](https://rustup.rs): `cargo install --git https://github.
 
 Then start it with `tfm`, or with the folders to show: `tfm ~/Downloads ~/Documents`
 
-## What it does
+## Keys
 
-- **Works in the background.** Copies and moves show their progress and can be cancelled, while you carry on.
-- **Is careful with your files.** Nothing is overwritten or permanently deleted without asking, and an interrupted copy
-  leaves the existing file as it was. On macOS, F8 moves to the Trash, and copies keep tags, dates and permissions.
-- **Previews in the other panel.** Rendered Markdown, code with colours, pictures, certificates and folder sizes.
-- **Opens ZIP files like folders.** Look inside, copy in and out, rename and delete, and create new ones, with a password
-  if you like.
-- **Opens SFTP servers in a panel.** Copy, move and view files there, with your own ssh configuration and keys.
-- **Keeps the command line at hand.** Just type: commands run in the folder of the active panel.
-- **Remembers your places.** Favorite folders and volumes are one key away.
-- **Looks the way you want.** It uses your terminal's colours, or one of 18 themes, from Catppuccin to Norton Commander.
-- **Has a mouse mode too.** Click, double click, scroll, and drag to select.
+You don't have to remember them: **F1** (or Ctrl+P) finds any command by name, and **Ctrl+G** lists all keys. If your
+keyboard has no easy F-keys, use the ones in the second column.
 
-![tfm showing a rendered Markdown file in the other panel](docs/images/preview.svg)
-
-## The keys to start with
-
-| Key | Or | What it does |
-|-----|----|--------------|
+| Main key | Or | What it does |
+|----------|----|--------------|
 | Tab | | Go to the other panel |
 | Enter | | Open the folder, file or ZIP file |
 | Space | Ctrl+T | Select |
@@ -72,21 +82,32 @@ Then start it with `tfm`, or with the folders to show: `tfm ~/Downloads ~/Docume
 
 ## Good to know
 
-- **Folders that can't be read on macOS**, such as Desktop, Documents or the Trash: give your terminal app Full Disk
-  Access in System Settings > Privacy & Security.
-- **Pictures** need a terminal that can show them, such as Ghostty, iTerm2, kitty or WezTerm.
-- **To create a ZIP file**, copy (F5) or move (F6) and turn on "Create a ZIP file" with Ctrl+T. A password encrypts the
-  files with AES-256, which some apps can't open. Ctrl+E switches to Legacy, which almost every app opens, but which is
-  easy to crack. File names stay visible either way.
-- **ZIP files don't keep Finder tags** and other extended attributes, so moving files into one loses them. Deleting
-  inside a ZIP file is permanent.
-- **SFTP servers:** press F2 and then `0` for the list. It has the hosts of `~/.ssh/config`, which tfm never changes, and
-  those you add. Or type `cd sftp://name/folder`. tfm uses the `ssh` of your system; on Windows, you may have to
-  [install it first](docs/windows-sftp.md).
-- **On a server, deleting is permanent.** Editing files and running commands don't work there yet.
-- **Passwords** of servers are saved only if you ask for it, in the Keychain or Windows Credential Manager. After an
-  update of tfm, macOS may ask again for access to them: choose Always Allow.
+### macOS
+
+- **If TFM can't read a folder**, such as Desktop, Documents or the Trash, give your terminal app Full Disk Access in
+  System Settings > Privacy & Security.
+
+### ZIP files
+
+- **To create one**, copy (F5) or move (F6) and turn on "Create a ZIP file" with Ctrl+T.
+- **A password** encrypts the files with AES-256, which some apps can't open. Ctrl+E switches to Legacy, which almost
+  every app opens, but which is easy to crack. File names stay visible either way.
+- **Finder tags** and other extended attributes aren't kept, so moving files into a ZIP file loses them.
+- **Deleting inside a ZIP file is permanent.**
+
+### Servers (SFTP)
+
+- **To connect**, press F2 and then `0` for the list of servers. It has the hosts of `~/.ssh/config`, which TFM never
+  changes, and those you add. Or type `cd sftp://name/folder`.
+- **TFM uses the `ssh` of your system.** On Windows, you may have to [install it first](docs/windows-sftp.md).
+- **Deleting on a server is permanent.** Editing files and running commands don't work there yet.
+- **Passwords** are saved only if you ask for it, in the Keychain or Windows Credential Manager. After an update of TFM,
+  macOS may ask again for access to them: choose Always Allow.
+
+### Settings and pictures
+
 - **Settings** are in `~/.config/tfm/config.toml`, or `%APPDATA%\tfm\config.toml` on Windows.
+- **Pictures** need a terminal that can show them, such as Ghostty, iTerm2, kitty or WezTerm.
 
 ## Licence
 
