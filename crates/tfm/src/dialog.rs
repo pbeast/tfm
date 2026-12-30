@@ -1,6 +1,7 @@
 //! Dialog state. Drawing is in `draw`, and what the choices do is in `app`.
 
 use crate::input::TextInput;
+use crate::palette::Palette;
 use crate::places::Places;
 use crate::transfer::TransferDialog;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -23,6 +24,7 @@ pub enum Dialog {
     Help {
         scroll: u16,
     },
+    Palette(Palette),
     Settings(Settings),
     Places(Places),
 }

@@ -87,7 +87,7 @@ fn typing_goes_to_the_command_line() {
         _ => panic!("not run"),
     }
     assert!(t.app.command.is_empty());
-    t.ctrl('p');
+    t.app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     assert_eq!(t.app.command.text(), "ls -l *+");
     t.press(KeyCode::Esc);
     assert!(t.app.command.is_empty());
@@ -98,7 +98,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
     let plain = KeyModifiers::NONE;
     let shift = KeyModifiers::SHIFT;
     let keys = [
-        (1, plain, 'g'),
+        (1, plain, 'p'),
         (2, plain, 'z'),
         (3, plain, 'v'),
         (4, plain, 'e'),
@@ -124,6 +124,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Help { .. } => "help".into(),
                 Dialog::Progress(_) => "progress".into(),
                 Dialog::Opening => "opening".into(),
+                Dialog::Palette(_) => "palette".into(),
                 Dialog::Settings(_) => "settings".into(),
                 Dialog::Places(_) => "places".into(),
             });
@@ -1300,8 +1301,7 @@ fn a_theme_colours_the_whole_screen() {
         assert!(all.content.iter().all(|c| rgb(c.fg) && rgb(c.bg)), "{key:?}");
         // The terminal's cursor may not be visible on the theme's background.
         let cursors = all.content.iter().filter(|c| c.modifier.contains(Modifier::REVERSED));
-        // The help covers the command line on this screen.
-        assert_eq!(cursors.count(), usize::from(key != Some(1)), "{key:?}");
+        assert_eq!(cursors.count(), 1, "{key:?}");
     }
 }
 
@@ -2055,4 +2055,85 @@ fn two_dots_after_a_zip_lead_to_its_folder() {
     t.press(KeyCode::Enter);
     t.finish_jobs();
     assert!(t.path("left/made").is_dir());
+}
+
+#[test]
+fn the_palette_finds_and_runs_a_command() {
+    let mut t = Test::new();
+    assert!(t.screen(80, 20).contains("F1Palette"));
+    t.press(KeyCode::F(1));
+    let screen = t.screen(100, 50);
+    let row = |name: &str| -> Vec<String> {
+        let line = screen.lines().find(|l| l.contains(name)).expect(name);
+        let line = &line[line.find(name).unwrap() + name.len()..];
+        line.split('│').next().unwrap().split_whitespace().map(String::from).collect()
+    };
+    assert_eq!(row(" Copy "), ["F5", "Ctrl-C"]);
+    assert_eq!(row("Move/Rename"), ["F6", "Ctrl-X"]);
+    assert_eq!(row("Toggle hidden files"), ["Ctrl-H"]);
+    let hidden = t.app.panel().show_hidden();
+    t.text("HID");
+    assert!(!t.screen(100, 50).contains("Move/Rename"));
+    t.press(KeyCode::Enter);
+    assert!(t.app.dialog.is_none() && t.app.command.is_empty());
+    assert_ne!(t.app.panel().show_hidden(), hidden);
+
+    // Opened again, it starts empty. Commands can open other dialogs and return effects.
+    t.ctrl('p');
+    t.app.paste("make");
+    t.press(KeyCode::Enter);
+    assert!(matches!(&t.app.dialog, Some(Dialog::Input(d)) if d.title == "Make folder"));
+    t.press(KeyCode::Esc);
+    t.ctrl('p');
+    t.text("quit");
+    assert!(matches!(t.press(KeyCode::Enter), Some(Effect::Quit)));
+}
+
+#[test]
+fn the_palette_without_a_match_or_with_little_room() {
+    let mut t = Test::new();
+    t.press(KeyCode::F(1));
+    t.text("nonsense");
+    assert!(t.screen(80, 24).contains("No command has this name"));
+    assert!(t.press(KeyCode::Enter).is_none());
+    assert!(matches!(t.app.dialog, Some(Dialog::Palette(_))));
+    t.ctrl('y');
+    // The list scrolls to the focus.
+    assert!(!t.screen(80, 24).contains("Ctrl-G"));
+    for _ in 0..100 {
+        t.press(KeyCode::Down);
+    }
+    assert!(t.screen(80, 24).contains("Ctrl-G"));
+    for (width, height) in [(80, 24), (30, 8), (10, 3), (1, 1)] {
+        t.screen(width, height);
+    }
+    t.press(KeyCode::Esc);
+    assert!(t.app.dialog.is_none());
+}
+
+#[test]
+fn the_palette_with_the_mouse() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.click_text("Palette");
+    // The second half of a double click doesn't run what appears under the mouse.
+    let at = t.app.last_press.unwrap().1;
+    t.app.buttons = vec![(Rect::new(at.x, at.y, 1, 1), Palette::click_key(0).into())];
+    t.mouse(MouseEventKind::Down(MouseButton::Left), at.x, at.y);
+    assert!(matches!(t.app.dialog, Some(Dialog::Palette(_))));
+    t.mouse(MouseEventKind::ScrollDown, 50, 10);
+    assert!(matches!(&t.app.dialog, Some(Dialog::Palette(p)) if p.focus() == 1));
+    t.click_text("Copy");
+    assert!(matches!(t.app.dialog, Some(Dialog::Transfer(_))));
+}
+
+#[test]
+fn quick_find_keeps_ctrl_p_and_help_ctrl_g() {
+    let mut t = Test::new();
+    t.ctrl('s');
+    t.text("o");
+    t.ctrl('p');
+    assert!(t.app.dialog.is_none() && t.app.quick_find.is_some());
+    t.ctrl('g');
+    assert!(matches!(t.app.dialog, Some(Dialog::Help { .. })));
 }

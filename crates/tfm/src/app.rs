@@ -2,12 +2,14 @@
 //! needs the real terminal back to `main` as an [`Effect`].
 
 use crate::archives::{Opening, Unpacked};
+use crate::commands::{self, Action};
 use crate::dialog::{
     Choice, Dialog, InputDialog, JobId, Purpose, Reply, Settings, SettingsAction, SettingsFocus,
     button,
 };
 use crate::images::Images;
 use crate::input::TextInput;
+use crate::palette::{Palette, PaletteAction};
 use crate::places::{Places, PlacesAction};
 use crate::transfer::{TransferAction, TransferDialog, zip_path};
 use ratatui::crossterm::event::{
@@ -182,82 +184,6 @@ pub struct App {
     pub view_size: (usize, usize),
     last_check: Instant,
     check_interval: Duration,
-}
-
-#[derive(Clone, Copy)]
-enum Action {
-    Help,
-    View,
-    Edit,
-    Copy,
-    Move,
-    Rename,
-    MakeDir,
-    Trash,
-    Delete,
-    SortMenu,
-    Settings,
-    Quit,
-    Sort(SortKey),
-    Mask,
-    Hidden,
-    /// The system's own window about a file or folder.
-    Properties,
-    /// Choose a favorite folder or a volume for a panel, or for the active one.
-    Places(Option<usize>),
-}
-
-fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
-    let shift = mods == KeyModifiers::SHIFT;
-    let ctrl = mods == KeyModifiers::CONTROL;
-    Some(match n {
-        3 if ctrl => Action::Sort(SortKey::Name),
-        4 if ctrl => Action::Sort(SortKey::Extension),
-        5 if ctrl => Action::Sort(SortKey::Modified),
-        6 if ctrl => Action::Sort(SortKey::Size),
-        7 if ctrl => Action::Sort(SortKey::Unsorted),
-        12 if ctrl => Action::SortMenu,
-        // As in FAR: for the left and the right panel.
-        1 if mods == KeyModifiers::ALT => Action::Places(Some(0)),
-        2 if mods == KeyModifiers::ALT => Action::Places(Some(1)),
-        6 if shift => Action::Rename,
-        8 if shift => Action::Delete,
-        9 if shift => Action::Settings,
-        _ if !mods.is_empty() => return None,
-        1 => Action::Help,
-        2 => Action::Places(None),
-        3 => Action::View,
-        4 => Action::Edit,
-        5 => Action::Copy,
-        6 => Action::Move,
-        7 => Action::MakeDir,
-        8 => Action::Trash,
-        9 => Action::SortMenu,
-        10 => Action::Quit,
-        _ => return None,
-    })
-}
-
-/// The shortcuts that work where macOS or the terminal keeps the F-keys for itself.
-fn ctrl_action(c: char) -> Option<Action> {
-    Some(match c {
-        'g' => Action::Help,
-        'z' => Action::Places(None),
-        'v' => Action::View,
-        'e' => Action::Edit,
-        'c' => Action::Copy,
-        'x' => Action::Move,
-        'r' => Action::Rename,
-        'k' => Action::MakeDir,
-        'd' => Action::Trash,
-        'w' => Action::Delete,
-        'l' => Action::SortMenu,
-        'a' => Action::Mask,
-        'h' => Action::Hidden,
-        // Only in terminals that can tell it from Tab.
-        'i' => Action::Properties,
-        _ => return None,
-    })
 }
 
 impl App {
@@ -667,6 +593,7 @@ impl App {
     pub fn paste(&mut self, text: &str) {
         match &mut self.dialog {
             Some(Dialog::Input(d)) => d.input.insert(text),
+            Some(Dialog::Palette(p)) => p.insert(text),
             Some(Dialog::Transfer(d)) => {
                 if let Some(input) = d.input() {
                     input.insert(text);
@@ -713,7 +640,7 @@ impl App {
                             && p.y.abs_diff(at.y) <= 1
                     });
                     let answers = match self.dialog {
-                        Some(Dialog::Choice(_) | Dialog::Places(_)) => true,
+                        Some(Dialog::Choice(_) | Dialog::Places(_) | Dialog::Palette(_)) => true,
                         // The arrows can be clicked quickly.
                         Some(Dialog::Settings(_)) => !matches!(key.code, KeyCode::Char('<' | '>')),
                         _ => false,
@@ -741,7 +668,7 @@ impl App {
         {
             view.focused = view.area.contains(Position::new(mouse.column, mouse.row));
         }
-        if matches!(self.dialog, None | Some(Dialog::Help { .. })) {
+        if matches!(self.dialog, None | Some(Dialog::Help { .. } | Dialog::Palette(_))) {
             self.key(arrow.into());
         }
     }
@@ -834,29 +761,28 @@ impl App {
     }
 
     fn other_panel_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        if let Some(action) = commands::find(key) {
+            return self.act(action);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let page = self.page.max(2) as isize - 1;
         match key.code {
-            KeyCode::Esc => self.command.set(""),
-            KeyCode::F(n) => return function_key(n, key.modifiers).and_then(|a| self.act(a)),
             KeyCode::Char(c) if alt && !ctrl => {
                 self.quick_find = Some(String::new());
                 self.quick_find_type(c);
             }
-            KeyCode::Char(c) if ctrl && !alt => return self.ctrl_key(c.to_ascii_lowercase()),
-            KeyCode::PageUp if ctrl => self.go_up(),
+            // A shortcut without a command must not type or select anything.
+            KeyCode::Char(_) if ctrl && !alt => {}
             KeyCode::PageDown if ctrl => return self.enter_dir_only(),
             KeyCode::Tab => self.active = 1 - self.active,
-            KeyCode::Enter if alt => return self.act(Action::Properties),
             KeyCode::Enter => return self.enter(),
             KeyCode::Up if shift => {
                 self.panel_mut().toggle_current();
                 self.panel_mut().move_by(-1);
             }
             KeyCode::Down if shift => self.select_down(),
-            KeyCode::Insert => self.select_down(),
             KeyCode::Up => self.panel_mut().move_by(-1),
             KeyCode::Down => self.panel_mut().move_by(1),
             KeyCode::PageUp => self.panel_mut().move_by(-page),
@@ -870,43 +796,6 @@ impl App {
             _ => {
                 self.command.key(key);
             }
-        }
-        None
-    }
-
-    fn ctrl_key(&mut self, c: char) -> Option<Effect> {
-        match c {
-            'o' => return Some(Effect::ShowOutput),
-            'q' => {
-                self.preview = if self.preview.is_some() { None } else { Some(Default::default()) }
-            }
-            'u' => self.panels.swap(0, 1),
-            't' => self.select_down(),
-            's' => self.quick_find = Some(String::new()),
-            'y' => self.command.set(""),
-            'p' => self.browse_history(-1),
-            'n' => self.browse_history(1),
-            'b' => self.next_job_dialog(),
-            'j' | 'f' => {
-                let text = if c == 'j' {
-                    self.panel().current().map(|e| e.name.to_string_lossy().into_owned())
-                } else {
-                    self.panel().current_path().map(|p| p.to_string_lossy().into_owned())
-                };
-                if let Some(text) = text {
-                    let quoted = self.platform.quote(&text);
-                    self.command.insert(&format!("{quoted} "));
-                }
-            }
-            // Many terminals send Ctrl+] as Ctrl+5, and Ctrl+\ as Ctrl+4.
-            ']' | '5' => self.toggle_rendered(),
-            '\\' | '4' => {
-                let root = self.panel().path().ancestors().last().map(Path::to_path_buf);
-                if let Some(root) = root {
-                    self.open_dir(&root);
-                }
-            }
-            c => return ctrl_action(c).and_then(|a| self.act(a)),
         }
         None
     }
@@ -954,6 +843,13 @@ impl App {
     fn select_down(&mut self) {
         self.panel_mut().toggle_current();
         self.panel_mut().move_by(1);
+    }
+
+    fn insert_quoted(&mut self, text: Option<String>) {
+        if let Some(text) = text {
+            let quoted = self.platform.quote(&text);
+            self.command.insert(&format!("{quoted} "));
+        }
     }
 
     fn browse_history(&mut self, delta: isize) {
@@ -1169,6 +1065,7 @@ impl App {
 
     fn act(&mut self, action: Action) -> Option<Effect> {
         match action {
+            Action::Palette => self.dialog = Some(Dialog::Palette(Palette::default())),
             Action::Help => self.dialog = Some(Dialog::Help { scroll: 0 }),
             Action::View => self.view(),
             Action::Edit => return self.edit(),
@@ -1196,6 +1093,33 @@ impl App {
                 let show = !self.panel().show_hidden();
                 self.panel_mut().set_show_hidden(show);
             }
+            Action::Select => self.select_down(),
+            Action::Preview => {
+                self.preview = if self.preview.is_some() { None } else { Some(Default::default()) }
+            }
+            Action::Rendered => self.toggle_rendered(),
+            Action::SwapPanels => self.panels.swap(0, 1),
+            Action::QuickFind => self.quick_find = Some(String::new()),
+            Action::ParentFolder => self.go_up(),
+            Action::RootFolder => {
+                let root = self.panel().path().ancestors().last().map(Path::to_path_buf);
+                if let Some(root) = root {
+                    self.open_dir(&root);
+                }
+            }
+            Action::Jobs => self.next_job_dialog(),
+            Action::Output => return Some(Effect::ShowOutput),
+            Action::EarlierCommand => self.browse_history(-1),
+            Action::LaterCommand => self.browse_history(1),
+            Action::InsertName => {
+                let name = self.panel().current().map(|e| e.name.to_string_lossy().into_owned());
+                self.insert_quoted(name);
+            }
+            Action::InsertPath => {
+                let path = self.panel().current_path().map(|p| p.to_string_lossy().into_owned());
+                self.insert_quoted(path);
+            }
+            Action::ClearCommandLine => self.command.set(""),
             Action::Quit => {
                 if self.jobs.is_empty() {
                     return Some(Effect::Quit);
@@ -1555,6 +1479,14 @@ impl App {
                     return self.reply(reply);
                 }
             }
+            Dialog::Palette(palette) => match palette.key(key) {
+                None => {}
+                Some(PaletteAction::Close) => self.dialog = None,
+                Some(PaletteAction::Run(action)) => {
+                    self.dialog = None;
+                    return self.act(action);
+                }
+            },
             Dialog::Places(places) => {
                 let panel = places.panel;
                 if let Some(action) = places.key(key) {

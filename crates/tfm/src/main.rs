@@ -2,12 +2,14 @@
 
 mod app;
 mod archives;
+mod commands;
 mod dialog;
 mod draw;
 mod format;
 mod images;
 mod input;
 mod paint;
+mod palette;
 mod places;
 mod transfer;
 
@@ -40,7 +42,7 @@ fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
         Some("-h" | "--help") => {
-            println!("{USAGE}\n\nPress F1 or Ctrl+G in tfm for the keys.");
+            println!("{USAGE}\n\nPress F1 in tfm for all commands, or Ctrl+G for the keys.");
             return ExitCode::SUCCESS;
         }
         Some("-V" | "--version") => {
