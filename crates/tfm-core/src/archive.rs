@@ -539,12 +539,7 @@ impl Archive {
     ) -> io::Result<()> {
         self.platform.mark_origin(&self.path, dst)?;
         if let Some(time) = modified.or(node.modified) {
-            // Windows can't open a folder this way, and its date matters little.
-            let set =
-                File::open(dst).and_then(|f| f.set_times(FileTimes::new().set_modified(time)));
-            if cfg!(unix) {
-                set?;
-            }
+            open_for_dates(dst)?.set_times(FileTimes::new().set_modified(time))?;
         }
         #[cfg(unix)]
         if let Some(mode) = node.mode {
@@ -556,6 +551,22 @@ impl Archive {
         let _ = always;
         Ok(())
     }
+}
+
+/// Opens a file or folder to change its dates.
+fn open_for_dates(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    #[cfg(not(windows))]
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        // Folders can't be opened without it.
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(path)
 }
 
 fn exact_time<R: Read>(file: &ZipFile<R>) -> Option<SystemTime> {
