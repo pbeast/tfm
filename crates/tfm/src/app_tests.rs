@@ -2137,3 +2137,40 @@ fn quick_find_keeps_ctrl_p_and_help_ctrl_g() {
     t.ctrl('g');
     assert!(matches!(t.app.dialog, Some(Dialog::Help { .. })));
 }
+
+#[test]
+fn ctrl_enter_inserts_the_name_and_with_shift_the_path() {
+    let ctrl = KeyModifiers::CONTROL;
+    let mut t = Test::new();
+    fs::write(t.path("left/two words.txt"), "").unwrap();
+    t.app.reload();
+    let path = t.app.panel().path().join("two words.txt");
+    let quote = |t: &Test, text: &str| t.app.platform.quote(text);
+    let keys = [
+        (enter_with(ctrl), "two words.txt".to_string()),
+        (enter_with(ctrl | KeyModifiers::SHIFT), path.display().to_string()),
+    ];
+    for (key, text) in keys {
+        t.on("two words.txt");
+        t.text("cat  -n");
+        for _ in 0..3 {
+            t.press(KeyCode::Left);
+        }
+        // At the cursor, in quotes, and without running anything.
+        assert!(t.app.key(key).is_none());
+        let quoted = quote(&t, &text);
+        assert_ne!(quoted, text);
+        assert_eq!(t.app.command.text(), format!("cat {quoted}  -n"));
+        t.press(KeyCode::Esc);
+    }
+    // With an empty command line, it doesn't open the file either.
+    t.on("one.txt");
+    assert!(t.app.key(enter_with(ctrl)).is_none());
+    assert_eq!(t.app.command.text(), "one.txt ");
+    // Enter alone still runs the line.
+    assert!(matches!(t.press(KeyCode::Enter), Some(Effect::Run { .. })));
+}
+
+fn enter_with(modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(KeyCode::Enter, modifiers)
+}
