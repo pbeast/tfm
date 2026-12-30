@@ -118,6 +118,8 @@ pub enum Purpose {
         favorite: Favorite,
     },
     ViewerSearch,
+    /// The password of an archive that a job adds files to.
+    JobPassword(JobId),
     /// For an archive, to show a folder in it.
     Password {
         archive: PathBuf,

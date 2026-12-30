@@ -1,7 +1,7 @@
 //! Going into archives and opening files from them. Neither may hold up the user, so the list is
 //! read on a thread, and files are unpacked by an ordinary copy operation.
 
-use crate::app::App;
+use crate::app::{App, password_label};
 use crate::dialog::{Dialog, Purpose};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tfm_core::files::{Entered, is_zip_name};
 use tfm_core::ops::{Destination, OpKind, Request};
-use tfm_core::panel::display;
 
 /// An archive whose list is being read. Dropping it only forgets about the result.
 pub struct Opening {
@@ -88,12 +87,7 @@ impl App {
                 }
             }
             Ok(Entered::NeedsPassword { wrong }) => {
-                let name = display(archive.file_name().unwrap_or_default());
-                let label = if wrong {
-                    format!("Wrong password. Try again for \"{name}\":")
-                } else {
-                    format!("Password for \"{name}\":")
-                };
+                let label = password_label(&archive, wrong);
                 self.ask("Password", label, "", Purpose::Password { archive, path });
             }
             Err(e) => self.error(&archive, &e),

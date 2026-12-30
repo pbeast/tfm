@@ -23,7 +23,9 @@ use std::time::{Duration, Instant};
 use tfm_core::config::{self, Config, Favorite};
 use tfm_core::files::{Files, is_zip_name};
 use tfm_core::mask::{Mask, MaskMode};
-use tfm_core::ops::{self, Answer, Choices, Destination, Job, OpKind, Question, Request, Summary};
+use tfm_core::ops::{
+    self, Answer, Choices, Destination, Job, OpKind, Question, Request, Secret, Summary,
+};
 use tfm_core::panel::{Kind, Panel, SortKey, display};
 use tfm_core::platform::Platform;
 use tfm_core::preview::{Content, Preview};
@@ -32,7 +34,6 @@ use tfm_core::theme::{self, Theme};
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const CANT_CHANGE: &str = "tfm can't change ZIP files yet";
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// Something only the owner of the terminal can do.
@@ -482,11 +483,15 @@ impl App {
             }
         }
         self.reload();
+        if let (OpKind::MakeDir, [path]) = (r.job.kind, &r.job.sources[..]) {
+            self.move_to_new(path);
+        }
         let what = match r.job.kind {
             OpKind::Copy => "Copy",
             OpKind::Move => "Move",
             OpKind::Trash => "Move to Trash",
             OpKind::Delete => "Delete",
+            OpKind::MakeDir => "Make folder",
         };
         self.notice = Some(match s {
             Summary { cancelled: true, .. } => format!("{what}: cancelled"),
@@ -582,11 +587,14 @@ impl App {
                     danger: false,
                 }
             }
-            Question::ArchiveExists { path, info, can_overwrite } => {
+            Question::ArchiveExists { path, info, can_overwrite, can_add } => {
                 let mut buttons = vec![
                     button("Rename", 'r', Reply::AskName(id)),
                     button("Cancel", 'c', answer(Answer::Cancel)),
                 ];
+                if *can_add {
+                    buttons.insert(0, button("Add to it", 'a', answer(Answer::Add)));
+                }
                 if *can_overwrite {
                     let overwrite = answer(Answer::Overwrite { all: false });
                     buttons.insert(0, button("Overwrite", 'o', overwrite));
@@ -604,6 +612,10 @@ impl App {
                     vertical: false,
                     danger: false,
                 }
+            }
+            Question::Password { path, wrong } => {
+                let label = password_label(path, *wrong);
+                return self.ask("Password", label, "", Purpose::JobPassword(id));
             }
             Question::Error { path, message, choices } => Choice {
                 title: "Error".into(),
@@ -1129,13 +1141,6 @@ impl App {
     // --- Actions ---
 
     fn act(&mut self, action: Action) -> Option<Effect> {
-        let changes = matches!(
-            action,
-            Action::Move | Action::Rename | Action::MakeDir | Action::Trash | Action::Delete
-        );
-        if changes && self.refuse_in_archive(CANT_CHANGE) {
-            return None;
-        }
         match action {
             Action::Help => self.dialog = Some(Dialog::Help { scroll: 0 }),
             Action::View => self.view(),
@@ -1272,6 +1277,9 @@ impl App {
         if sources.is_empty() {
             return;
         }
+        // A ZIP file has no Trash.
+        let inside = self.in_archive();
+        let kind = if inside { OpKind::Delete } else { kind };
         const SHOWN: usize = 6;
         let mut lines = vec![if kind == OpKind::Trash {
             format!("Move {} to the Trash?", describe(&sources))
@@ -1285,6 +1293,9 @@ impl App {
             if sources.len() > SHOWN {
                 lines.push(format!("… and {} more", sources.len() - SHOWN));
             }
+        }
+        if inside {
+            lines.extend([String::new(), "A ZIP file has no Trash.".into()]);
         }
         let permanent = kind == OpKind::Delete;
         let label = if permanent { "Delete permanently" } else { "Move to Trash" };
@@ -1531,7 +1542,13 @@ impl App {
                 Some(TransferAction::Cancel) => self.dialog = None,
                 Some(TransferAction::Start) => {
                     let text = d.target.text().to_string();
-                    let path = self.typed_destination(&text);
+                    let zip = d.zip;
+                    let path = self.typed_destination(&text).and_then(|path| {
+                        if zip && self.is_in_archive(&path, &text) {
+                            return Err("tfm can't create a ZIP file inside another one.".into());
+                        }
+                        Ok(path)
+                    });
                     // It stays open with a problem, so that nothing has to be typed again.
                     match (&mut self.dialog, path) {
                         (Some(Dialog::Transfer(d)), Err(problem)) => d.problem = Some(problem),
@@ -1552,6 +1569,9 @@ impl App {
                     };
                     if let Some(Purpose::Password { .. }) = purpose {
                         self.stop_opening();
+                    }
+                    if let Some(Purpose::JobPassword(id)) = purpose {
+                        self.cancel_job(id);
                     }
                     if let Some(Purpose::FavoriteName { panel, favorite }) = purpose {
                         self.open_places(panel, None);
@@ -1601,10 +1621,10 @@ impl App {
                 let taken = question.and_then(|q| match q {
                     Question::Conflict { destination, .. } => Some(destination),
                     Question::ArchiveExists { path, .. } => Some(path),
-                    Question::Error { .. } => None,
+                    Question::Password { .. } | Question::Error { .. } => None,
                 });
                 if let Some(path) = taken {
-                    let name = free_name(path);
+                    let name = self.free_name(path);
                     self.ask("Rename", "New name:".into(), &name, Purpose::ConflictName(id));
                 }
             }
@@ -1634,6 +1654,13 @@ impl App {
             Purpose::FavoriteName { panel, favorite } => {
                 return self.rename_favorite(panel, &favorite, text.trim().into());
             }
+            Purpose::JobPassword(id) => {
+                // Nothing typed: ask again.
+                return match text.is_empty() {
+                    true => self.show_job(id),
+                    false => self.answer(id, Answer::Password(Secret(text))),
+                };
+            }
             Purpose::Password { archive, path } => {
                 // Nothing typed: ask again.
                 let password = Some(text).filter(|t| !t.is_empty());
@@ -1650,8 +1677,14 @@ impl App {
             },
             Purpose::MakeDir => {
                 let path = base.join(expand_home(&text));
-                if self.is_in_archive(&path, &text) {
-                    return self.message("Error", format!("{CANT_CHANGE}."));
+                let path = self.without_dots(path);
+                if self.files.is_inside(&path) {
+                    if self.files.metadata(&path, false).is_ok() {
+                        return self.message("Error", "This name already exists.");
+                    }
+                    let request =
+                        Request { kind: OpKind::MakeDir, sources: vec![path], destination: None };
+                    return self.start_job(request, None);
                 }
                 let result = if path.symlink_metadata().is_ok() {
                     Err(io::Error::new(io::ErrorKind::AlreadyExists, "This name already exists."))
@@ -1663,10 +1696,7 @@ impl App {
                     return;
                 }
                 self.reload();
-                let first = path.strip_prefix(&base).ok().and_then(|p| p.iter().next());
-                if let Some(name) = first {
-                    self.panel_mut().move_to_name(name);
-                }
+                self.move_to_new(&path);
             }
             Purpose::Mask { mode, folders } => {
                 if let Some(mask) = Mask::parse(&text) {
@@ -1682,8 +1712,34 @@ impl App {
             Purpose::ViewerSearch
             | Purpose::ConflictName(_)
             | Purpose::FavoriteName { .. }
-            | Purpose::Password { .. } => {}
+            | Purpose::Password { .. }
+            | Purpose::JobPassword(_) => {}
         }
+    }
+
+    /// A name like this one that isn't taken.
+    fn free_name(&self, path: &Path) -> String {
+        let part =
+            |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
+        let stem = part(path.file_stem());
+        let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        (2u32..)
+            .map(|n| format!("{stem} ({n}){ext}"))
+            .find(|name| self.files.metadata(&path.with_file_name(name), false).is_err())
+            .unwrap_or(stem)
+    }
+
+    /// Moves the cursor to a new folder, or to the one that holds it, if the panel shows it.
+    fn move_to_new(&mut self, path: &Path) {
+        let base = self.panel().path().to_path_buf();
+        if let Some(name) = path.strip_prefix(&base).ok().and_then(|p| p.iter().next()) {
+            self.panel_mut().move_to_name(name);
+        }
+    }
+
+    /// Resolves ".." in a path that touches a ZIP file, because only tfm knows what it means there.
+    fn without_dots(&self, path: PathBuf) -> PathBuf {
+        if self.files.archive_of(&path).is_some() { normalize(&path) } else { path }
     }
 
     /// The place that a typed destination means, or why it can't be used.
@@ -1692,12 +1748,7 @@ impl App {
             return Err("Type a destination.".into());
         }
         let path = self.panel().path().join(expand_home(text));
-        // Below a ZIP file only tfm knows what ".." means.
-        let path = if self.in_archive() { normalize(&path) } else { path };
-        if self.is_in_archive(&path, text) {
-            return Err(format!("{CANT_CHANGE}."));
-        }
-        Ok(path)
+        Ok(self.without_dots(path))
     }
 
     fn start_transfer(&mut self, d: TransferDialog, text: &str, path: PathBuf) {
@@ -1718,11 +1769,14 @@ impl App {
     fn destination(&self, text: &str, path: PathBuf, sources: &[PathBuf]) -> Destination {
         let single = match sources {
             // "photos" to "Photos" finds the folder itself, but means its new name.
-            [one] if self.platform.same_file(one, &path) => return Destination::Exact(path),
+            [one] if *one == path || self.platform.same_file(one, &path) => {
+                return Destination::Exact(path);
+            }
             [_] => true,
             _ => false,
         };
-        let folder = text.ends_with(std::path::is_separator) || path.is_dir();
+        let folder = text.ends_with(std::path::is_separator)
+            || self.files.metadata(&path, true).is_ok_and(|m| m.is_dir());
         if single && !folder { Destination::Exact(path) } else { Destination::Into(path) }
     }
 
@@ -1836,14 +1890,13 @@ fn describe(sources: &[PathBuf]) -> String {
 }
 
 /// "name (2).ext", with the first number that isn't taken.
-fn free_name(path: &Path) -> String {
-    let part = |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
-    let stem = part(path.file_stem());
-    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    (2u32..)
-        .map(|n| format!("{stem} ({n}){ext}"))
-        .find(|name| path.with_file_name(name).symlink_metadata().is_err())
-        .unwrap_or(stem)
+pub fn password_label(archive: &Path, wrong: bool) -> String {
+    let name = display(archive.file_name().unwrap_or_default());
+    if wrong {
+        format!("Wrong password. Try again for \"{name}\":")
+    } else {
+        format!("Password for \"{name}\":")
+    }
 }
 
 fn home() -> Option<PathBuf> {

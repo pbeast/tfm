@@ -3,12 +3,14 @@
 //! The worker publishes a [`Progress`] snapshot and sends a [`Question`] when it needs a decision;
 //! it then waits for the [`Answer`].
 
+mod change;
 mod packing;
 
 use crate::files::{FileKind, Files, Meta};
 use crate::pack::Protection;
 use crate::platform::Platform;
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,8 @@ pub enum OpKind {
     Move,
     Trash,
     Delete,
+    /// Creates the sources as folders.
+    MakeDir,
 }
 
 #[derive(Debug, Clone)]
@@ -84,11 +88,19 @@ pub enum Question {
         destination_info: FileInfo,
         can_overwrite: bool,
     },
-    /// The new ZIP file exists. The answer is `Overwrite`, if possible, `Rename` or `Cancel`.
+    /// The new ZIP file exists. The answer is `Overwrite` or `Add`, if possible, `Rename` or
+    /// `Cancel`.
     ArchiveExists {
         path: PathBuf,
         info: FileInfo,
         can_overwrite: bool,
+        can_add: bool,
+    },
+    /// New files need the password of this archive. The answer is `Password` or `Cancel`.
+    Password {
+        path: PathBuf,
+        /// Whether the last one didn't fit.
+        wrong: bool,
     },
     Error {
         path: PathBuf,
@@ -107,6 +119,16 @@ pub enum Choices {
     Stop,
 }
 
+/// A password, which `Debug` doesn't show.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(pub String);
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("…")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// Conflicts only.
@@ -115,6 +137,9 @@ pub enum Answer {
     },
     /// Conflicts only: use this name instead.
     Rename(OsString),
+    /// Existing ZIP files only: put the files into it.
+    Add,
+    Password(Secret),
     /// Errors only.
     Retry,
     Skip {
@@ -180,6 +205,7 @@ impl Job {
             skip_errors: false,
             skipped: 0,
             nothing_packed: false,
+            taken: Vec::new(),
         };
         let thread = thread::spawn(move || {
             let cancelled = worker.run(request).is_err();
@@ -235,6 +261,13 @@ struct Cancelled;
 /// `Ok(true)`: completely done. `Ok(false)`: something in it was skipped.
 type Step = Result<bool, Cancelled>;
 
+enum Conflict {
+    Replace,
+    Skip,
+    /// The destination has another name now, or the answer didn't fit.
+    LookAgain,
+}
+
 struct Worker {
     platform: Arc<dyn Platform>,
     files: Files,
@@ -247,6 +280,8 @@ struct Worker {
     skip_errors: bool,
     skipped: u64,
     nothing_packed: bool,
+    /// What was moved out of archives, and still has to be removed there.
+    taken: Vec<PathBuf>,
 }
 
 /// Asks the user, and waits for the answer.
@@ -276,13 +311,10 @@ impl Talk {
 impl Worker {
     fn run(&mut self, request: Request) -> Result<(), Cancelled> {
         let Request { kind, mut sources, destination } = request;
-        if kind != OpKind::Copy
-            && let Some(path) = sources.iter().find(|p| self.files.is_inside(p))
-        {
-            let message = "tfm can't change ZIP files yet.".to_string();
-            while self.failed(path, message.clone())? {}
-            return Ok(());
-        }
+        let leaving = match kind {
+            OpKind::Move => self.open_sources(&sources, destination.as_ref())?,
+            _ => Vec::new(),
+        };
         match (kind, destination) {
             (OpKind::Trash, _) => {
                 self.update(|p| {
@@ -291,19 +323,40 @@ impl Worker {
                 });
                 for path in &sources {
                     self.enter(path)?;
-                    self.attempt(path, |w| w.platform.trash(path))?;
+                    self.attempt(path, |w| {
+                        if w.files.is_inside(path) {
+                            return Err(io::Error::other("A ZIP file has no Trash."));
+                        }
+                        w.platform.trash(path)
+                    })?;
                     self.update(|p| p.items_done += 1);
                 }
             }
             (OpKind::Delete, _) => {
-                self.count(&sources)?;
-                for path in &sources {
+                let (inside, outside): (Vec<_>, Vec<_>) =
+                    sources.into_iter().partition(|p| self.files.is_inside(p));
+                self.count(&outside)?;
+                for path in &outside {
                     self.delete(path)?;
                 }
+                self.delete_inside(&inside)?;
+            }
+            (OpKind::MakeDir, _) => {
+                let (inside, outside): (Vec<_>, Vec<_>) =
+                    sources.into_iter().partition(|p| self.files.is_inside(p));
+                for path in &outside {
+                    self.attempt(path, |_| fs::create_dir_all(path))?;
+                }
+                self.make_dirs_inside(&inside)?;
             }
             (OpKind::Copy | OpKind::Move, None) => {}
             (OpKind::Copy | OpKind::Move, Some(Destination::Zip { path, protection })) => {
                 self.pack(&sources, path, protection, kind == OpKind::Move)?;
+            }
+            (OpKind::Copy | OpKind::Move, Some(destination))
+                if self.archive_for(&destination).is_some() =>
+            {
+                self.pack_into(&sources, &destination, None, kind == OpKind::Move)?;
             }
             (OpKind::Copy | OpKind::Move, Some(destination)) => {
                 let folder = match &destination {
@@ -325,7 +378,9 @@ impl Worker {
                     let mut rest = Vec::new();
                     for src in sources {
                         self.enter(&src)?;
-                        if self.platform.rename(&src, &target(&src), false).is_err() {
+                        if self.files.is_inside(&src)
+                            || self.platform.rename(&src, &target(&src), false).is_err()
+                        {
                             rest.push(src);
                         }
                     }
@@ -338,7 +393,7 @@ impl Worker {
                 }
             }
         }
-        Ok(())
+        self.remove_taken(leaving)
     }
 
     // --- Talking to the UI ---
@@ -455,6 +510,15 @@ impl Worker {
 
     // --- Copying and moving ---
 
+    /// Removes something that was moved. What is in an archive goes at the end, all at once.
+    fn remove_source(&mut self, path: &Path, is_dir: bool) -> io::Result<()> {
+        if self.files.is_inside(path) {
+            self.taken.push(path.to_path_buf());
+            return Ok(());
+        }
+        if is_dir { fs::remove_dir(path) } else { remove_file(path) }
+    }
+
     fn transfer(&mut self, src: &Path, mut dst: PathBuf, moving: bool) -> Step {
         self.enter(src)?;
         let Some(meta) = self.attempt(src, |w| w.files.metadata(src, false))? else {
@@ -482,38 +546,16 @@ impl Worker {
                 if meta.is_dir() && existing.is_dir() {
                     return self.transfer_dir(src, &dst, &meta, moving, true);
                 }
-                let can_overwrite = !meta.is_dir() && !existing.is_dir();
-                if can_overwrite && self.overwrite_all {
-                    replace = true;
-                } else if self.skip_conflicts {
-                    return Ok(self.skip(&meta));
-                } else {
-                    let answer = self.ask(Question::Conflict {
-                        source: src.to_path_buf(),
-                        source_info: (&meta).into(),
-                        destination: dst.clone(),
-                        destination_info: (&existing).into(),
-                        can_overwrite,
-                    })?;
-                    match answer {
-                        Answer::Overwrite { all } if can_overwrite => {
-                            self.overwrite_all |= all;
-                            replace = true;
-                        }
-                        Answer::Rename(name) => {
-                            dst.set_file_name(name);
-                            continue;
-                        }
-                        Answer::Skip { all } => {
-                            self.skip_conflicts |= all;
-                            return Ok(self.skip(&meta));
-                        }
-                        _ => continue,
-                    }
+                let can_overwrite =
+                    !meta.is_dir() && !existing.is_dir() && !self.reads_from(src, &dst);
+                match self.conflict(src, &meta, &mut dst, (&existing).into(), can_overwrite)? {
+                    Conflict::Replace => replace = true,
+                    Conflict::Skip => return Ok(self.skip(&meta)),
+                    Conflict::LookAgain => continue,
                 }
             }
 
-            if moving {
+            if moving && !self.files.is_inside(src) {
                 match self.platform.rename(src, &dst, replace) {
                     Ok(()) => {
                         self.item_done(&meta);
@@ -538,6 +580,54 @@ impl Worker {
                 return Ok(done);
             }
         }
+    }
+
+    /// Whether something in an archive would replace that archive itself.
+    fn reads_from(&self, src: &Path, dst: &Path) -> bool {
+        self.files.is_inside(src)
+            && self.files.archive_of(src).is_some_and(|(archive, _)| {
+                self.platform.same_file(&archive, dst)
+                    || archive.canonicalize().is_ok_and(|a| self.platform.same_file(&a, dst))
+            })
+    }
+
+    /// Decides what to do about a destination that exists. The user may change its name.
+    fn conflict(
+        &mut self,
+        src: &Path,
+        meta: &Meta,
+        dst: &mut PathBuf,
+        existing: FileInfo,
+        can_overwrite: bool,
+    ) -> Result<Conflict, Cancelled> {
+        if can_overwrite && self.overwrite_all {
+            return Ok(Conflict::Replace);
+        }
+        if self.skip_conflicts {
+            return Ok(Conflict::Skip);
+        }
+        let answer = self.ask(Question::Conflict {
+            source: src.to_path_buf(),
+            source_info: meta.into(),
+            destination: dst.clone(),
+            destination_info: existing,
+            can_overwrite,
+        })?;
+        Ok(match answer {
+            Answer::Overwrite { all } if can_overwrite => {
+                self.overwrite_all |= all;
+                Conflict::Replace
+            }
+            Answer::Rename(name) => {
+                dst.set_file_name(name);
+                Conflict::LookAgain
+            }
+            Answer::Skip { all } => {
+                self.skip_conflicts |= all;
+                Conflict::Skip
+            }
+            _ => Conflict::LookAgain,
+        })
     }
 
     fn skip(&mut self, meta: &Meta) -> bool {
@@ -570,7 +660,7 @@ impl Worker {
             complete &= self.attempt(dst, |w| w.files.copy_dir_metadata(src, dst))?.is_some();
         }
         if moving && complete {
-            complete = self.attempt(src, |_| fs::remove_dir(src))?.is_some();
+            complete = self.attempt(src, |w| w.remove_source(src, true))?.is_some();
         }
         self.item_done(meta);
         Ok(complete)
@@ -625,7 +715,7 @@ impl Worker {
             }
             Some(true) => {}
         }
-        let done = !moving || self.attempt(src, |_| remove_file(src))?.is_some();
+        let done = !moving || self.attempt(src, |w| w.remove_source(src, false))?.is_some();
         self.item_done(meta);
         Ok(Some(done))
     }

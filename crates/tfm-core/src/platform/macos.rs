@@ -171,6 +171,14 @@ impl Platform for MacOs {
         })
     }
 
+    fn keep_metadata(&self, old: &Path, new: &Path) -> io::Result<()> {
+        self.copy_dir_metadata(old, new)?;
+        // `copyfile` changes this one.
+        self.mark_origin(old, new)?;
+        let now = std::time::SystemTime::now();
+        std::fs::File::options().write(true).open(new)?.set_modified(now)
+    }
+
     fn mark_origin(&self, archive: &Path, copy: &Path) -> io::Result<()> {
         const NAME: &CStr = c"com.apple.quarantine";
         let (archive, copy) = (cstr(archive)?, cstr(copy)?);

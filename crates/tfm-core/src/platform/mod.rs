@@ -41,6 +41,12 @@ pub trait Platform: Send + Sync {
         Ok(())
     }
 
+    /// Gives the new version of a file everything that belongs to the old one, except its content
+    /// and its date.
+    fn keep_metadata(&self, old: &Path, new: &Path) -> io::Result<()> {
+        std::fs::set_permissions(new, old.metadata()?.permissions())
+    }
+
     /// Renames within a volume. Without `replace`, fails with `AlreadyExists` if `dst` exists.
     fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()>;
 

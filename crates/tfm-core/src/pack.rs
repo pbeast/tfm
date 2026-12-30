@@ -1,5 +1,6 @@
 //! Writing ZIP files, one entry after the other.
 
+use crate::archive::{Archive, is_safe_name};
 use crate::files::Meta;
 use crate::platform::CopyProgress;
 use chrono::{Datelike, Local, TimeZone, Timelike};
@@ -18,6 +19,9 @@ use zip::{AesMode, ZipArchive, ZipWriter};
 /// From here on, an entry gets the larger size fields, with some room for a file that grows.
 const LARGE: u64 = 0xF000_0000;
 const BLOCK: usize = 128 * 1024;
+/// The flags that the crate sets to match what it writes: encrypted, sizes after the content, and
+/// names in UTF-8.
+const KNOWN_FLAGS: u16 = 0x809;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Encryption {
@@ -61,6 +65,9 @@ impl Store for File {
 /// gives up the archive.
 pub type OnError = Box<dyn FnMut(&io::Error) -> bool>;
 
+/// Receives the bytes written so far for an entry that is kept; false gives up the archive.
+pub type OnKept = Box<dyn FnMut(u64) -> bool>;
+
 /// Hides failed writes from the `zip` crate. After one, the crate can't continue, and may even drop
 /// the entry before the one being written. So a write is tried until it works, or the archive is
 /// given up, and then nothing is written any more.
@@ -72,6 +79,8 @@ struct Output<S> {
     at: Option<u64>,
     on_error: OnError,
     given_up: bool,
+    /// Follows an entry that the crate copies in one call, and what is written of it.
+    watch: Option<(OnKept, u64)>,
 }
 
 impl<S: Store> Output<S> {
@@ -104,6 +113,10 @@ impl<S: Store> Output<S> {
         self.pos += n as u64;
         self.len = self.len.max(self.pos);
         self.at = Some(self.pos);
+        if let Some((progress, written)) = &mut self.watch {
+            *written += n as u64;
+            self.given_up |= !progress(*written);
+        }
         n
     }
 
@@ -120,7 +133,12 @@ struct Handle<S>(Rc<RefCell<Output<S>>>);
 
 impl<S: Store> Write for Handle<S> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        Ok(self.0.borrow_mut().write(buf))
+        let mut output = self.0.borrow_mut();
+        // Otherwise the crate would read the rest of the entry for nothing.
+        if output.given_up && output.watch.is_some() {
+            return Err(incomplete());
+        }
+        Ok(output.write(buf))
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -147,6 +165,9 @@ pub struct Packer<S: Store = File> {
     protection: Option<Protection>,
     /// The name and size of every entry, to check the finished archive.
     entries: Vec<(String, u64)>,
+    /// The flags that kept entries had, by their position here. The crate drops the ones it doesn't
+    /// know, but some are needed to unpack the entry.
+    flags: Vec<(usize, u16)>,
     /// An entry was lost, so the archive is of no use.
     broken: bool,
 }
@@ -206,10 +227,11 @@ fn incomplete() -> io::Error {
 impl<S: Store> Packer<S> {
     /// Writes to an empty file, which it also has to be able to read.
     pub fn new(store: S, protection: Option<Protection>, on_error: OnError) -> Packer<S> {
-        let output = Output { store, pos: 0, len: 0, at: Some(0), on_error, given_up: false };
+        let output =
+            Output { store, pos: 0, len: 0, at: Some(0), on_error, given_up: false, watch: None };
         let output = Rc::new(RefCell::new(output));
         let zip = ZipWriter::new(Handle(output.clone()));
-        Packer { zip, output, protection, entries: Vec::new(), broken: false }
+        Packer { zip, output, protection, entries: Vec::new(), flags: Vec::new(), broken: false }
     }
 
     pub fn add_dir(&mut self, name: &str, meta: &Meta) -> io::Result<()> {
@@ -284,6 +306,47 @@ impl<S: Store> Packer<S> {
         }
     }
 
+    /// How files are protected that are added from now on.
+    pub fn set_protection(&mut self, protection: Option<Protection>) {
+        self.protection = protection;
+    }
+
+    pub fn set_comment(&mut self, comment: &[u8]) -> io::Result<()> {
+        self.zip.set_raw_comment(comment.into()).map_err(explain)
+    }
+
+    /// Copies an entry of another archive as it is stored, under a new name if one is given. If
+    /// that fails, the archive is of no use.
+    pub fn keep(
+        &mut self,
+        archive: &Archive,
+        index: usize,
+        name: Option<&str>,
+        progress: OnKept,
+    ) -> io::Result<()> {
+        if self.broken {
+            return Err(incomplete());
+        }
+        self.output.borrow_mut().watch = Some((progress, 0));
+        let kept = archive.with_stored(index, |entry| {
+            let kept =
+                (name.map_or_else(|| entry.name().map(Into::into), |n| Ok(n.into())), entry.size());
+            match name {
+                Some(name) => self.zip.raw_copy_file_rename(entry, name)?,
+                None => self.zip.raw_copy_file(entry)?,
+            }
+            Ok((kept.0?, kept.1))
+        });
+        self.output.borrow_mut().watch = None;
+        self.broken = kept.is_err();
+        let (name, size) = kept?;
+        let flags = archive.flags(index)?;
+        if flags & !KNOWN_FLAGS != 0 {
+            self.flags.push((self.entries.len(), flags));
+        }
+        self.added(name, size)
+    }
+
     /// Checks whether an entry could be started. That also completes the one before, so if there
     /// still is an unfinished one, it is that one, and must not be removed.
     fn started(&mut self, result: ZipResult<()>) -> io::Result<()> {
@@ -310,7 +373,7 @@ impl<S: Store> Packer<S> {
 
     /// Completes the archive, waits until it is on the disk, and checks that everything is in it.
     pub fn finish(self) -> io::Result<()> {
-        let Packer { zip, output, entries, broken, .. } = self;
+        let Packer { zip, output, entries, flags, broken, .. } = self;
         // Without the crate's own writer, nothing else is written.
         zip.finish().map_err(explain)?;
         let mut output = output.borrow_mut();
@@ -318,6 +381,7 @@ impl<S: Store> Packer<S> {
         if broken || output.given_up {
             return Err(incomplete());
         }
+        restore_flags(&mut output.store, &flags)?;
         output.store.sync()?;
         output.store.rewind()?;
         let zip = ZipArchive::new(BufReader::new(&mut output.store)).map_err(explain)?;
@@ -328,6 +392,31 @@ impl<S: Store> Packer<S> {
         }
         if complete { Ok(()) } else { Err(incomplete()) }
     }
+}
+
+/// Gives kept entries the flags back that the crate dropped.
+fn restore_flags<S: Store>(store: &mut S, flags: &[(usize, u16)]) -> io::Result<()> {
+    if flags.is_empty() {
+        return Ok(());
+    }
+    store.rewind()?;
+    let zip = ZipArchive::new(BufReader::new(&mut *store)).map_err(explain)?;
+    let mut places = Vec::new();
+    for &(index, flags) in flags {
+        let entry = zip.by_index_data(index).map_err(explain)?;
+        places.push((entry.header_start() + 6, flags));
+        places.push((entry.central_header_start() + 8, flags));
+    }
+    drop(zip);
+    for (place, old) in places {
+        let mut now = [0; 2];
+        store.seek(SeekFrom::Start(place))?;
+        store.read_exact(&mut now)?;
+        let flags = (old & !KNOWN_FLAGS) | (u16::from_le_bytes(now) & KNOWN_FLAGS);
+        store.seek(SeekFrom::Start(place))?;
+        store.write_all(&flags.to_le_bytes())?;
+    }
+    Ok(())
 }
 
 /// The name of an entry, or an error if other programs would read it as another name.
@@ -347,6 +436,12 @@ pub fn entry_name(path: &Path) -> io::Result<String> {
             name.push('/');
         }
         name.push_str(part);
+    }
+    // What tfm wouldn't show in the archive must not get into it.
+    if !is_safe_name(&name) {
+        let text =
+            "This name can't be used in a ZIP file, because it is too long or leads elsewhere.";
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
     }
     Ok(name)
 }

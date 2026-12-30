@@ -45,7 +45,7 @@ const HELP: &str = "\
  F6   Ctrl+X   Move or rename
                Both: Ctrl+T creates a ZIP file, Ctrl+E changes its encryption
  F7   Ctrl+K   Make folder
- F8   Ctrl+D   Move to Trash
+ F8   Ctrl+D   Move to Trash (in a ZIP file: delete permanently)
  F9   Ctrl+L   Sort menu; there T opens the settings
  F10  exit     Quit (type exit on the command line)
  Shift+F6   Ctrl+R   Rename in place
@@ -57,8 +57,8 @@ const HELP: &str = "\
 Panels
  Tab         Other panel          Ctrl+U   Swap panels
  Enter       Open, run            Ctrl+\\   Root folder
-             On a ZIP file: go inside, to view files (F3) or copy
-             them out (F5). The command open name.zip uses its application
+             On a ZIP file: go inside. Everything but F4 works there
+             The command open name.zip uses its application
  Ctrl+PgUp   Parent folder        Ctrl+H   Hidden files on/off
  Ctrl+Q      Preview in the other panel; Tab there and back to scroll it
  Ctrl+]      Source or rendered view of Markdown, in the preview and viewer
@@ -278,12 +278,15 @@ fn title(kind: OpKind) -> &'static str {
         OpKind::Move => "Moving",
         OpKind::Trash => "Moving to Trash",
         OpKind::Delete => "Deleting",
+        OpKind::MakeDir => "Making a folder",
     }
 }
 
 fn percent(r: &RunningJob) -> Option<u16> {
     let p = r.job.progress();
-    let by_items = r.job.kind == OpKind::Delete || p.bytes_total == 0;
+    // In a ZIP file, deleting copies the rest after all items are done.
+    let deleting = r.job.kind == OpKind::Delete && p.items_done < p.items_total;
+    let by_items = deleting || p.bytes_total == 0;
     let (done, total) =
         if by_items { (p.items_done, p.items_total) } else { (p.bytes_done, p.bytes_total) };
     (!p.counting && total > 0).then(|| (done as f64 / total as f64 * 100.0).min(100.0) as u16)
@@ -702,7 +705,9 @@ fn draw_input(f: &mut Frame, d: &InputDialog, cursor: Cursor) -> Vec<(Rect, KeyE
     f.render_widget(Line::from(shorten(&d.label, label.width as usize)), label);
     let style = if d.input.is_fresh() { CURSOR } else { Style::new().underlined() };
     match d.purpose {
-        Purpose::Password { .. } => draw_text_input(f, &d.input.masked(), field, style, cursor),
+        Purpose::Password { .. } | Purpose::JobPassword(_) => {
+            draw_text_input(f, &d.input.masked(), field, style, cursor)
+        }
         _ => draw_text_input(f, &d.input, field, style, cursor),
     }
     let mut keys = vec![("Enter OK", KeyCode::Enter), ("Esc cancel", KeyCode::Esc)];

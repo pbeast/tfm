@@ -1,19 +1,27 @@
-//! Copying and moving into a new ZIP file.
+//! Copying and moving into a ZIP file, a new one or an existing one.
 
+use super::change::Change;
 use super::{
-    Answer, Cancelled, Choices, Question, Step, Worker, contains, lock_progress, remove_file,
-    temporary_name,
+    Answer, Cancelled, Choices, Conflict, Destination, Question, Step, Worker, contains,
+    lock_progress,
 };
-use crate::files::{FileKind, Meta};
-use crate::pack::{OnError, Packer, Protection, entry_name};
+use crate::files::{FileKind, Meta, is_zip_name};
+use crate::pack::{OnError, Protection, entry_name};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 /// Something that is completely in the archive, as it was when it was packed.
 type Packed = (PathBuf, Meta);
+
+/// What to do about the place of a new archive.
+enum Place {
+    Free,
+    Replace,
+    Add,
+}
 
 impl Worker {
     pub(super) fn pack(
@@ -26,30 +34,97 @@ impl Worker {
         if let Some(dir) = path.parent() {
             self.insist(dir, |_| fs::create_dir_all(dir))?;
         }
-        let mut replace = self.settle(sources, &mut path)?;
-        self.count(sources)?;
-        let tmp = temporary_name(&path);
-        let file = self.insist(&path, |_| {
-            OpenOptions::new().read(true).write(true).create_new(true).open(&tmp)
-        })?;
-        let packer = Packer::new(file, protection, self.on_write_error(&path));
-        let packed = self.write_archive(sources, &path, &tmp, packer).and_then(|packed| {
-            if !packed.is_empty() {
-                self.publish_archive(sources, &mut path, &tmp, &mut replace)?;
+        let mut replace = match self.settle(sources, &mut path, true)? {
+            Place::Free => false,
+            Place::Replace => true,
+            Place::Add => {
+                return self.pack_into(sources, &Destination::Into(path), protection, moving);
             }
-            Ok(packed)
-        });
-        // After a successful rename there is nothing left at the temporary name.
-        if !matches!(&packed, Ok(packed) if !packed.is_empty()) {
-            self.platform.discard(&tmp);
+        };
+        self.count(sources)?;
+        let mut change = self.new_change(&path, protection);
+        self.start_writing(&mut change)?;
+        let mut packed = Vec::new();
+        for src in sources {
+            let name = PathBuf::from(src.file_name().unwrap_or_default());
+            self.pack_item(&mut change, src, name, &mut packed)?;
         }
-        let packed = packed?;
+        self.enter(&path)?;
+        let origin = self.origin_of(sources);
+        let tmp = change.tmp();
+        let finished = change.finish().and_then(|()| match origin {
+            Some(origin) => self.platform.mark_origin(&origin, &tmp),
+            None => Ok(()),
+        });
+        if let Err(e) = finished {
+            return Err(self.stop(&path, self.platform.explain_error(&path, &e)));
+        }
         self.nothing_packed = packed.is_empty();
+        if packed.is_empty() {
+            return Ok(());
+        }
+        self.publish_archive(sources, &mut path, &tmp, &mut replace)?;
         if moving { self.delete_packed(packed) } else { Ok(()) }
     }
 
+    /// The archive that something is copied into, and the place inside.
+    pub(super) fn archive_for(&self, destination: &Destination) -> Option<(PathBuf, PathBuf)> {
+        match destination {
+            Destination::Into(path) => self.files.archive_of(path),
+            Destination::Exact(path) => {
+                self.files.archive_of(path).filter(|(_, inner)| !inner.as_os_str().is_empty())
+            }
+            Destination::Zip { .. } => None,
+        }
+    }
+
+    /// Copies or moves into an existing archive.
+    pub(super) fn pack_into(
+        &mut self,
+        sources: &[PathBuf],
+        destination: &Destination,
+        protection: Option<Protection>,
+        moving: bool,
+    ) -> Result<(), Cancelled> {
+        let Some((archive, inner)) = self.archive_for(destination) else { return Ok(()) };
+        let mut change = self.open_change(&archive, protection)?;
+        let folder_in = sources.iter().find_map(|src| self.folder_refusal(src, change.file()));
+        if let Some(message) = folder_in {
+            return Err(self.stop(&archive, message.into()));
+        }
+        let exact = matches!(destination, Destination::Exact(_));
+        let (folder, name) = match (exact, inner.parent()) {
+            (true, Some(folder)) => (folder, inner.file_name()),
+            _ => (inner.as_path(), None),
+        };
+        let folder = self.insist(&archive.join(folder), |_| change.resolve(folder))?;
+        // Moving within the archive only changes names.
+        let renamed = |src: &PathBuf| moving && change.holds(src).is_some();
+        let copied: Vec<_> = sources.iter().filter(|src| !renamed(src)).cloned().collect();
+        self.count(&copied)?;
+        self.expect_the_rest(&mut change);
+        let mut packed = Vec::new();
+        for src in sources {
+            let place = folder.join(name.or(src.file_name()).unwrap_or_default());
+            if moving && change.holds(src).is_some() {
+                self.move_within(&mut change, src, place)?;
+            } else {
+                self.pack_item(&mut change, src, place, &mut packed)?;
+            }
+        }
+        let origin = self.origin_of(sources);
+        self.commit(change, origin.as_deref())?;
+        if moving { self.delete_packed(packed) } else { Ok(()) }
+    }
+
+    /// The archive that the sources are in.
+    fn origin_of(&self, sources: &[PathBuf]) -> Option<PathBuf> {
+        let (archive, inner) = self.files.archive_of(sources.first()?)?;
+        (!inner.as_os_str().is_empty()).then_some(archive)
+    }
+
     /// Runs a step that the archive can't do without, until it succeeds. "Skip all" doesn't apply.
-    fn insist<T>(
+    pub(super) fn insist<T>(
         &mut self,
         path: &Path,
         mut f: impl FnMut(&mut Self) -> io::Result<T>,
@@ -70,15 +145,15 @@ impl Worker {
         }
     }
 
-    /// Says why the archive can't be created.
-    fn stop(&self, path: &Path, message: String) -> Cancelled {
+    /// Says why the archive can't be created or changed.
+    pub(super) fn stop(&self, path: &Path, message: String) -> Cancelled {
         let _ =
             self.ask(Question::Error { path: path.to_path_buf(), message, choices: Choices::Stop });
         Cancelled
     }
 
     /// Asks about writes that fail, for example because the disk is full.
-    fn on_write_error(&self, path: &Path) -> OnError {
+    pub(super) fn on_write_error(&self, path: &Path) -> OnError {
         let (talk, platform, path) = (self.talk.clone(), self.platform.clone(), path.to_path_buf());
         Box::new(move |e| {
             let message = platform.explain_error(&path, e);
@@ -112,22 +187,33 @@ impl Worker {
                 return Ok(());
             }
             // The destination appeared in the meantime, so ask about it.
-            *replace = self.settle(sources, path)?;
+            *replace = matches!(self.settle(sources, path, false)?, Place::Replace);
         }
     }
 
-    /// Finds out whether the archive can get this path, which the user may change. Returns whether
-    /// it replaces a file.
-    fn settle(&mut self, sources: &[PathBuf], path: &mut PathBuf) -> Result<bool, Cancelled> {
+    /// Finds out whether the archive can get this path, which the user may change. `add` allows
+    /// putting the sources into the archive that is there.
+    fn settle(
+        &mut self,
+        sources: &[PathBuf],
+        path: &mut PathBuf,
+        add: bool,
+    ) -> Result<Place, Cancelled> {
         loop {
             if let Some(message) = self.refusal(sources, path) {
                 return Err(self.stop(path, message.into()));
             }
-            let Ok(existing) = path.symlink_metadata() else { return Ok(false) };
+            let Ok(existing) = path.symlink_metadata() else { return Ok(Place::Free) };
             let can_overwrite = !existing.is_dir();
             let info = (&existing).into();
-            match self.ask(Question::ArchiveExists { path: path.clone(), info, can_overwrite })? {
-                Answer::Overwrite { .. } if can_overwrite => return Ok(true),
+            // Whether it is one, not only by its name.
+            let can_add =
+                add && can_overwrite && is_zip_name(path) && self.files.peek(path).is_ok();
+            let path_now = path.clone();
+            let question = Question::ArchiveExists { path: path_now, info, can_overwrite, can_add };
+            match self.ask(question)? {
+                Answer::Overwrite { .. } if can_overwrite => return Ok(Place::Replace),
+                Answer::Add if can_add => return Ok(Place::Add),
                 Answer::Rename(name) => path.set_file_name(name),
                 _ => {}
             }
@@ -142,83 +228,75 @@ impl Worker {
             if self.platform.same_file(file.as_deref().unwrap_or(src), path) {
                 return Some("The new ZIP file would replace something that goes into it.");
             }
-            let folder = src.symlink_metadata().is_ok_and(|m| m.is_dir());
-            (folder && contains(src, path))
-                .then_some("The new ZIP file can't be inside a folder that goes into it.")
+            self.folder_refusal(src, path)
         })
     }
 
-    /// Writes the complete archive, and returns what is in it.
-    fn write_archive(
-        &mut self,
-        sources: &[PathBuf],
-        path: &Path,
-        tmp: &Path,
-        mut packer: Packer,
-    ) -> Result<Vec<Packed>, Cancelled> {
-        let mut packed = Vec::new();
-        for src in sources {
-            let name = Path::new(src.file_name().unwrap_or_default());
-            self.pack_item(&mut packer, tmp, src, name, &mut packed)?;
+    /// Why an archive can't take a source from the disk.
+    fn folder_refusal(&self, src: &Path, archive: &Path) -> Option<&'static str> {
+        if self.platform.same_file(src, archive) {
+            return Some("A ZIP file can't go into itself.");
         }
-        self.enter(path)?;
-        let origin = sources.first().and_then(|s| self.files.archive_of(s));
-        let finished = packer.finish().and_then(|()| match origin {
-            Some((archive, inner)) if !inner.as_os_str().is_empty() => {
-                self.platform.mark_origin(&archive, tmp)
-            }
-            _ => Ok(()),
-        });
-        match finished {
-            Ok(()) => Ok(packed),
-            Err(e) => Err(self.stop(path, self.platform.explain_error(path, &e))),
-        }
+        let folder = src.symlink_metadata().is_ok_and(|m| m.is_dir());
+        (folder && contains(src, archive))
+            .then_some("The ZIP file can't be inside a folder that goes into it.")
     }
 
-    /// Adds an item under the given name. What is completely in the archive goes to `packed`, a
-    /// folder after everything in it.
+    /// Adds an item with the given path in the archive. What is completely there goes to `packed`,
+    /// a folder after everything in it.
     fn pack_item(
         &mut self,
-        packer: &mut Packer,
-        tmp: &Path,
+        change: &mut Change,
         src: &Path,
-        name: &Path,
+        mut place: PathBuf,
         packed: &mut Vec<Packed>,
     ) -> Step {
         self.enter(src)?;
-        // The unfinished archive itself, in a folder that has another path as well. Its name is
-        // unique.
-        if src.file_name() == tmp.file_name() {
+        // The unfinished archive itself, in a folder that has another path as well.
+        if change.is_temporary(src) {
             return Ok(false);
         }
-        let Some((mut meta, entry)) =
-            self.attempt(src, |w| Ok((w.files.metadata(src, false)?, entry_name(name)?)))?
-        else {
+        let Some(mut meta) = self.attempt(src, |w| w.files.metadata(src, false))? else {
+            return Ok(false);
+        };
+        let Some(merge) = self.find_room(change, src, &meta, &mut place)? else {
+            return Ok(false);
+        };
+        let Some(entry) = self.attempt(src, |_| entry_name(&place))? else {
             return Ok(false);
         };
         let mut complete = true;
         match meta.kind {
             FileKind::Dir => {
+                self.start_writing(change)?;
                 let children = self.attempt(src, |w| {
                     let children = w.files.children(src)?;
-                    packer.add_dir(&entry, &meta)?;
+                    if !merge {
+                        change.packer()?.add_dir(&entry, &meta)?;
+                        change.added(&place, &meta);
+                    }
                     Ok(children)
                 })?;
                 let Some(children) = children else { return Ok(false) };
                 for child in children {
-                    let name = name.join(child.file_name().unwrap_or_default());
-                    complete &= self.pack_item(packer, tmp, &child, &name, packed)?;
+                    let place = place.join(child.file_name().unwrap_or_default());
+                    complete &= self.pack_item(change, &child, place, packed)?;
                 }
             }
             FileKind::Link => {
-                let added = self
-                    .attempt(src, |w| packer.add_link(&entry, &w.files.link_target(src)?, &meta))?;
+                self.protect(change)?;
+                let added = self.attempt(src, |w| {
+                    change.packer()?.add_link(&entry, &w.files.link_target(src)?, &meta)
+                })?;
                 complete = added.is_some();
             }
-            FileKind::File => match self.pack_file(packer, src, &entry)? {
-                Some(now) => meta = now,
-                None => complete = false,
-            },
+            FileKind::File => {
+                self.protect(change)?;
+                match self.pack_file(change, src, &entry)? {
+                    Some(now) => meta = now,
+                    None => complete = false,
+                }
+            }
             FileKind::Special => {
                 let message = "Pipes, sockets and devices can't be packed.".to_string();
                 while self.failed(src, message.clone())? {}
@@ -227,15 +305,99 @@ impl Worker {
         }
         self.item_done(&meta);
         if complete {
+            if !meta.is_dir() {
+                change.added(&place, &meta);
+            }
             packed.push((src.to_path_buf(), meta));
         }
         Ok(complete)
     }
 
+    /// Moves an item to another place in the same archive.
+    fn move_within(&mut self, change: &mut Change, src: &Path, mut place: PathBuf) -> Step {
+        self.enter(src)?;
+        let Some((meta, from)) = self.attempt(src, |w| {
+            let from = change.holds(src).ok_or(io::ErrorKind::NotFound)?;
+            Ok((w.files.metadata(src, false)?, from))
+        })?
+        else {
+            return Ok(false);
+        };
+        let Some(merge) = self.find_room(change, src, &meta, &mut place)? else {
+            return Ok(false);
+        };
+        if !merge {
+            let named = self.attempt(src, |_| entry_name(&place))?.is_some();
+            if named {
+                // The one it replaces, if any.
+                change.remove(&place);
+                change.rename(&from, &place);
+            }
+            return Ok(named);
+        }
+        let Some(children) = self.attempt(src, |w| w.files.children(src))? else {
+            return Ok(false);
+        };
+        let mut complete = true;
+        for child in children {
+            let place = place.join(child.file_name().unwrap_or_default());
+            complete &= self.move_within(change, &child, place)?;
+        }
+        if complete {
+            change.remove(&from);
+        }
+        Ok(complete)
+    }
+
+    /// Makes sure that an item can get its place in the archive, which the user may change.
+    /// Returns whether it is a folder that goes into an existing one, or `None` to skip the item.
+    fn find_room(
+        &mut self,
+        change: &Change,
+        src: &Path,
+        meta: &Meta,
+        place: &mut PathBuf,
+    ) -> Result<Option<bool>, Cancelled> {
+        let from = change.holds(src);
+        loop {
+            let problem = match &from {
+                Some(from) if from == place => {
+                    Some("The source and the destination are the same file.")
+                }
+                Some(from) if meta.is_dir() && place.starts_with(from) => {
+                    Some("A folder can't be copied or moved into itself.")
+                }
+                _ => None,
+            };
+            if let Some(message) = problem {
+                while self.failed(src, message.into())? {}
+                return Ok(None);
+            }
+            let Some((existing, replaceable)) = change.lookup(place) else {
+                return Ok(Some(false));
+            };
+            if meta.is_dir() && existing.is_dir {
+                return Ok(Some(true));
+            }
+            let can_overwrite = replaceable && !meta.is_dir() && !existing.is_dir;
+            let mut shown = change.path.join(&*place);
+            match self.conflict(src, meta, &mut shown, existing, can_overwrite)? {
+                Conflict::Replace => return Ok(Some(false)),
+                Conflict::Skip => {
+                    self.skip(meta);
+                    return Ok(None);
+                }
+                Conflict::LookAgain => {
+                    place.set_file_name(shown.file_name().unwrap_or_default());
+                }
+            }
+        }
+    }
+
     /// Returns the metadata from just before the file was read.
     fn pack_file(
         &mut self,
-        packer: &mut Packer,
+        change: &mut Change,
         src: &Path,
         entry: &str,
     ) -> Result<Option<Meta>, Cancelled> {
@@ -246,6 +408,7 @@ impl Worker {
             if meta.kind != FileKind::File {
                 return Err(io::Error::other("This isn't the same file any more."));
             }
+            let packer = change.packer()?;
             let result = w.files.read(src, &mut |from| {
                 packer.add_file(entry, &meta, from, &mut |copied| {
                     lock_progress(&w.shared).bytes_done = before + copied;
@@ -264,7 +427,8 @@ impl Worker {
         for (path, before) in packed {
             self.enter(&path)?;
             let deleted = if before.is_dir() {
-                !kept.contains(&path) && self.attempt(&path, |_| fs::remove_dir(&path))?.is_some()
+                !kept.contains(&path)
+                    && self.attempt(&path, |w| w.remove_source(&path, true))?.is_some()
             } else {
                 self.delete_unchanged(&path, &before)?
             };
@@ -282,7 +446,7 @@ impl Worker {
                 let text = "This file changed after it was packed, so it wasn't deleted.";
                 return Err(io::Error::other(text));
             }
-            remove_file(path)
+            w.remove_source(path, false)
         })?;
         Ok(deleted.is_some())
     }

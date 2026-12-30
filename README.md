@@ -24,16 +24,20 @@ favorites, F6 renames a favorite, F8 removes it from the list and Shift+↑/↓ 
 
 **Space** selects the current file or folder and moves to the next one, as long as the command line is empty.
 
-**ZIP files:** Enter goes inside, where viewing (F3), the preview, selecting and copying out (F5) work as in a folder. A
-protected archive asks for its password first. To open one in its application instead, type `open name.zip`.
+**ZIP files:** Enter goes inside, where viewing (F3), the preview, selecting, copying (F5), moving (F6), renaming
+(Shift+F6) and making folders (F7) work as in a folder. F8 deletes permanently there, because a ZIP file has no Trash. To
+edit a file (F4), copy it out first. A protected archive asks for its password, and files added to it get the same one. To open one in its application instead, type `open name.zip`.
 
 To create a ZIP file, copy (F5) or move (F6) and turn on "Create a ZIP file" with **Ctrl+T**. A destination ending in
 `.zip` is the new file; in any other folder it is called `Archive.zip`. Moving deletes the originals once the ZIP file is
 complete. With a password the files are encrypted with AES-256, which some apps can't open, such as macOS's `unzip`.
 **Ctrl+E** switches to Legacy, which almost every app opens, but which is easy to crack. File names stay visible either way, and with
 AES-256 also where links lead.
-Finder tags and other extended attributes aren't kept, so moving into a ZIP file loses them. Files in an existing ZIP file
-can't be changed yet.
+Finder tags and other extended attributes aren't kept, so moving into a ZIP file loses them.
+If the ZIP file exists, tfm asks whether to add to it or overwrite it.
+
+Every change writes the whole ZIP file anew and then replaces the old one, so it needs that much free space, and a large
+one takes a moment. Until then the old one stays as it was, also if you cancel.
 
 **Shift+F9** (or **Ctrl+L**, then T) opens the settings, to choose a colour theme. Light: Catppuccin Latte,
 Solarized Light. Dark: Ayu Dark, Catppuccin Macchiato and Mocha, Dracula, Everforest Dark, GitHub Dark, Gruvbox Dark,

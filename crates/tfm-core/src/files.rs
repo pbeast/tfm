@@ -7,7 +7,7 @@
 use crate::archive::{Archive, Unlock};
 use crate::panel::{Entry, Kind};
 use crate::platform::{CopyProgress, Platform};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
@@ -203,6 +203,18 @@ pub enum Entered {
     },
 }
 
+/// The right to change an archive, until it is dropped.
+pub struct ArchiveLock {
+    path: PathBuf,
+    changing: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+impl Drop for ArchiveLock {
+    fn drop(&mut self) {
+        lock(&self.changing).remove(&self.path);
+    }
+}
+
 /// Everything tfm can read. Cloning is cheap, and the clones share the open archives.
 #[derive(Clone)]
 pub struct Files {
@@ -211,12 +223,20 @@ pub struct Files {
     archives: Arc<Mutex<HashMap<PathBuf, Arc<Archive>>>>,
     /// Kept only in memory, for as long as tfm runs.
     passwords: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// The archives that operations are changing.
+    changing: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl From<Arc<dyn Platform>> for Files {
     fn from(platform: Arc<dyn Platform>) -> Files {
         let disk = Arc::new(Disk(platform.clone()));
-        Files { platform, disk, archives: Arc::default(), passwords: Arc::default() }
+        Files {
+            platform,
+            disk,
+            archives: Arc::default(),
+            passwords: Arc::default(),
+            changing: Arc::default(),
+        }
     }
 }
 
@@ -263,8 +283,13 @@ impl Files {
         if let Some(archive) = self.opened(path) {
             return Ok(archive);
         }
-        let password = lock(&self.passwords).get(path).cloned();
-        Archive::open(path, self.platform.clone(), password).map(Arc::new)
+        let archive = Archive::open(path, self.platform.clone())?;
+        let known = lock(&self.passwords).get(path).cloned();
+        if let Some(password) = known {
+            // It may be another archive now. If the password doesn't fit, this one stays locked.
+            let _ = archive.unlock(&password);
+        }
+        Ok(Arc::new(archive))
     }
 
     fn archive(&self, path: &Path) -> io::Result<Arc<Archive>> {
@@ -297,6 +322,25 @@ impl Files {
             }
             Unlock::WrongPassword => Ok(Entered::NeedsPassword { wrong }),
         }
+    }
+
+    /// Returns `None` if another operation is changing the archive. Links have to be resolved.
+    pub fn lock_archive(&self, path: &Path) -> Option<ArchiveLock> {
+        let free = lock(&self.changing).insert(path.to_path_buf());
+        free.then(|| ArchiveLock { path: path.to_path_buf(), changing: self.changing.clone() })
+    }
+
+    /// Reads the list of an archive again after a change, if it is open. `password` is that of new
+    /// files in an archive that had none.
+    pub fn refresh(&self, path: &Path, password: Option<String>) {
+        if !lock(&self.archives).contains_key(path) {
+            return;
+        }
+        if let Some(password) = password {
+            lock(&self.passwords).insert(path.to_path_buf(), password);
+        }
+        // If this fails, the panel finds out.
+        let _ = self.archive(path);
     }
 
     /// Closes the archives that none of these folders is in, so that their volumes can be ejected.

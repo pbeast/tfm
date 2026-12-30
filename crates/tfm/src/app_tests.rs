@@ -1486,16 +1486,13 @@ fn a_damaged_zip_is_reported() {
 }
 
 #[test]
-fn nothing_changes_inside_a_zip() {
+fn f4_and_commands_are_refused_in_a_zip() {
     let mut t = Test::with_zip(None);
     let before = fs::read(t.path("left/a.zip")).unwrap();
     t.press(KeyCode::Enter);
     t.wait();
     t.on("in.txt");
-    let shift = |n| KeyEvent::new(KeyCode::F(n), KeyModifiers::SHIFT);
-    let keys = [4, 6, 7, 8].map(|n| KeyCode::F(n).into()).into_iter();
-    let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
-    for key in keys.chain([shift(6), shift(8), alt_enter]) {
+    for key in [KeyCode::F(4).into(), KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)] {
         assert!(t.app.key(key).is_none());
         assert!(t.app.dialog.is_none() && t.app.notice.is_some(), "{key:?}");
     }
@@ -1503,16 +1500,238 @@ fn nothing_changes_inside_a_zip() {
     t.text("rm -rf *");
     assert!(t.press(KeyCode::Enter).is_none());
     assert_eq!(t.app.command.text(), "rm -rf *");
-    t.press(KeyCode::Esc);
-    // Copying into it, from the other panel.
-    t.press(KeyCode::Tab);
-    fs::write(t.path("right/new"), "new").unwrap();
+    assert_eq!(fs::read(t.path("left/a.zip")).unwrap(), before);
+}
+
+impl Test {
+    /// Is in left/a.zip, with the file "new" in the right panel.
+    fn in_zip(password: Option<&str>) -> Test {
+        let mut t = Test::with_zip(password);
+        fs::write(t.path("right/new"), "new").unwrap();
+        t.press(KeyCode::Enter);
+        t.wait();
+        if let Some(password) = password {
+            t.text(password);
+            t.press(KeyCode::Enter);
+            t.wait();
+        }
+        t.app.reload();
+        assert_eq!(t.here(), t.path("left/a.zip"));
+        t
+    }
+
+    /// The names that a panel shows, sorted.
+    fn shown(&self, panel: usize) -> Vec<String> {
+        let entries = self.app.panels[panel].panel.entries();
+        let mut names: Vec<_> =
+            entries.filter(|e| e.kind != Kind::Parent).map(|e| e.display_name()).collect();
+        names.sort();
+        names
+    }
+
+    fn shift_f(&mut self, n: u8) {
+        self.app.key(KeyEvent::new(KeyCode::F(n), KeyModifiers::SHIFT));
+    }
+}
+
+#[test]
+fn f5_into_a_zip() {
+    // Also into a protected one, whose password is known after entering it.
+    for password in [None, Some("right")] {
+        let mut t = Test::in_zip(password);
+        t.press(KeyCode::Tab);
+        t.on("new");
+        t.press(KeyCode::F(5));
+        t.press(KeyCode::Enter);
+        t.finish_jobs();
+        assert!(t.app.dialog.is_none());
+        assert_eq!(t.shown(0), ["doc.md", "in.txt", "new", "sub"]);
+        assert!(t.path("right/new").exists());
+    }
+}
+
+#[test]
+fn copies_to_a_new_name_or_a_folder_in_a_zip() {
+    let mut t = Test::in_zip(None);
+    t.on("in.txt");
+    for typed in ["other", "sub", "deep/er/"] {
+        t.press(KeyCode::F(5));
+        t.ctrl('y');
+        t.text(typed);
+        t.press(KeyCode::Enter);
+        t.finish_jobs();
+        assert!(t.app.dialog.is_none(), "{typed}");
+    }
+    assert_eq!(t.shown(0), ["deep", "doc.md", "in.txt", "other", "sub"]);
+    assert_eq!(t.zip_names("left/a.zip/sub"), ["deep.txt", "in.txt"]);
+    assert_eq!(t.zip_names("left/a.zip/deep/er"), ["in.txt"]);
+}
+
+#[test]
+fn f6_out_of_a_zip() {
+    let mut t = Test::in_zip(None);
+    t.on("sub");
+    t.press(KeyCode::F(6));
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(fs::read(t.path("right/sub/deep.txt")).unwrap(), b"deep");
+    assert_eq!(t.shown(0), ["doc.md", "in.txt"]);
+    assert_eq!(t.shown(1), ["new", "sub"]);
+}
+
+#[test]
+fn renames_in_a_zip() {
+    let mut t = Test::in_zip(None);
+    t.on("sub");
+    t.shift_f(6);
+    t.ctrl('y');
+    t.text("renamed");
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(t.shown(0), ["doc.md", "in.txt", "renamed"]);
+    assert_eq!(t.zip_names("left/a.zip/renamed"), ["deep.txt"]);
+}
+
+#[test]
+fn a_free_name_is_suggested_in_a_zip() {
+    let mut t = Test::in_zip(None);
+    fs::write(t.path("right/in.txt"), "other").unwrap();
     t.app.reload();
+    t.press(KeyCode::Tab);
+    for expected in ["in (2).txt", "in (3).txt"] {
+        t.on("in.txt");
+        t.press(KeyCode::F(5));
+        t.press(KeyCode::Enter);
+        t.press(KeyCode::Char('r'));
+        t.press(KeyCode::Enter);
+        t.finish_jobs();
+        assert!(t.shown(0).iter().any(|n| n == expected), "{expected}: {:?}", t.shown(0));
+    }
+}
+
+#[test]
+fn f7_in_a_zip_moves_to_the_folder() {
+    let mut t = Test::in_zip(None);
+    t.press(KeyCode::F(7));
+    t.text("made/deeper");
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(t.app.panel().current().unwrap().name, "made");
+    assert_eq!(t.zip_names("left/a.zip/made"), ["deeper"]);
+    t.press(KeyCode::F(7));
+    t.text("sub");
+    t.press(KeyCode::Enter);
+    assert!(t.screen(100, 30).contains("This name already exists"));
+}
+
+#[test]
+fn f8_in_a_zip_deletes_permanently() {
+    for shift in [false, true] {
+        let mut t = Test::in_zip(None);
+        t.on("in.txt");
+        if shift {
+            t.shift_f(8)
+        } else {
+            drop(t.press(KeyCode::F(8)))
+        }
+        let screen = t.screen(100, 30);
+        assert!(
+            screen.contains("Permanently delete") && screen.contains("has no Trash"),
+            "{screen}"
+        );
+        // Enter alone deletes nothing.
+        assert_eq!(t.choice().focus, 1);
+        t.press(KeyCode::Char('d'));
+        t.finish_jobs();
+        assert_eq!(t.shown(0), ["doc.md", "sub"]);
+    }
+}
+
+#[test]
+fn both_panels_show_the_change() {
+    let mut t = Test::in_zip(None);
+    let zip = t.path("left/a.zip");
+    t.press(KeyCode::Tab);
+    t.app.open_dir(&zip);
+    t.wait();
+    t.on("in.txt");
+    t.press(KeyCode::F(8));
+    t.press(KeyCode::Char('d'));
+    t.finish_jobs();
+    assert_eq!((t.shown(0), t.shown(1)), (t.shown(1), vec!["doc.md".into(), "sub".into()]));
+}
+
+#[test]
+fn a_new_zip_cant_be_created_in_a_zip() {
+    let mut t = Test::in_zip(None);
+    t.press(KeyCode::Tab);
     t.on("new");
     t.press(KeyCode::F(5));
+    t.ctrl('t');
     t.press(KeyCode::Enter);
-    assert!(t.screen(100, 30).contains("can't change ZIP files"));
-    assert_eq!(fs::read(t.path("left/a.zip")).unwrap(), before);
+    assert!(t.screen(100, 30).contains("tfm can't create a ZIP file inside another one."));
+    assert!(t.app.jobs.is_empty());
+}
+
+#[test]
+fn asks_for_the_password_when_adding() {
+    let mut t = Test::with_zip(Some("right"));
+    fs::write(t.path("right/new"), "new").unwrap();
+    t.app.reload();
+    let start = |t: &mut Test| {
+        t.on("new");
+        t.press(KeyCode::F(5));
+        t.text("../left/a.zip/");
+        t.press(KeyCode::Enter);
+    };
+    t.press(KeyCode::Tab);
+    start(&mut t);
+    let screen = t.screen(100, 30);
+    assert!(screen.contains("Password for \"a.zip\""), "{screen}");
+    // Nothing typed asks again, and so does a wrong one.
+    t.press(KeyCode::Enter);
+    t.text("wrong");
+    let screen = t.screen(100, 30);
+    assert!(screen.contains("•••••") && !screen.contains("wrong"), "{screen}");
+    t.press(KeyCode::Enter);
+    t.until("Wrong password");
+    // Esc cancels the operation.
+    t.press(KeyCode::Esc);
+    t.finish_jobs();
+    assert_eq!(t.zip_names("left/a.zip"), ["doc.md", "in.txt", "sub"]);
+
+    start(&mut t);
+    t.text("right");
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(t.zip_names("left/a.zip"), ["doc.md", "in.txt", "new", "sub"]);
+}
+
+impl Test {
+    fn until(&mut self, text: &str) {
+        let start = Instant::now();
+        while !self.screen(100, 30).contains(text) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no {text:?}");
+            self.app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+}
+
+#[test]
+fn adds_to_an_existing_zip() {
+    let mut t = Test::with_zip(None);
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.ctrl('y');
+    t.text("a.zip");
+    t.ctrl('t');
+    t.press(KeyCode::Enter);
+    let labels: Vec<_> = t.choice().buttons.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(labels, ["Overwrite", "Add to it", "Rename", "Cancel"]);
+    t.press(KeyCode::Char('a'));
+    t.finish_jobs();
+    assert_eq!(t.zip_names("left/a.zip"), ["doc.md", "in.txt", "one.txt", "sub"]);
 }
 
 #[test]
@@ -1788,4 +2007,24 @@ fn everything_fits_on_small_screens() {
         }
         assert!(!screen.contains("secret"));
     }
+}
+
+#[test]
+fn two_dots_after_a_zip_lead_to_its_folder() {
+    let mut t = Test::in_zip(None);
+    t.press(KeyCode::Tab);
+    t.on("new");
+    t.press(KeyCode::F(6));
+    t.press(KeyCode::End);
+    t.text("../");
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(fs::read(t.path("left/new")).unwrap(), b"new");
+    assert_eq!(t.shown(0), ["doc.md", "in.txt", "sub"]);
+    // Making a folder as well.
+    t.press(KeyCode::F(7));
+    t.text("../left/a.zip/../made");
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert!(t.path("left/made").is_dir());
 }

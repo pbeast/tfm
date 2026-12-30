@@ -327,28 +327,6 @@ fn damaged_content_is_reported() {
 }
 
 #[test]
-fn nothing_inside_can_be_moved_or_deleted() {
-    let t = Test::new();
-    t.zip(&[("x", "1")]);
-    let before = fs::read(t.path("a.zip")).unwrap();
-    for kind in [OpKind::Move, OpKind::Delete, OpKind::Trash] {
-        let destination = Some(Destination::Into(t.path("out")));
-        let request = Request { kind, sources: vec![t.path("a.zip/x")], destination };
-        let mut job = Job::start(t.files.clone(), request);
-        let question = loop {
-            match job.poll() {
-                Some(Event::Question(q)) => break q,
-                Some(Event::Finished(_)) => panic!("{kind:?} did something"),
-                None => std::thread::sleep(Duration::from_millis(1)),
-            }
-        };
-        assert!(matches!(question, Question::Error { .. }));
-    }
-    assert_eq!(fs::read(t.path("a.zip")).unwrap(), before);
-    assert!(!t.path("out/x").exists());
-}
-
-#[test]
 fn previews_what_is_inside() {
     let t = Test::new();
     t.zip(&[("sub/a.txt", "hello"), ("sub/deep/b", "12"), ("c", "3")]);

@@ -232,3 +232,264 @@ fn links_are_only_encrypted_with_legacy() {
         assert_eq!(zip.by_index_data(1).unwrap().encrypted(), encrypted, "{method:?}");
     }
 }
+
+// --- Keeping entries of another archive ---
+
+/// How an entry is stored, without unpacking it.
+#[derive(Debug, PartialEq)]
+struct Raw {
+    name: Vec<u8>,
+    content: Vec<u8>,
+    crc: u32,
+    size: u64,
+    date: Option<zip::DateTime>,
+    exact: Option<u32>,
+    mode: Option<u32>,
+    comment: String,
+    encrypted: bool,
+    utf8: bool,
+}
+
+fn raw(path: &Path) -> Vec<Raw> {
+    let mut zip = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+    (0..zip.len())
+        .map(|i| {
+            let mut f = zip.by_index_raw(i).unwrap();
+            let mut content = Vec::new();
+            f.read_to_end(&mut content).unwrap();
+            let exact = f.extra_data_fields().find_map(|field| match field {
+                zip::ExtraField::ExtendedTimestamp(t) => t.mod_time(),
+                _ => None,
+            });
+            Raw {
+                name: f.name_raw().to_vec(),
+                content,
+                crc: f.crc32(),
+                size: f.size(),
+                date: f.last_modified(),
+                exact,
+                mode: f.unix_mode(),
+                comment: f.comment().to_string(),
+                encrypted: f.encrypted(),
+                utf8: f.name_raw().is_ascii() || std::str::from_utf8(f.name_raw()).is_ok(),
+            }
+        })
+        .collect()
+}
+
+impl Test {
+    /// Copies every entry of old.zip to a.zip, under the name that `rename` gives.
+    fn keep_all(&self, rename: impl Fn(usize) -> Option<&'static str>) -> io::Result<()> {
+        let old = self.files.peek(&self.path("old.zip")).unwrap();
+        let mut p = self.packer(None);
+        for stored in old.stored().unwrap() {
+            p.keep(&old, stored.index, rename(stored.index), Box::new(|_| true))?;
+        }
+        p.finish()
+    }
+
+    fn old(&self, write: impl FnOnce(&mut Packer)) {
+        let mut p = self.packer(None);
+        write(&mut p);
+        p.finish().unwrap();
+        fs::rename(self.path("a.zip"), self.path("old.zip")).unwrap();
+    }
+}
+
+fn protect(p: &mut Packer, method: Encryption) {
+    p.set_protection(Some(Protection { method, password: "x".into() }));
+}
+
+#[test]
+fn keeps_entries_as_stored() {
+    let t = Test::new();
+    t.old(|p| {
+        p.add_dir("d", &meta(FileKind::Dir, 0, 0o750)).unwrap();
+        add(p, "d/plain", &b"hello ".repeat(100));
+        p.add_link("d/link", Path::new("plain"), &meta(FileKind::Link, 0, 0o755)).unwrap();
+        protect(p, Encryption::Aes256);
+        add(p, "aes", b"secret");
+        protect(p, Encryption::Legacy);
+        add(p, "legacy", b"secret");
+        p.add_link("legacy link", Path::new("d"), &meta(FileKind::Link, 0, 0o755)).unwrap();
+    });
+    t.keep_all(|_| None).unwrap();
+    assert_eq!(raw(&t.path("a.zip")), raw(&t.path("old.zip")));
+    t.files.enter(&t.path("a.zip"), Some("x".into())).unwrap();
+    assert_eq!(t.read("a.zip/aes"), b"secret");
+    assert_eq!(t.read("a.zip/legacy"), b"secret");
+    assert_eq!(t.read("a.zip/d/link"), b"hello ".repeat(100));
+}
+
+#[test]
+fn keeps_entries_of_other_programs() {
+    let t = Test::new();
+    fs::write(t.path("old.zip"), include_bytes!("archives/zipcrypto.zip")).unwrap();
+    t.keep_all(|_| None).unwrap();
+    assert_eq!(raw(&t.path("a.zip")), raw(&t.path("old.zip")));
+
+    // Stored without compression, with comments and without permissions.
+    let t = Test::new();
+    let mut w = zip::ZipWriter::new(File::create(t.path("old.zip")).unwrap());
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .into_full_options()
+        .with_file_comment("a remark");
+    w.start_file("stored", options).unwrap();
+    io::Write::write_all(&mut w, b"as it is").unwrap();
+    w.finish().unwrap();
+    t.keep_all(|_| None).unwrap();
+    let kept = raw(&t.path("a.zip"));
+    assert_eq!(kept, raw(&t.path("old.zip")));
+    assert_eq!(
+        (kept[0].comment.as_str(), kept[0].content.as_slice()),
+        ("a remark", &b"as it is"[..])
+    );
+}
+
+#[test]
+fn keeps_under_a_new_name() {
+    let t = Test::new();
+    t.old(|p| {
+        add(p, "plain", b"hello");
+        protect(p, Encryption::Aes256);
+        add(p, "aes", b"secret");
+        protect(p, Encryption::Legacy);
+        add(p, "legacy", b"secret");
+    });
+    t.keep_all(|i| Some(["é日/1", "é日/2", "é日/3"][i])).unwrap();
+    t.files.enter(&t.path("a.zip"), Some("x".into())).unwrap();
+    assert_eq!(t.read("a.zip/é日/1"), b"hello");
+    assert_eq!(t.read("a.zip/é日/2"), b"secret");
+    assert_eq!(t.read("a.zip/é日/3"), b"secret");
+}
+
+/// Replaces bytes in old.zip.
+fn patch(t: &Test, f: impl FnOnce(&mut Vec<u8>)) {
+    let mut bytes = fs::read(t.path("old.zip")).unwrap();
+    f(&mut bytes);
+    fs::write(t.path("old.zip"), bytes).unwrap();
+}
+
+#[test]
+fn keeps_names_that_arent_utf8() {
+    let t = Test::new();
+    t.old(|p| add(p, "caf~.txt", b"hello"));
+    patch(&t, |b| b.iter_mut().filter(|b| **b == b'~').for_each(|b| *b = 0x82));
+    assert_eq!(t.read("old.zip/café.txt"), b"hello");
+    t.keep_all(|_| None).unwrap();
+    assert_eq!(raw(&t.path("a.zip")), raw(&t.path("old.zip")));
+    assert_eq!(t.read("a.zip/café.txt"), b"hello");
+}
+
+#[test]
+fn keeps_what_it_cant_unpack() {
+    let t = Test::new();
+    t.old(|p| add(p, "odd", b"hello"));
+    patch(&t, |b| {
+        let at = |b: &[u8], magic: &[u8]| b.windows(4).position(|w| w == magic).unwrap();
+        let (local, central) = (at(b, b"PK\x03\x04"), at(b, b"PK\x01\x02"));
+        (b[local + 8], b[central + 10]) = (97, 97);
+    });
+    t.keep_all(|_| None).unwrap();
+    assert_eq!(raw(&t.path("a.zip")), raw(&t.path("old.zip")));
+}
+
+#[test]
+fn giving_up_while_keeping_fails() {
+    let t = Test::new();
+    t.old(|p| add(p, "big", &noise(500_000)));
+    let old = t.files.peek(&t.path("old.zip")).unwrap();
+    let mut p = t.packer(None);
+    let last = std::rc::Rc::new(std::cell::Cell::new(0));
+    let seen = last.clone();
+    let progress = Box::new(move |n| {
+        seen.set(n);
+        n < 100_000
+    });
+    assert!(p.keep(&old, 0, None, progress).is_err());
+    assert!((100_000..400_000).contains(&last.get()), "{}", last.get());
+    assert!(p.finish().is_err());
+}
+
+#[test]
+fn tells_how_an_archive_is_protected() {
+    let t = Test::new();
+    t.old(|p| add(p, "a", b"hello"));
+    assert_eq!(t.files.peek(&t.path("old.zip")).unwrap().encryption(), None);
+    for method in [Encryption::Legacy, Encryption::Aes256] {
+        let t = Test::new();
+        let zip = t.path("old.zip");
+        t.old(|p| {
+            add(p, "a", b"hello");
+            protect(p, method);
+            add(p, "b", b"hello");
+        });
+        let old = t.files.peek(&zip).unwrap();
+        assert_eq!((old.encryption(), old.protection()), (Some(method), None));
+        t.files.enter(&zip, Some("x".into())).unwrap();
+        let known = t.files.peek(&zip).unwrap().protection();
+        assert_eq!(known, Some(Protection { method, password: "x".into() }));
+    }
+}
+
+#[test]
+fn lists_every_entry_and_follows_links() {
+    let t = Test::new();
+    t.old(|p| {
+        add(p, "d//a", b"1");
+        add(p, "d/a", b"22");
+        add(p, "../out", b"3");
+        p.add_dir("e", &meta(FileKind::Dir, 0, 0o755)).unwrap();
+        p.add_link("l", Path::new("e"), &meta(FileKind::Link, 0, 0o755)).unwrap();
+    });
+    let old = t.files.peek(&t.path("old.zip")).unwrap();
+    let stored = old.stored().unwrap();
+    let paths: Vec<_> = stored.iter().map(|s| (s.path.as_deref(), s.is_dir)).collect();
+    let p = |p| Some(Path::new(p));
+    let expected =
+        [(p("d/a"), false), (p("d/a"), false), (None, false), (p("e"), true), (p("l"), false)];
+    assert_eq!(paths, expected);
+    assert_eq!(old.resolve(Path::new("l")).unwrap(), Path::new("e"));
+    assert_eq!(old.resolve(Path::new("")).unwrap(), Path::new(""));
+    assert!(old.resolve(Path::new("none")).is_err());
+    assert!(!old.has_prefix().unwrap());
+    patch(&t, |b| drop(b.splice(0..0, *b"#!/bin/sh")));
+    assert!(t.files.peek(&t.path("old.zip")).unwrap().has_prefix().unwrap());
+}
+
+/// Old compression methods need them to be unpacked, for example.
+#[test]
+fn keeps_flags_that_the_crate_doesnt_know() {
+    const KNOWN: u16 = 0x809;
+    let t = Test::new();
+    t.old(|p| {
+        add(p, "odd", b"hello");
+        add(p, "plain", b"hello");
+        protect(p, Encryption::Legacy);
+        add(p, "legacy", b"secret");
+    });
+    patch(&t, |b| {
+        let at = |b: &[u8], magic: &[u8]| b.windows(4).position(|w| w == magic).unwrap();
+        let (local, central) = (at(b, b"PK\x03\x04"), at(b, b"PK\x01\x02"));
+        for at in [local + 6, central + 8] {
+            b[at] |= 0x46;
+        }
+    });
+    let flags = |zip: &str| {
+        let bytes = fs::read(t.path(zip)).unwrap();
+        let zip = zip::ZipArchive::new(File::open(t.path(zip)).unwrap()).unwrap();
+        let read = |at: u64| u16::from_le_bytes([bytes[at as usize], bytes[at as usize + 1]]);
+        (0..zip.len())
+            .map(|i| {
+                let e = zip.by_index_data(i).unwrap();
+                (read(e.header_start() + 6), read(e.central_header_start() + 8))
+            })
+            .collect::<Vec<_>>()
+    };
+    t.keep_all(|_| None).unwrap();
+    assert_eq!(flags("a.zip"), flags("old.zip"));
+    assert_eq!(flags("a.zip")[0].0 & !KNOWN, 0x46);
+    t.files.enter(&t.path("a.zip"), Some("x".into())).unwrap();
+    assert_eq!(t.read("a.zip/legacy"), b"secret");
+}

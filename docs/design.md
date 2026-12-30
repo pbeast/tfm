@@ -11,7 +11,7 @@ It targets macOS first; Windows support comes later.
 - Never lose data silently: nothing is overwritten or permanently deleted without an explicit answer.
 
 Not in v1: plugins, Windows Recycle Bin.
-After v1: extended Git support, file previews, fuzzy search, remote files, changing archives.
+After v1: extended Git support, file previews, fuzzy search, remote files.
 
 ## Structure
 
@@ -20,7 +20,7 @@ After v1: extended Git support, file previews, fuzzy search, remote files, chang
 | `crates/tfm-core` | Panels, masks, file operations, viewer model, themes, configuration file. No terminal code. |
 | `crates/tfm-core/src/platform` | The `Platform` trait and one implementation per system. All OS-specific file code is here. |
 | `crates/tfm-core/src/files.rs` | `Files`: reading files wherever they are. Finds the `Source` of a path: the disk or an archive. |
-| `crates/tfm-core/src/pack.rs` | `Packer`: writes ZIP files. `ops/packing.rs` copies and moves into them. |
+| `crates/tfm-core/src/pack.rs` | `Packer`: writes ZIP files. `ops/packing.rs` copies and moves into them, and `ops/change.rs` changes existing ones. |
 | `crates/tfm` | The `tfm` program: ratatui + crossterm drawing, keys, dialogs, running commands. |
 
 Approaches considered: one crate with modules (simpler, but nothing stops UI code leaking into file operations);
@@ -43,7 +43,7 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | F6 | Ctrl+X | Move/rename; the same dialog |
 | Shift+F6 | Ctrl+R | Rename in place |
 | F7 | Ctrl+K | Make folder |
-| F8 | Ctrl+D | Move to Trash |
+| F8 | Ctrl+D | Move to Trash; in a ZIP file, delete permanently |
 | Shift+F8 | Ctrl+W | Delete permanently |
 | F9 | Ctrl+L | Sort menu |
 | Shift+F9 | Ctrl+L, then t | Settings |
@@ -166,8 +166,8 @@ line and never takes the keyboard, so a key typed for the command line can't ans
 
 A place inside a ZIP file is an ordinary path (`photos.zip/2024/a.jpg`): nothing on a disk can be below a file, so it can't
 mean anything else, and favorites and `cd` work with it. Panels, the preview and copying read through `Files`, which
-asks the `Source` that has the path. A remote server would be another source. Sources only read so far; a new ZIP file is
-written by an operation of its own, because an archive is written in one go. Only names ending in `.zip` count, so documents that are ZIP files inside, such
+asks the `Source` that has the path. A remote server would be another source. Sources only read; a ZIP file is
+written by operations of their own, because an archive is written in one go. Only names ending in `.zip` count, so documents that are ZIP files inside, such
 as `.docx`, open in their applications.
 
 - The list of an archive is read on a thread, and again when the file changes. Archives that no panel is in are closed,
@@ -181,7 +181,7 @@ as `.docx`, open in their applications.
 - A password is checked by unpacking the smallest protected file, because the old ZIP encryption accepts one wrong
   password in 256. Passwords stay in memory until tfm quits.
 - Dates are shown in the ZIP format's local time, to two seconds; copies get the exact time if the archive has it.
-- Not yet: changing archives, archives in archives, and Finder tags, which macOS keeps in `__MACOSX`.
+- Not yet: editing a file in an archive (F4), archives in archives, and Finder tags, which macOS keeps in `__MACOSX`.
 
 Creating a ZIP file is an option of copying and moving:
 
@@ -201,9 +201,25 @@ Creating a ZIP file is an option of copying and moving:
   unstable module of the `zip` crate, so that version is fixed.
 - What is packed from inside a downloaded archive gets its quarantine mark, as when copying out.
 
+Changing an existing one (`Change`):
+
+- One operation writes the archive once. New entries go to a temporary file next to it right away; what happens to the old
+  ones is remembered. At the end the old entries that stay are copied as they are stored, without unpacking them or
+  needing the password, also those that tfm can't read or doesn't show. Then the new file replaces the old one.
+- New entries come first in the file. So questions are asked before the long part, and an entry is only replaced once its
+  new version is complete.
+- If the archive changed since the operation began, the operation stops and leaves it. Two operations of tfm can't change
+  one archive at the same time.
+- Moving out removes from the archive, at the end, only what was copied completely. Moving within it only changes names.
+- New files in a protected archive get its password and its method (AES-256 if any entry uses AES).
+- The new file gets the permissions and extended attributes of the old one. A link to an archive stays, and its target
+  changes. A locked or read-only archive isn't changed, nor one with something before it, such as a self-extracting one.
+- A folder that loses its last item gets an entry of its own, so that it stays, as on a disk.
+
 Approaches considered: unpacking everything to a temporary folder (slow for large archives, and no help for remote
 files); mounting the archive as a volume (needs a system extension on macOS). For creating: ZIP files that are writable like
-folders (every file could rewrite the whole archive); macOS's `ditto` or `zip` (no AES, nothing for Windows).
+folders (every file could rewrite the whole archive); macOS's `ditto` or `zip` (no AES, nothing for Windows). For changing: writing
+into the existing file (fast, but a crash can destroy it, and deleting frees no space).
 
 ## macOS
 

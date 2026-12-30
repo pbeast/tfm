@@ -4,6 +4,7 @@
 //! archive, links can't lead out of what is being copied, and no file may get larger than announced.
 
 use crate::files::{FileKind, Listing, Meta, ReadWith, Source, Stamp};
+use crate::pack::{Encryption, Protection};
 use crate::panel::{Entry, Kind};
 use crate::platform::{CopyProgress, Platform};
 use chrono::{Local, TimeZone};
@@ -16,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use zip::read::ZipFile;
-use zip::result::ZipError;
+use zip::result::{ZipError, ZipResult};
 use zip::{ExtraField, System, ZipArchive, ZipReadOptions};
 
 /// Longer names and deeper folders are no use on any disk, but could fill the memory.
@@ -35,7 +36,7 @@ const TYPE_FILE: u32 = 0o100_000;
 const TYPE_LINK: u32 = 0o120_000;
 
 /// Reads a shared file from a position of its own, so that several threads can use the archive.
-struct Reader {
+pub(crate) struct Reader {
     file: Arc<File>,
     len: u64,
     pos: u64,
@@ -147,6 +148,21 @@ impl Node {
             target: None,
         }
     }
+
+    fn meta(&self) -> Meta {
+        let Node { kind, size, modified, mode, .. } = *self;
+        Meta { kind, size, modified, offline: false, mode }
+    }
+}
+
+/// An entry as it is in the archive, which may be hidden by another one with the same path.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub index: usize,
+    /// `None` if the name is unsafe.
+    pub path: Option<PathBuf>,
+    pub is_dir: bool,
+    pub packed_size: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -212,6 +228,11 @@ fn parts(name: &str) -> Option<Vec<&str>> {
     (parts.len() <= MAX_DEPTH).then_some(parts)
 }
 
+/// Whether tfm shows an entry with this name, and under the same one.
+pub(crate) fn is_safe_name(name: &str) -> bool {
+    parts(name).is_some_and(|parts| parts.join("/") == name)
+}
+
 /// ZIP files store the local time, without saying where.
 fn local_time(t: zip::DateTime) -> Option<SystemTime> {
     let (year, month, day) = (t.year().into(), t.month().into(), t.day().into());
@@ -225,11 +246,7 @@ impl Archive {
         path.metadata().map_or((0, None), |m| (m.len(), m.modified().ok()))
     }
 
-    pub fn open(
-        path: &Path,
-        platform: Arc<dyn Platform>,
-        password: Option<String>,
-    ) -> io::Result<Archive> {
+    pub fn open(path: &Path, platform: Arc<dyn Platform>) -> io::Result<Archive> {
         // Before reading, so that a change in the meantime is noticed.
         let stamp = Self::stamp_of(path);
         let zip = ZipArchive::new(Reader::new(File::open(path)?)?).map_err(explain)?;
@@ -241,7 +258,7 @@ impl Archive {
             nodes: HashMap::from([(PathBuf::new(), Node::dir())]),
             refused: 0,
             encrypted: None,
-            password: Mutex::new(password),
+            password: Mutex::new(None),
         };
         archive.index()?;
         Ok(archive)
@@ -334,6 +351,83 @@ impl Archive {
         self.stamp
     }
 
+    // --- Changing it ---
+
+    /// Every entry, in the order of the archive.
+    pub fn stored(&self) -> io::Result<Vec<Stored>> {
+        let entry = |index| {
+            let entry = self.zip.by_index_data(index).map_err(explain)?;
+            let name = entry.name().map_err(explain)?;
+            Ok(Stored {
+                index,
+                path: parts(&name).map(|parts| parts.iter().collect()),
+                is_dir: name.ends_with(['/', '\\']) || entry.is_dir(),
+                packed_size: entry.compressed_size(),
+            })
+        };
+        (0..self.zip.len()).map(entry).collect()
+    }
+
+    /// Lets `f` have an entry as it is stored, neither decrypted nor unpacked.
+    pub(crate) fn with_stored<T>(
+        &self,
+        index: usize,
+        f: impl FnOnce(ZipFile<'_, Reader>) -> ZipResult<T>,
+    ) -> io::Result<T> {
+        let mut zip = self.zip.clone();
+        zip.by_index_raw(index).and_then(f).map_err(explain)
+    }
+
+    pub fn comment(&self) -> &[u8] {
+        self.zip.comment()
+    }
+
+    /// Whether something else comes before the archive in the file, such as a program.
+    pub fn has_prefix(&self) -> io::Result<bool> {
+        // Some programs count it in the offsets, so look at the start of the file as well.
+        let mut start = [0; 2];
+        let read = self.zip.clone().into_inner().read_at(&mut start, 0)?;
+        Ok(self.zip.offset() != 0 || start[..read] != *b"PK")
+    }
+
+    /// The flags of an entry, as they are stored.
+    pub(crate) fn flags(&self, index: usize) -> io::Result<u16> {
+        let place = self.zip.by_index_data(index).map_err(explain)?.central_header_start() + 8;
+        let mut flags = [0; 2];
+        match self.zip.clone().into_inner().read_at(&mut flags, place)? {
+            2 => Ok(u16::from_le_bytes(flags)),
+            _ => Err(io::ErrorKind::UnexpectedEof.into()),
+        }
+    }
+
+    /// Where a folder really is, if there are links on the way.
+    pub fn resolve(&self, dir: &Path) -> io::Result<PathBuf> {
+        let (path, node) = self.locate(dir, true)?;
+        if node.kind == FileKind::Dir { Ok(path) } else { Err(io::ErrorKind::NotADirectory.into()) }
+    }
+
+    /// What an entry is, without following links.
+    pub(crate) fn meta(&self, path: &Path) -> Option<Meta> {
+        self.nodes.get(path).map(Node::meta)
+    }
+
+    /// How new files are protected to match the others. `None` if nothing is encrypted.
+    pub fn encryption(&self) -> Option<Encryption> {
+        self.encrypted?;
+        let mut zip = self.zip.clone();
+        let aes = (0..zip.len()).any(|i| {
+            let encrypted = zip.by_index_data(i).is_ok_and(|e| e.encrypted());
+            encrypted && matches!(zip.get_aes_verification_key_and_salt(i), Ok(Some(_)))
+        });
+        Some(if aes { Encryption::Aes256 } else { Encryption::Legacy })
+    }
+
+    /// The same with the password, if it is known.
+    pub fn protection(&self) -> Option<Protection> {
+        let password = self.password()?;
+        self.encryption().map(|method| Protection { method, password })
+    }
+
     // --- Passwords ---
 
     fn password(&self) -> Option<String> {
@@ -372,11 +466,15 @@ impl Archive {
 
     /// Finds an entry, following links on the way there and optionally the last one.
     fn find(&self, path: &Path, follow: bool) -> io::Result<&Node> {
+        self.locate(path, follow).map(|(_, node)| node)
+    }
+
+    fn locate(&self, path: &Path, follow: bool) -> io::Result<(PathBuf, &Node)> {
         // Links have nothing below them, so a path with one on the way isn't found here.
         if let Some(node) = self.nodes.get(path)
             && !(follow && node.kind == FileKind::Link)
         {
-            return Ok(node);
+            return Ok((path.to_path_buf(), node));
         }
         let missing = || io::Error::from(io::ErrorKind::NotFound);
         let mut left: Vec<OsString> = path.iter().rev().map(OsStr::to_os_string).collect();
@@ -401,7 +499,8 @@ impl Archive {
                 at.pop();
             }
         }
-        self.nodes.get(&at).ok_or_else(missing)
+        let node = self.nodes.get(&at).ok_or_else(missing)?;
+        Ok((at, node))
     }
 
     fn dir(&self, path: &Path) -> io::Result<&Node> {
@@ -528,9 +627,7 @@ impl Source for Archive {
     }
 
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<Meta> {
-        let node = self.find(path, follow)?;
-        let Node { kind, size, modified, mode, .. } = *node;
-        Ok(Meta { kind, size, modified, offline: false, mode })
+        self.find(path, follow).map(Node::meta)
     }
 
     fn link_target(&self, path: &Path) -> io::Result<PathBuf> {
