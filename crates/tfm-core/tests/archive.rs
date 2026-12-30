@@ -191,9 +191,7 @@ fn copies_with_dates() {
     assert_eq!(listed, copied);
     let age = SystemTime::now().duration_since(copied).unwrap();
     assert!(age > Duration::from_secs(5 * 365 * 24 * 3600));
-    if cfg!(unix) {
-        assert_eq!(t.path("out/d").metadata().unwrap().modified().unwrap(), listed);
-    }
+    assert_eq!(t.path("out/d").metadata().unwrap().modified().unwrap(), listed);
 }
 
 #[cfg(unix)]

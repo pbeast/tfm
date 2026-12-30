@@ -138,6 +138,7 @@ impl Test {
             for child in self.files.children(&dir).unwrap() {
                 let is_dir = self.files.metadata(&child, false).unwrap().is_dir();
                 let name = child.strip_prefix(self.path(zip)).unwrap().to_str().unwrap();
+                let name = name.replace(std::path::MAIN_SEPARATOR, "/");
                 found.push(format!("{name}{}", if is_dir { "/" } else { "" }));
                 if is_dir {
                     todo.push(child);

@@ -1415,7 +1415,8 @@ fn views_and_previews_inside_a_zip() {
     t.press(KeyCode::F(3));
     t.wait();
     let screen = t.screen(120, 20);
-    assert!(screen.contains("inside") && screen.contains("a.zip/in.txt"), "{screen}");
+    let shown = Path::new("a.zip").join("in.txt");
+    assert!(screen.contains("inside") && screen.contains(shown.to_str().unwrap()), "{screen}");
     t.press(KeyCode::Esc);
     assert!(t.app.viewer.is_none());
     // The rendered view reads the file again.

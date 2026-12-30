@@ -262,7 +262,8 @@ fn packed(zip: &Path) -> Vec<(String, String)> {
             } else {
                 files.read(&path, &mut |r| r.read_to_string(&mut text).map(drop)).unwrap();
             }
-            found.push((path.strip_prefix(zip).unwrap().to_str().unwrap().into(), text));
+            let name = path.strip_prefix(zip).unwrap().to_str().unwrap();
+            found.push((name.replace(std::path::MAIN_SEPARATOR, "/"), text));
         }
     }
     found.sort();
@@ -273,6 +274,7 @@ fn names(zip: &Path) -> Vec<String> {
     packed(zip).into_iter().map(|(name, _)| name).collect()
 }
 
+#[cfg(unix)]
 const SKIP: Answer = Answer::Skip { all: false };
 const OVERWRITE: Answer = Answer::Overwrite { all: false };
 
