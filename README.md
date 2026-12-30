@@ -1,56 +1,86 @@
 # tfm
 
-Terminal File Manager: a two-panel file manager for macOS in the spirit of FAR.
+**A two-panel file manager for your terminal, in the spirit of FAR and Norton Commander.**
 
+<p>
+  <a href="https://github.com/pbeast/tfm/releases"><img src="https://img.shields.io/github/v/release/pbeast/tfm?color=7dcfff&label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/macOS-Apple%20silicon%20%C2%B7%20Intel-5a5a5a" alt="macOS on Apple silicon and Intel">
+  <img src="https://img.shields.io/badge/Windows-early-ffa62b" alt="Windows support is early">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-28c840" alt="MIT licence"></a>
+</p>
+
+![tfm with two panels: three files selected in a project folder on the left, a backup folder on the right](docs/images/panels.svg)
+
+See two folders side by side, and copy, move, view and pack files between them without leaving the keyboard or the
+command line.
+
+## Install
+
+**macOS**, with [Homebrew](https://brew.sh):
+
+```sh
+brew install pbeast/tap/tfm
 ```
-cargo install --path crates/tfm
-tfm [LEFT FOLDER] [RIGHT FOLDER]
+
+**Windows**, with [Scoop](https://scoop.sh). Support is early: there is no Recycle Bin yet, so tfm can only delete
+permanently there.
+
+```sh
+scoop bucket add pbeast https://github.com/pbeast/scoop-bucket
+scoop install pbeast/tfm
 ```
 
-Press **F1** (or **Ctrl+G**) for the keys. Every F-key action also has a Ctrl+letter shortcut, such as Ctrl+C for
-copy (F5). While Shift is held, the bottom line shows what the F-keys do with it.
+Or build it with [Rust](https://rustup.rs): `cargo install --git https://github.com/pbeast/tfm tfm`
 
-**Ctrl+Q** previews the current file or folder in the other panel. Pictures need a terminal that can
-show them, such as Ghostty, iTerm2, kitty or WezTerm.
+Then start it with `tfm`, or with the folders to show: `tfm ~/Downloads ~/Documents`
 
-Markdown is shown rendered, in the preview and in the viewer (F3). **Ctrl+]** switches to its source and back; in the
-viewer F5 or R does the same.
+## What it does
 
-**Ctrl+I** (or **Alt+Enter**) opens Finder's Get Info window for the current file or folder. In terminals that can't tell
-Ctrl+I from Tab, use Alt+Enter.
+- **Works in the background.** Copies and moves show their progress and can be cancelled, while you carry on.
+- **Is careful with your files.** Nothing is overwritten or permanently deleted without asking, and an interrupted copy
+  leaves the existing file as it was. On macOS, F8 moves to the Trash, and copies keep tags, dates and permissions.
+- **Previews in the other panel.** Rendered Markdown, code with colours, pictures, certificates and folder sizes.
+- **Opens ZIP files like folders.** Look inside, copy in and out, rename and delete, and create new ones, with a password
+  if you like.
+- **Keeps the command line at hand.** Just type: commands run in the folder of the active panel.
+- **Remembers your places.** Favorite folders and volumes are one key away.
+- **Looks the way you want.** It uses your terminal's colours, or one of 18 themes, from Catppuccin to Norton Commander.
+- **Has a mouse mode too.** Click, double click, scroll, and drag to select.
 
-**F2** (or **Ctrl+Z**) opens Places: your favorite folders and the volumes. There `+` adds the panel's folder to the
-favorites, F6 renames a favorite, F8 removes it from the list and Shift+↑/↓ moves it. The first nine open with 1 to 9.
+![tfm showing a rendered Markdown file in the other panel](docs/images/preview.svg)
 
-**Space** selects the current file or folder and moves to the next one, as long as the command line is empty.
+## The keys to start with
 
-**ZIP files:** Enter goes inside, where viewing (F3), the preview, selecting, copying (F5), moving (F6), renaming
-(Shift+F6) and making folders (F7) work as in a folder. F8 deletes permanently there, because a ZIP file has no Trash. To
-edit a file (F4), copy it out first. A protected archive asks for its password, and files added to it get the same one. To open one in its application instead, type `open name.zip`.
+| Key | Or | What it does |
+|-----|----|--------------|
+| Tab | | Go to the other panel |
+| Enter | | Open the folder, file or ZIP file |
+| Space | Ctrl+T | Select |
+| F1 | Ctrl+G | Show all keys |
+| F2 | Ctrl+Z | Places: favorite folders and volumes |
+| F3 | Ctrl+V | View |
+| F4 | Ctrl+E | Edit in `$EDITOR` |
+| F5 | Ctrl+C | Copy |
+| F6 | Ctrl+X | Move or rename |
+| F7 | Ctrl+K | Make a folder |
+| F8 | Ctrl+D | Move to the Trash |
+| Ctrl+Q | | Preview in the other panel |
+| Shift+F9 | | Settings: the theme |
+| F10 | `exit` | Quit |
 
-To create a ZIP file, copy (F5) or move (F6) and turn on "Create a ZIP file" with **Ctrl+T**. A destination ending in
-`.zip` is the new file; in any other folder it is called `Archive.zip`. Moving deletes the originals once the ZIP file is
-complete. With a password the files are encrypted with AES-256, which some apps can't open, such as macOS's `unzip`.
-**Ctrl+E** switches to Legacy, which almost every app opens, but which is easy to crack. File names stay visible either way, and with
-AES-256 also where links lead.
-Finder tags and other extended attributes aren't kept, so moving into a ZIP file loses them.
-If the ZIP file exists, tfm asks whether to add to it or overwrite it.
+## Good to know
 
-Every change writes the whole ZIP file anew and then replaces the old one, so it needs that much free space, and a large
-one takes a moment. Until then the old one stays as it was, also if you cancel.
+- **Folders that can't be read on macOS**, such as Desktop, Documents or the Trash: give your terminal app Full Disk
+  Access in System Settings > Privacy & Security.
+- **Pictures** need a terminal that can show them, such as Ghostty, iTerm2, kitty or WezTerm.
+- **To create a ZIP file**, copy (F5) or move (F6) and turn on "Create a ZIP file" with Ctrl+T. A password encrypts the
+  files with AES-256, which some apps can't open. Ctrl+E switches to Legacy, which almost every app opens, but which is
+  easy to crack. File names stay visible either way.
+- **ZIP files don't keep Finder tags** and other extended attributes, so moving files into one loses them. Deleting
+  inside a ZIP file is permanent.
+- **Settings** are in `~/.config/tfm/config.toml`, or `%APPDATA%\tfm\config.toml` on Windows.
 
-**Shift+F9** (or **Ctrl+L**, then T) opens the settings, to choose a colour theme. Light: Catppuccin Latte,
-Solarized Light. Dark: Ayu Dark, Catppuccin Macchiato and Mocha, Dracula, Everforest Dark, GitHub Dark, Gruvbox Dark,
-Kanagawa, Monokai, Night Owl, Nord, One Dark, Rose Pine, Solarized Dark, Tokyo Night. And blue: Norton Commander.
-By default tfm uses the terminal's own colours, and so its theme. The
-choice is saved in `~/.config/tfm/config.toml` (`%APPDATA%\tfm\config.toml` on Windows).
+## Licence
 
-With the mouse, right click selects a file, dragging with the right button selects several, and double click opens a file or folder.
-
-If folders such as Desktop, Documents or the Trash can't be read, give your terminal app Full Disk Access in
-System Settings > Privacy & Security.
-
-The colours of the themes are those published by their projects, mostly as collected in
+[MIT](LICENSE). The colours of the themes are those published by their projects, mostly as collected in
 [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (MIT licence).
-
-Windows builds, but isn't supported yet.

@@ -8,6 +8,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.90"
 publish = false
+license = "MIT"
+repository = "https://github.com/pbeast/tfm"
 
 [profile.release]
 lto = "thin"
