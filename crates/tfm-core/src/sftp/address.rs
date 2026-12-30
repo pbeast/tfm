@@ -131,6 +131,18 @@ mod tests {
         assert_eq!(split(&path).unwrap().1, b"/a\xff b");
     }
 
+    /// Joined to a folder on a server, such a name would be a file on this computer.
+    #[cfg(windows)]
+    #[test]
+    fn a_name_never_leads_to_a_drive() {
+        for bad in ["C:x", "c:", "C:\\x", "a\\b", "\\x"] {
+            assert_eq!(name(bad.as_bytes()), None, "{bad}");
+            assert_eq!(join("web", format!("/a/{bad}").as_bytes()), None, "{bad}");
+        }
+        let path = join("web", b"/a/bc:d").unwrap();
+        assert_eq!(split(&path).unwrap().1, b"/a/bc:d");
+    }
+
     #[test]
     fn dots_stay_on_the_server() {
         let normal = |p: &str| normalize(Path::new(p));

@@ -304,7 +304,7 @@ mod tests {
     #[test]
     fn a_refused_name_leaves_no_hidden_stream() {
         let dir = tempfile::tempdir().unwrap();
-        let (a, stream) = (dir.path().join("a"), dir.path().join("b:c"));
+        let (a, stream) = (dir.path().join("a"), dir.path().join("bc:d"));
         fs::write(&a, "x").unwrap();
         let store = DiskStore(native());
         assert!(store.rename(&a, &stream, false).is_err());
