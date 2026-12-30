@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             check: test-macos
           - os: windows-latest
             check: test-windows
@@ -54,7 +54,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             check: build-macos
             name: tfm-macos-arm64
           - os: windows-latest

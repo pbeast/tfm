@@ -55,10 +55,10 @@ jobs:
     strategy:
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15
             target: aarch64-apple-darwin
             file: tfm-macos-arm64.tar.gz
-          - os: macos-latest
+          - os: macos-15
             target: x86_64-apple-darwin
             file: tfm-macos-x64.tar.gz
           - os: windows-latest
@@ -171,7 +171,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
