@@ -11,12 +11,12 @@
 
 ![TFM with two panels: three files selected in a project folder on the left, a backup folder on the right](docs/images/panels.svg)
 
+If you have used Norton Commander, FAR or Midnight Commander, you already know how it works. If not, trust me, you will
+figure it out in a second :-)
+
 TFM shows two folders next to each other. Select files in one, press a key, and they are copied or moved to the other.
 You see what you have and where it goes, with no long paths to type. The command line stays at the bottom of the screen,
 so you can still run any command.
-
-If you have used Norton Commander, FAR or Midnight Commander, you already know how it works. If not, trust me, you will
-figure it out in a second :-)
 
 ## Why use it
 
