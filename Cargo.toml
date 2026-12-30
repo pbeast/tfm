@@ -14,7 +14,7 @@ repository = "https://github.com/pbeast/tfm"
 [profile.release]
 lto = "thin"
 
-# Loading the languages and highlighting is so slow without optimization that tests time out on slow computers.
+# Highlighting, compression and encryption are so slow without optimization that tests time out on slow computers.
 [profile.dev.package.syntect]
 opt-level = 2
 [profile.dev.package.two-face]
@@ -27,7 +27,35 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.bincode]
 opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
 [profile.dev.package.miniz_oxide]
 opt-level = 2
-[profile.dev.package.flate2]
+[profile.dev.package.zlib-rs]
+opt-level = 2
+[profile.dev.package.zip]
+opt-level = 2
+[profile.dev.package.aes]
+opt-level = 2
+[profile.dev.package.pbkdf2]
+opt-level = 2
+[profile.dev.package.hmac]
+opt-level = 2
+[profile.dev.package.sha1]
+opt-level = 2
+[profile.dev.package.digest]
+opt-level = 2
+[profile.dev.package.cipher]
+opt-level = 2
+[profile.dev.package.inout]
+opt-level = 2
+[profile.dev.package.hybrid-array]
+opt-level = 2
+[profile.dev.package.block-buffer]
+opt-level = 2
+[profile.dev.package.crypto-common]
+opt-level = 2
+[profile.dev.package.ctutils]
+opt-level = 2
+[profile.dev.package.cmov]
 opt-level = 2
