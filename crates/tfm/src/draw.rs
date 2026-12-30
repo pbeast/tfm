@@ -2,11 +2,13 @@
 //! `paint` replaces them at the end.
 
 use crate::app::{App, PanelView, PreviewView, RunningJob};
+use crate::commands::key_name;
 use crate::dialog::{Choice, Dialog, InputDialog, Purpose, Settings, SettingsFocus};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::images::Images;
 use crate::input::TextInput;
 use crate::paint::{self, Part};
+use crate::palette::Palette;
 use crate::places::Places;
 use crate::transfer::{TransferDialog, TransferFocus};
 use ratatui::Frame;
@@ -37,7 +39,8 @@ const SIZE_WIDTH: usize = 6;
 const TIME_WIDTH: usize = 12;
 
 const HELP: &str = "\
- F1   Ctrl+G   This help
+ F1   Ctrl+P   Palette: find and run any command
+      Ctrl+G   This help
  F2   Ctrl+Z   Places: favorite folders and volumes (drives)
  F3   Ctrl+V   View
  F4   Ctrl+E   Edit in $EDITOR
@@ -88,8 +91,9 @@ Mouse
 
 Command line
  Enter    Run               Esc  Ctrl+Y      Clear
- Ctrl+O   Show output       Ctrl+P  Ctrl+N   Earlier, later command
- Ctrl+J   Insert name       Ctrl+F           Insert full path
+ Ctrl+O   Show output       Alt+↑            Earlier command
+ Ctrl+J   Insert name       Alt+↓  Ctrl+N    Later command
+ Ctrl+F   Insert full path
 
 Background operations
  Ctrl+B   Show progress, answer questions, cancel
@@ -109,10 +113,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         // Nothing under a dialog can be clicked.
         app.buttons.clear();
     }
-    match &app.dialog {
+    let show = cursor(app);
+    match &mut app.dialog {
         None => {}
-        Some(Dialog::Input(d)) => app.buttons = draw_input(f, d, cursor(app)),
-        Some(Dialog::Transfer(d)) => app.buttons = draw_transfer(f, d, cursor(app)),
+        Some(Dialog::Palette(p)) => app.buttons = draw_palette(f, p, show),
+        Some(Dialog::Input(d)) => app.buttons = draw_input(f, d, show),
+        Some(Dialog::Transfer(d)) => app.buttons = draw_transfer(f, d, show),
         Some(Dialog::Choice(c)) => app.buttons = draw_choice(f, c),
         Some(Dialog::Settings(s)) => app.buttons = draw_settings(f, s, app.theme.as_ref()),
         Some(Dialog::Places(p)) => app.buttons = draw_places(f, p),
@@ -127,7 +133,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
         Some(Dialog::Progress(id)) => {
-            if let Some(r) = app.job(*id) {
+            let id = *id;
+            if let Some(r) = app.job(id) {
                 app.buttons = draw_progress(f, r, app.jobs.len());
             }
         }
@@ -174,7 +181,7 @@ fn draw_main(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     }
     draw_command_line(f, app, command);
     let labels = [
-        (1, "Help"),
+        (1, "Palette"),
         (2, "Places"),
         (3, "View"),
         (4, "Edit"),
@@ -627,7 +634,7 @@ fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Span::from(prompt).style(DIM), left);
     let cursor = match &app.dialog {
         // The dialog's field has the cursor.
-        Some(Dialog::Input(_) | Dialog::Transfer(_)) => Cursor::Hidden,
+        Some(Dialog::Input(_) | Dialog::Transfer(_) | Dialog::Palette(_)) => Cursor::Hidden,
         _ => cursor(app),
     };
     draw_text_input(f, &app.command, right, Style::new(), cursor);
@@ -944,6 +951,43 @@ fn draw_places(f: &mut Frame, p: &Places) -> Vec<(Rect, KeyEvent)> {
     if p.focus < p.favorites.len() {
         keys.extend([("F6 Rename", KeyCode::F(6)), ("F8 Remove", KeyCode::F(8))]);
     }
+    places.extend(draw_hints(f, &keys, hint));
+    places
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_palette(f: &mut Frame, p: &mut Palette, cursor: Cursor) -> Vec<(Rect, KeyEvent)> {
+    const KEY: usize = 11;
+    // The size for all commands, so that the dialog doesn't jump while typing.
+    let inner = frame(f, "Palette", ACCENT, 64, Palette::all().count() as u16 + 4);
+    let [field, _, list, _, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    f.render_widget(Span::from("> ").fg(ACCENT).bold(), field);
+    let style = Style::new().underlined();
+    draw_text_input(f, p.input(), part(field, 2, field.width), style, cursor);
+    p.page = list.height as usize;
+    let matches = p.matches();
+    if matches.is_empty() {
+        f.render_widget(Span::from("No command has this name").style(DIM), list);
+    }
+    let skip = (p.focus() + 1).saturating_sub(p.page);
+    let name_width = (list.width as usize).saturating_sub(2 * KEY + 3);
+    let mut places = Vec::new();
+    for ((row, c), line) in matches.iter().enumerate().skip(skip).zip(list.rows()) {
+        let key = |key: Option<_>| key.map(key_name).unwrap_or_default();
+        let (main, second) = (key(c.main_key), key(c.second_key));
+        let text = format!(" {} {main:<KEY$} {second:<KEY$}", fit(c.name, name_width));
+        let style = if row == p.focus() { CURSOR } else { Style::new() };
+        f.render_widget(Span::styled(text, style), line);
+        places.push((line, Palette::click_key(row).into()));
+    }
+    let keys = [("Enter run", KeyCode::Enter), ("Esc close", KeyCode::Esc)];
     places.extend(draw_hints(f, &keys, hint));
     places
 }

@@ -56,7 +56,8 @@ Then start it with `tfm`, or with the folders to show: `tfm ~/Downloads ~/Docume
 | Tab | | Go to the other panel |
 | Enter | | Open the folder, file or ZIP file |
 | Space | Ctrl+T | Select |
-| F1 | Ctrl+G | Show all keys |
+| F1 | Ctrl+P | Palette: find and run any command |
+| Ctrl+G | | Show all keys |
 | F2 | Ctrl+Z | Places: favorite folders and volumes |
 | F3 | Ctrl+V | View |
 | F4 | Ctrl+E | Edit in `$EDITOR` |
