@@ -224,6 +224,7 @@ mod tests {
         assert_eq!(State::load(&path), State::default());
     }
 
+    #[cfg(unix)]
     #[test]
     fn knows_how_it_was_installed() {
         let brew = |p: &str| Installed::Homebrew { prefix: p.into() };
