@@ -4,10 +4,58 @@ default-members = ["crates/tfm"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.90"
 publish = false
+license = "MIT"
+repository = "https://github.com/pbeast/tfm"
 
 [profile.release]
 lto = "thin"
+
+# Highlighting, compression and encryption are so slow without optimization that tests time out on slow computers.
+[profile.dev.package.syntect]
+opt-level = 2
+[profile.dev.package.two-face]
+opt-level = 2
+[profile.dev.package.fancy-regex]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.regex-syntax]
+opt-level = 2
+[profile.dev.package.bincode]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.zlib-rs]
+opt-level = 2
+[profile.dev.package.zip]
+opt-level = 2
+[profile.dev.package.aes]
+opt-level = 2
+[profile.dev.package.pbkdf2]
+opt-level = 2
+[profile.dev.package.hmac]
+opt-level = 2
+[profile.dev.package.sha1]
+opt-level = 2
+[profile.dev.package.digest]
+opt-level = 2
+[profile.dev.package.cipher]
+opt-level = 2
+[profile.dev.package.inout]
+opt-level = 2
+[profile.dev.package.hybrid-array]
+opt-level = 2
+[profile.dev.package.block-buffer]
+opt-level = 2
+[profile.dev.package.crypto-common]
+opt-level = 2
+[profile.dev.package.ctutils]
+opt-level = 2
+[profile.dev.package.cmov]
+opt-level = 2

@@ -582,6 +582,8 @@ fn cancelling_at_the_very_end_leaves_the_old_zip() {
         if job.progress().current == to {
             job.cancel();
         }
+        // Without a pause this loop keeps taking the lock that the operation needs for its progress.
+        std::thread::sleep(Duration::from_millis(1));
         assert!(Instant::now() < deadline, "operation hangs");
     };
     if summary.cancelled {

@@ -1,0 +1,196 @@
+name: Release
+
+# Every pull request merged into master whose version has no release yet becomes a GitHub release vX.Y.Z of the merge commit, with
+# the built programs, and the Homebrew and Scoop recipes are updated to it. Merges that keep the version (documentation
+# only) find the release and do nothing.
+# Pull requests from forks get no secrets, so merging one can't release: bring its commits into a branch here first.
+on:
+  pull_request:
+    types: [closed]
+    branches: [master]
+
+permissions:
+  contents: read
+
+# One release at a time. A newer run replaces a waiting one, and releases the version then current; pull requests closed
+# without merging must not do that.
+concurrency:
+  group: ${{ github.event.pull_request.merged && 'release' || github.run_id }}
+
+env:
+  CARGO_TERM_COLOR: always
+  SHA: ${{ github.event.pull_request.merge_commit_sha }}
+
+jobs:
+  version:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      released: ${{ steps.version.outputs.released }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - name: Look for the release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 scripts/bump_version.py current)
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -qxF "v$version" <<< "$released"; then
+            echo "v$version is already released."
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "released=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    if: needs.version.outputs.released == 'false'
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            file: tfm-macos-arm64.tar.gz
+          - os: macos-15
+            target: x86_64-apple-darwin
+            file: tfm-macos-x64.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            file: tfm-windows-x64.zip
+            # So that tfm doesn't need the Visual C++ runtime installed.
+            rustflags: -C target-feature=+crt-static
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - run: rustup default stable
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+      - if: runner.os == 'macOS'
+        run: tar -czf ${{ matrix.file }} -C target/${{ matrix.target }}/release tfm -C "$PWD" LICENSE
+      - if: runner.os == 'Windows'
+        run: |
+          cp target/${{ matrix.target }}/release/tfm.exe .
+          7z a ${{ matrix.file }} tfm.exe LICENSE
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.file }}
+          path: ${{ matrix.file }}
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Create the release
+        working-directory: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ needs.version.outputs.version }}
+        run: |
+          sha256sum tfm-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$TAG" --generate-notes \
+            tfm-* SHA256SUMS
+
+  recipes:
+    needs: [version, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          path: tfm
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/homebrew-tap
+          token: ${{ secrets.RELEASE_TOKEN }}
+          path: tap
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/scoop-bucket
+          token: ${{ secrets.RELEASE_TOKEN }}
+          path: bucket
+      - name: Write the recipes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Re-running an old release must not bring its recipes back.
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [ "$latest" != "v$VERSION" ]; then
+            echo "::error::v$VERSION is not the latest release, $latest is."
+            exit 1
+          fi
+          gh release download "v$VERSION" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS
+          python3 tfm/scripts/package_recipes.py "$VERSION" SHA256SUMS tap bucket
+      - name: Publish the recipes
+        run: |
+          for repository in tap bucket; do
+            cd "$GITHUB_WORKSPACE/$repository"
+            git add -A
+            if git diff --cached --quiet; then
+              echo "$repository is already up to date."
+              continue
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "tfm $VERSION"
+            git push
+          done
+
+  # Installs the release as people do.
+  verify:
+    needs: [version, recipes]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      EXPECTED: tfm ${{ needs.version.outputs.version }}
+    steps:
+      - name: Homebrew
+        if: runner.os == 'macOS'
+        run: |
+          brew install pbeast/tap/tfm
+          brew test pbeast/tap/tfm
+          test "$(tfm --version)" = "$EXPECTED"
+      - name: Scoop
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-RestMethod https://get.scoop.sh -OutFile install.ps1
+          ./install.ps1 -RunAsAdmin
+          $env:PATH = "$HOME\scoop\shims;$env:PATH"
+          scoop bucket add pbeast https://github.com/pbeast/scoop-bucket
+          scoop install pbeast/tfm
+          $version = tfm --version
+          if ($version -ne $env:EXPECTED) { throw "Expected $env:EXPECTED, but got $version." }

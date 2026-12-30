@@ -1074,6 +1074,10 @@ impl App {
             Kind::File | Kind::LinkToFile if self.platform.is_program(&path) => {
                 let mut command = Command::new(&path);
                 command.current_dir(self.panel().path());
+                if self.platform.is_windowed(&path) {
+                    self.start_windowed(&path, command);
+                    return None;
+                }
                 return Some(Effect::Run { title: display(path.as_os_str()), command });
             }
             Kind::File | Kind::LinkToFile => self.open_in_application(&path),
@@ -1081,6 +1085,18 @@ impl App {
             Kind::Special | Kind::Parent => {}
         }
         None
+    }
+
+    fn start_windowed(&mut self, path: &Path, mut command: Command) {
+        // Only the system's own way of opening asks for an administrator's permission.
+        const ELEVATION_REQUIRED: i32 = 740;
+        match self.platform.start(&mut command) {
+            Ok(()) => self.notice = Some(format!("Started {}", display(path.as_os_str()))),
+            Err(e) if cfg!(windows) && e.raw_os_error() == Some(ELEVATION_REQUIRED) => {
+                self.open_in_application(path);
+            }
+            Err(e) => self.error(path, &e),
+        }
     }
 
     pub fn open_in_application(&mut self, path: &Path) {
@@ -1098,13 +1114,16 @@ impl App {
 
     /// On "..", shows the panel's own folder.
     fn show_properties(&mut self) {
-        if self.refuse_in_archive("Finder can't show properties of files inside a ZIP file") {
+        if self.refuse_in_archive("The system can't show properties of files inside a ZIP file") {
             return;
         }
         let current = self.panel().current_path();
         let path = current.unwrap_or_else(|| self.panel().path().to_path_buf());
         match self.platform.show_properties(&path) {
             // The window isn't visible in a remote session, so say where it is.
+            Ok(()) if cfg!(windows) => {
+                self.notice = Some("Windows shows the properties on this PC's screen".into());
+            }
             Ok(()) => self.notice = Some("Finder shows the properties on the Mac's screen".into()),
             Err(e) => self.error(&path, &e),
         }
@@ -1134,7 +1153,15 @@ impl App {
             return None;
         }
         let mut command = self.platform.shell_command(&line);
-        command.current_dir(self.panel().path());
+        let folder = self.panel().path().to_path_buf();
+        command.current_dir(&folder);
+        if self.platform.starts_windowed(&line, &folder) {
+            match self.platform.start(&mut command) {
+                Ok(()) => self.notice = Some(format!("Started {line}")),
+                Err(e) => self.error(&folder, &e),
+            }
+            return None;
+        }
         Some(Effect::Run { title: line, command })
     }
 
@@ -1429,8 +1456,6 @@ impl App {
             item("Modified", 'm', SortKey::Modified),
             item("Size", 's', SortKey::Size),
             item("Unsorted", 'u', SortKey::Unsorted),
-            // Here because no Ctrl+letter is left for it.
-            button("Settings…", 't', Reply::Settings),
         ];
         let sort = self.panel().sort;
         let current = |b: &crate::dialog::Button| matches!(b.reply, Reply::Sort(k) if k == sort);
@@ -1609,7 +1634,6 @@ impl App {
         match reply {
             // For a job's question this means "later": it stays in the background.
             Reply::Close => {}
-            Reply::Settings => self.open_settings(),
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),
             Reply::Start(kind, sources) => {

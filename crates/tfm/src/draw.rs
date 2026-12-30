@@ -46,7 +46,7 @@ const HELP: &str = "\
                Both: Ctrl+T creates a ZIP file, Ctrl+E changes its encryption
  F7   Ctrl+K   Make folder
  F8   Ctrl+D   Move to Trash (in a ZIP file: delete permanently)
- F9   Ctrl+L   Sort menu; there T opens the settings
+ F9   Ctrl+L   Sort menu
  F10  exit     Quit (type exit on the command line)
  Shift+F6   Ctrl+R   Rename in place
  Shift+F8   Ctrl+W   Delete permanently
@@ -62,8 +62,8 @@ Panels
  Ctrl+PgUp   Parent folder        Ctrl+H   Hidden files on/off
  Ctrl+Q      Preview in the other panel; Tab there and back to scroll it
  Ctrl+]      Source or rendered view of Markdown, in the preview and viewer
- Alt+Enter  Ctrl+I    Properties (Finder's Get Info); in some terminals
-                      Ctrl+I is the same as Tab
+ Alt+Enter  Ctrl+I    Properties (on a Mac, Finder's Get Info); in some
+                      terminals Ctrl+I is the same as Tab
  Ctrl+S  Alt+letter   Quick find; Ctrl+S next, Ctrl+P previous
 
 Places

@@ -4,13 +4,15 @@ use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(not(target_os = "macos"))]
 mod other;
+#[cfg(any(windows, test))]
+mod windowed;
 
 /// Receives the bytes copied so far in the current file; returns false to cancel.
 pub type CopyProgress<'a> = dyn FnMut(u64) -> bool + 'a;
@@ -97,6 +99,22 @@ pub trait Platform: Send + Sync {
 
     /// Opens a file in its default application.
     fn open_command(&self, file: &Path) -> Command;
+
+    /// Whether a program has windows of its own and doesn't use the terminal, so that there is
+    /// nothing to wait for.
+    fn is_windowed(&self, _program: &Path) -> bool {
+        false
+    }
+
+    /// Whether a command line only starts such a program.
+    fn starts_windowed(&self, _command: &str, _folder: &Path) -> bool {
+        false
+    }
+
+    /// Starts a windowed program without waiting for it, and without giving it the terminal.
+    fn start(&self, command: &mut Command) -> io::Result<()> {
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map(drop)
+    }
 
     /// Shows the system's own window with the properties of a file or folder.
     fn show_properties(&self, _path: &Path) -> io::Result<()> {
