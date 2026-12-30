@@ -13,6 +13,7 @@ use crate::palette::{Palette, PaletteAction};
 use crate::places::{Places, PlacesAction};
 use crate::remote::{AfterConnecting, Remote};
 use crate::transfer::{TransferAction, TransferDialog, zip_path};
+use crate::updates::Updates;
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -35,6 +36,7 @@ use tfm_core::preview::{Content, Preview};
 use tfm_core::render::{self, Page, Rendering};
 use tfm_core::sftp::address;
 use tfm_core::theme::{self, Theme};
+use tfm_core::update::Version;
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -43,6 +45,15 @@ const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// Something only the owner of the terminal can do.
 pub enum Effect {
     Quit,
+    /// Quit, and then show a text on the normal screen.
+    QuitWith(String),
+    /// Run the command that updates tfm, and then look which version `program` has.
+    Update {
+        title: String,
+        command: Command,
+        program: PathBuf,
+        version: Version,
+    },
     /// Run a command on the normal screen and wait for a key.
     Run {
         title: String,
@@ -169,6 +180,9 @@ pub struct App {
     pub shift: bool,
     /// The configuration file.
     pub config: Option<PathBuf>,
+    /// Whether to ask GitHub for new versions. Not before the settings are read.
+    pub check_for_updates: bool,
+    pub updates: Updates,
     pub remote: Remote,
     pub quick_find: Option<String>,
     /// Places on the screen that act like a key when clicked; kept up to date by drawing.
@@ -223,6 +237,8 @@ impl App {
             focused: true,
             shift: false,
             config: None,
+            check_for_updates: false,
+            updates: Updates::default(),
             remote: Remote::default(),
             quick_find: None,
             last_click: None,
@@ -242,9 +258,12 @@ impl App {
     /// Uses the settings in a configuration file, and saves changes there.
     pub fn configure(&mut self, path: Option<PathBuf>) {
         self.config = path;
+        // A file with a mistake may say no as well.
+        self.check_for_updates = false;
         let Some(path) = &self.config else { return };
         match config::load(path) {
             Ok(settings) => {
+                self.check_for_updates = settings.check_for_updates;
                 let name = settings.theme.filter(|n| !n.eq_ignore_ascii_case(theme::TERMINAL));
                 let Some(name) = name else { return };
                 self.theme = theme::find(&name).cloned();
@@ -307,6 +326,7 @@ impl App {
         self.poll_jobs();
         self.poll_opening();
         self.poll_remote();
+        self.poll_updates();
         if self.last_check.elapsed() > self.check_interval {
             let start = Instant::now();
             if self.panels.iter().any(|v| v.panel.is_stale()) {
@@ -343,6 +363,7 @@ impl App {
             Some(p) if !p.is_done() => 50,
             Some(_) if self.images.is_waiting() => 20,
             _ if self.opening.is_some() || self.remote.is_busy() => 50,
+            _ if matches!(self.dialog, Some(Dialog::CheckingUpdates)) => 50,
             _ if !self.jobs.is_empty() => 100,
             _ => 500,
         })
@@ -1156,6 +1177,7 @@ impl App {
             Action::Delete => self.confirm_delete(OpKind::Delete),
             Action::SortMenu => self.sort_menu(),
             Action::Settings => self.open_settings(),
+            Action::Update => self.check_for_update_now(),
             Action::Places(panel) => self.open_places(panel.unwrap_or(self.active), None),
             Action::Disconnect => self.disconnect(),
             Action::Servers => self.open_servers(self.active, false, None),
@@ -1484,7 +1506,11 @@ impl App {
 
     fn open_settings(&mut self) {
         let before = self.theme.clone();
-        self.dialog = Some(Dialog::Settings(Settings { focus: SettingsFocus::Theme, before }));
+        self.dialog = Some(Dialog::Settings(Settings {
+            focus: SettingsFocus::Theme,
+            before,
+            check_for_updates: self.check_for_updates,
+        }));
     }
 
     /// Goes through the terminal's own colours and then all themes, around the end.
@@ -1497,10 +1523,19 @@ impl App {
         self.theme = next.checked_sub(1).map(|i| themes[i].clone());
     }
 
-    fn save_settings(&mut self) {
+    fn save_settings(&mut self, check_for_updates: bool) {
+        let changed =
+            std::mem::replace(&mut self.check_for_updates, check_for_updates) != check_for_updates;
+        if !check_for_updates {
+            self.updates.stop_announcing();
+        }
         let name = self.theme.as_ref().map_or(theme::TERMINAL, |t| &t.name);
-        if let Err(text) = self.save(|path| config::save_theme(path, name)) {
-            self.message("Error", format!("{text}\nThe theme stays until you quit tfm."));
+        let result = self.save(|path| {
+            config::save_theme(path, name)?;
+            if changed { config::save_check_for_updates(path, check_for_updates) } else { Ok(()) }
+        });
+        if let Err(text) = result {
+            self.message("Error", format!("{text}\nThe settings stay until you quit TFM."));
         }
     }
 
@@ -1532,6 +1567,11 @@ impl App {
             Dialog::Connecting => {
                 if key.code == KeyCode::Esc {
                     self.stop_trip();
+                }
+            }
+            Dialog::CheckingUpdates => {
+                if key.code == KeyCode::Esc {
+                    self.dialog = None;
                 }
             }
             Dialog::Secret(d) => match key.code {
@@ -1570,8 +1610,9 @@ impl App {
                 None => {}
                 Some(SettingsAction::Theme { back }) => self.next_theme(back),
                 Some(SettingsAction::Save) => {
+                    let check_for_updates = settings.check_for_updates;
                     self.dialog = None;
-                    self.save_settings();
+                    self.save_settings(check_for_updates);
                 }
                 Some(SettingsAction::Cancel) => {
                     self.theme = settings.before.take();
@@ -1692,6 +1733,7 @@ impl App {
                 self.open_servers(panel, from_places, Some(&name));
             }
             Reply::TrustServer => self.answer_server(Secret("yes".into()), None),
+            Reply::Update(version) => return self.install_update(version),
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),
             Reply::Start(kind, sources) => {

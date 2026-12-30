@@ -59,7 +59,8 @@ const HELP: &str = "\
  F10  exit     Quit (type exit on the command line)
  Shift+F6   Ctrl+R   Rename in place
  Shift+F8   Ctrl+W   Delete permanently
- Shift+F9            Settings: the colour theme
+ Shift+F9            Settings: the colour theme, new versions
+ F1   update         Update TFM: look for a new version, install it
  Alt+F1   Alt+F2     Places for the left, right panel
  Ctrl+F3…F7          Sort: name, extension, modified, size, none
 
@@ -149,6 +150,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 app.buttons = draw_opening(f, &opening.archive);
             }
         }
+        Some(Dialog::CheckingUpdates) => app.buttons = draw_checking(f),
         Some(Dialog::Connecting) => {
             if let Some(server) = app.remote.waiting_for() {
                 let connected = app.files.remotes().is_connected(server);
@@ -944,8 +946,8 @@ fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
 /// Returns where the dialog can be clicked.
 fn draw_settings(f: &mut Frame, s: &Settings, theme: Option<&Theme>) -> Vec<(Rect, KeyEvent)> {
     const NAME: usize = 24;
-    let inner = frame(f, "Settings", ACCENT, 50, 3);
-    let [setting, _, buttons] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+    let inner = frame(f, "Settings", ACCENT, 50, 4);
+    let [setting, updates, _, buttons] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
     let style = |focus| if s.focus == focus { CURSOR } else { Style::new() };
     f.render_widget("Theme", setting);
     let name = theme.map_or(TERMINAL, |t| &t.name);
@@ -958,6 +960,11 @@ fn draw_settings(f: &mut Frame, s: &Settings, theme: Option<&Theme>) -> Vec<(Rec
         f.render_widget(Span::from(arrow).fg(ACCENT).bold(), place);
         places.push((place, KeyCode::Char(key).into()));
     }
+    let mark = if s.check_for_updates { 'x' } else { ' ' };
+    let text = format!("[{mark}] Check for new versions");
+    let place = part(updates, 0, text.width() as u16);
+    f.render_widget(Span::styled(text, style(SettingsFocus::Updates)), place);
+    places.push((place, KeyCode::Char('n').into()));
     let labels =
         [(" Save [S] ", SettingsFocus::Save, 's'), (" Cancel [C] ", SettingsFocus::Cancel, 'c')];
     let mut x = buttons.width.saturating_sub(labels.iter().map(|l| l.0.width() as u16).sum()) / 2;
@@ -1227,6 +1234,14 @@ fn draw_opening(f: &mut Frame, archive: &Path) -> Vec<(Rect, KeyEvent)> {
     let width = inner.width as usize;
     f.render_widget(Line::from(shorten(&address::show(archive), width)), name);
     f.render_widget(Line::from("Reading the list of files…"), text);
+    draw_hints(f, &[("Esc cancel", KeyCode::Esc)], hint)
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_checking(f: &mut Frame) -> Vec<(Rect, KeyEvent)> {
+    let inner = frame(f, "Update TFM", ACCENT, dialog_width(f), 3);
+    let [text, _, hint] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+    f.render_widget(Line::from("Checking for a new version…"), text);
     draw_hints(f, &[("Esc cancel", KeyCode::Esc)], hint)
 }
 

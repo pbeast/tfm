@@ -14,6 +14,7 @@ mod places;
 mod remote;
 mod servers;
 mod transfer;
+mod updates;
 
 use app::{App, Effect};
 use ratatui::DefaultTerminal;
@@ -37,6 +38,7 @@ use std::io::{self, Write, stdout};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
+use tfm_core::update;
 
 const USAGE: &str = "Usage: tfm [LEFT FOLDER] [RIGHT FOLDER]";
 
@@ -88,6 +90,7 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
     // In a remote session, the keyboard in use isn't this computer's.
     app.watch_shift = std::env::var_os("SSH_CONNECTION").is_none();
     app.configure(tfm_core::config::default_path());
+    app.start_updates(update::default_state_path(), update::now, update::fetch_latest);
 
     ignore_interrupts();
     // If tfm panics, ratatui restores the screen and then calls this hook for the rest.
@@ -105,7 +108,10 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
         println!("Cancelling running operations…");
         app.finish(Duration::from_secs(5));
     }
-    result
+    if let Some(text) = result? {
+        println!("{text}");
+    }
+    Ok(())
 }
 
 /// Asks the terminal to report pastes, the focus, the mouse, and Ctrl+I as something else than Tab.
@@ -146,7 +152,8 @@ fn ignore_interrupts() {
     }
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+/// Returns what to tell the user after quitting.
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<Option<String>> {
     loop {
         if app.preview.is_some() {
             app.images.detect();
@@ -186,7 +193,14 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
         match effect {
             None => {}
-            Some(Effect::Quit) => return Ok(()),
+            Some(Effect::Quit) => return Ok(None),
+            Some(Effect::QuitWith(text)) => return Ok(Some(text)),
+            Some(Effect::Update { title, command, program, version }) => {
+                let folder = app.panel().path().display().to_string();
+                on_normal_screen(terminal, || run_command(&folder, &title, command))?;
+                app.reload();
+                app.update_finished(version, update::version_of(&program));
+            }
             Some(Effect::ShowOutput) => on_normal_screen(terminal, || {
                 enable_raw_mode()?;
                 wait_for_key()

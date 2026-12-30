@@ -18,6 +18,8 @@ pub enum Action {
     Delete,
     SortMenu,
     Settings,
+    /// Look for a new version and install it.
+    Update,
     Quit,
     Sort(SortKey),
     /// Select the current entry and go to the next one.
@@ -101,6 +103,7 @@ pub static COMMANDS: &[UserCommand] = &[
     command("Rename in place", Action::Rename, shift_f(6), ctrl('r')),
     command("Delete permanently", Action::Delete, shift_f(8), ctrl('w')),
     command("Settings", Action::Settings, shift_f(9), None),
+    command("Update TFM", Action::Update, None, None),
     command("Places for the left panel", Action::Places(Some(0)), alt(KeyCode::F(1)), None),
     command("Places for the right panel", Action::Places(Some(1)), alt(KeyCode::F(2)), None),
     command("SFTP servers", Action::Servers, None, None),
