@@ -2,6 +2,7 @@
 
 use crate::input::TextInput;
 use crate::places::Places;
+use crate::transfer::TransferDialog;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use tfm_core::config::Favorite;
@@ -14,6 +15,7 @@ pub type JobId = u64;
 
 pub enum Dialog {
     Input(InputDialog),
+    Transfer(TransferDialog),
     Choice(Choice),
     Progress(JobId),
     /// The list of an archive is being read.
@@ -101,10 +103,8 @@ pub struct InputDialog {
 }
 
 pub enum Purpose {
-    Transfer {
-        kind: OpKind,
-        sources: Vec<PathBuf>,
-    },
+    /// A new name or place for one item.
+    Rename(PathBuf),
     MakeDir,
     Mask {
         mode: MaskMode,

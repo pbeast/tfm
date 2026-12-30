@@ -20,6 +20,7 @@ After v1: extended Git support, file previews, fuzzy search, remote files, chang
 | `crates/tfm-core` | Panels, masks, file operations, viewer model, themes, configuration file. No terminal code. |
 | `crates/tfm-core/src/platform` | The `Platform` trait and one implementation per system. All OS-specific file code is here. |
 | `crates/tfm-core/src/files.rs` | `Files`: reading files wherever they are. Finds the `Source` of a path: the disk or an archive. |
+| `crates/tfm-core/src/pack.rs` | `Packer`: writes ZIP files. `ops/packing.rs` copies and moves into them. |
 | `crates/tfm` | The `tfm` program: ratatui + crossterm drawing, keys, dialogs, running commands. |
 
 Approaches considered: one crate with modules (simpler, but nothing stops UI code leaking into file operations);
@@ -38,8 +39,8 @@ send it. There is no prefix key: a single `Esc` clears the command line, as in F
 | Alt+F1, Alt+F2 | | Places for the left, right panel |
 | F3 | Ctrl+V | View |
 | F4 | Ctrl+E | Edit in `$EDITOR` |
-| F5 | Ctrl+C | Copy |
-| F6 | Ctrl+X | Move/rename |
+| F5 | Ctrl+C | Copy; in the dialog Ctrl+T creates a ZIP file and Ctrl+E changes its encryption |
+| F6 | Ctrl+X | Move/rename; the same dialog |
 | Shift+F6 | Ctrl+R | Rename in place |
 | F7 | Ctrl+K | Make folder |
 | F8 | Ctrl+D | Move to Trash |
@@ -165,8 +166,8 @@ line and never takes the keyboard, so a key typed for the command line can't ans
 
 A place inside a ZIP file is an ordinary path (`photos.zip/2024/a.jpg`): nothing on a disk can be below a file, so it can't
 mean anything else, and favorites and `cd` work with it. Panels, the preview and copying read through `Files`, which
-asks the `Source` that has the path. A remote server would be another source. Sources only read so far; writing is
-added with the first one that needs it. Only names ending in `.zip` count, so documents that are ZIP files inside, such
+asks the `Source` that has the path. A remote server would be another source. Sources only read so far; a new ZIP file is
+written by an operation of its own, because an archive is written in one go. Only names ending in `.zip` count, so documents that are ZIP files inside, such
 as `.docx`, open in their applications.
 
 - The list of an archive is read on a thread, and again when the file changes. Archives that no panel is in are closed,
@@ -180,10 +181,29 @@ as `.docx`, open in their applications.
 - A password is checked by unpacking the smallest protected file, because the old ZIP encryption accepts one wrong
   password in 256. Passwords stay in memory until tfm quits.
 - Dates are shown in the ZIP format's local time, to two seconds; copies get the exact time if the archive has it.
-- Not yet: creating and changing archives, archives in archives, and Finder tags, which macOS keeps in `__MACOSX`.
+- Not yet: changing archives, archives in archives, and Finder tags, which macOS keeps in `__MACOSX`.
+
+Creating a ZIP file is an option of copying and moving:
+
+- It is written to a temporary name, flushed to the disk and then renamed. An existing file is replaced only after asking,
+  and stays untouched when cancelled. If everything was skipped, no file is created.
+- A move deletes the sources only after that, permanently, and only what is completely in the archive. A file whose size
+  or date changed since it was packed stays, and so do folders that something stayed in.
+- The `zip` crate can't go on after a failed write, and may even drop the entry before it. So `Packer` hides failed writes
+  from it: they are tried again, for example once there is space on the disk, or the archive is given up. In the end the
+  list of the finished archive is compared with what was packed, before anything is deleted.
+- Errors of the archive itself are always shown, also after "Skip all".
+- The archive can't be inside a folder that goes into it, or replace something that goes into it.
+- Dates are stored in local time and, exact to the second, in UTC. Permissions are kept, and links as links; tfm itself
+  doesn't copy a link out again if it leads outside of what is copied. Extended attributes, such as Finder tags, are not kept.
+- Names with a backslash are refused, because many programs read it as a folder.
+- AES-256 is the default. Legacy (ZipCrypto) is offered because macOS's `unzip` and `ditto` refuse AES. Archive Utility opens AES files, but not with an encrypted link in them, so links are stored unencrypted there. It is in an
+  unstable module of the `zip` crate, so that version is fixed.
+- What is packed from inside a downloaded archive gets its quarantine mark, as when copying out.
 
 Approaches considered: unpacking everything to a temporary folder (slow for large archives, and no help for remote
-files); mounting the archive as a volume (needs a system extension on macOS).
+files); mounting the archive as a volume (needs a system extension on macOS). For creating: ZIP files that are writable like
+folders (every file could rewrite the whole archive); macOS's `ditto` or `zip` (no AES, nothing for Windows).
 
 ## macOS
 

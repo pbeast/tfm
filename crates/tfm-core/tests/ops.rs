@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tfm_core::files::Files;
 use tfm_core::ops::*;
 use tfm_core::platform::native;
 
@@ -240,4 +241,376 @@ mod unix {
         let _ = copied;
         assert_eq!(read(dst.join("dir/b")), "b");
     }
+}
+
+// --- Into a new ZIP file ---
+
+fn zip(p: &Path) -> Option<Destination> {
+    Some(Destination::Zip { path: p.to_path_buf(), protection: None })
+}
+
+/// Every file and folder in a ZIP file, with the content of the files.
+fn packed(zip: &Path) -> Vec<(String, String)> {
+    let files = Files::from(native());
+    let mut found = Vec::new();
+    let mut folders = vec![zip.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for path in files.children(&folder).unwrap() {
+            let mut text = String::new();
+            if files.metadata(&path, false).unwrap().is_dir() {
+                folders.push(path.clone());
+            } else {
+                files.read(&path, &mut |r| r.read_to_string(&mut text).map(drop)).unwrap();
+            }
+            found.push((path.strip_prefix(zip).unwrap().to_str().unwrap().into(), text));
+        }
+    }
+    found.sort();
+    found
+}
+
+fn names(zip: &Path) -> Vec<String> {
+    packed(zip).into_iter().map(|(name, _)| name).collect()
+}
+
+const SKIP: Answer = Answer::Skip { all: false };
+const OVERWRITE: Answer = Answer::Overwrite { all: false };
+
+#[test]
+fn packs_files_and_folders() {
+    let (_t, src, dst) = tree();
+    fs::create_dir(src.join("dir/empty")).unwrap();
+    let to = dst.join("new/x.zip");
+    let (s, _) = run(OpKind::Copy, &[src.join("a"), src.join("dir")], zip(&to), &[]);
+    assert_eq!(s, Summary::default());
+    let text = |n: &str, t: &str| (n.to_string(), t.to_string());
+    let expected = [
+        text("a", "a"),
+        text("dir", ""),
+        text("dir/b", "b"),
+        text("dir/deep", ""),
+        text("dir/deep/c", "c"),
+        text("dir/empty", ""),
+    ];
+    assert_eq!(packed(&to), expected);
+    assert!(src.join("a").exists() && src.join("dir/deep/c").exists());
+    no_leftovers(to.parent().unwrap());
+}
+
+#[test]
+fn moving_into_a_zip_deletes_the_sources() {
+    let (_t, src, dst) = tree();
+    let to = dst.join("x.zip");
+    let (s, _) = run(OpKind::Move, &[src.join("a"), src.join("dir")], zip(&to), &[]);
+    assert_eq!(s, Summary::default());
+    assert_eq!(names(&to), ["a", "dir", "dir/b", "dir/deep", "dir/deep/c"]);
+    assert_eq!(fs::read_dir(&src).unwrap().count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_a_link_into_a_zip_leaves_what_it_leads_to() {
+    let (_t, src, dst) = tree();
+    std::os::unix::fs::symlink("dir", src.join("link")).unwrap();
+    let to = dst.join("x.zip");
+    run(OpKind::Move, &[src.join("link")], zip(&to), &[]);
+    assert!(src.join("link").symlink_metadata().is_err());
+    assert_eq!(read(src.join("dir/deep/c")), "c");
+    let files = Files::from(native());
+    assert_eq!(files.link_target(&to.join("link")).unwrap(), Path::new("dir"));
+}
+
+#[cfg(unix)]
+fn lock(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_keeps_what_was_skipped() {
+    let (_t, src, dst) = tree();
+    lock(&src.join("dir/b"));
+    let to = dst.join("x.zip");
+    let (s, asked) = run(OpKind::Move, &[src.join("a"), src.join("dir")], zip(&to), &[SKIP]);
+    // The folder that stays because of the file isn't another problem.
+    assert_eq!((s.skipped, asked.len()), (1, 1));
+    assert_eq!(names(&to), ["a", "dir", "dir/deep", "dir/deep/c"]);
+    assert!(src.join("dir/b").exists());
+    assert!(!src.join("a").exists() && !src.join("dir/deep").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_keeps_a_file_that_changed() {
+    let (_t, src, dst) = tree();
+    lock(&src.join("dir/b"));
+    let to = dst.join("x.zip");
+    let sources = vec![src.join("a"), src.join("dir")];
+    let request = Request { kind: OpKind::Move, sources, destination: zip(&to) };
+    let mut job = Job::start(native(), request);
+    let mut messages = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match job.poll() {
+            Some(Event::Finished(s)) => {
+                assert_eq!(s.skipped, 2);
+                break;
+            }
+            Some(Event::Question(Question::Error { message, .. })) => {
+                // By now, "a" is packed.
+                fs::write(src.join("a"), "changed").unwrap();
+                messages.push(message);
+                job.answer(SKIP);
+            }
+            Some(Event::Question(q)) => panic!("unexpected {q:?}"),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+        assert!(Instant::now() < deadline, "operation hangs");
+    }
+    assert!(messages[1].contains("changed"), "{messages:?}");
+    assert_eq!(read(src.join("a")), "changed");
+    assert_eq!(packed(&to)[0], ("a".to_string(), "a".to_string()));
+}
+
+#[test]
+fn asks_before_replacing_a_zip() {
+    let (_t, src, dst) = tree();
+    let (a, to) = ([src.join("a")], dst.join("x.zip"));
+    fs::write(&to, "old").unwrap();
+
+    let (s, asked) = run(OpKind::Move, &a, zip(&to), &[Answer::Cancel]);
+    assert!(s.cancelled && a[0].exists());
+    assert!(
+        matches!(&asked[0], Question::ArchiveExists { path, can_overwrite: true, .. } if *path == to)
+    );
+    assert_eq!(read(to.clone()), "old");
+
+    // Another taken name asks again.
+    fs::create_dir(dst.join("y.zip")).unwrap();
+    let answers = [Answer::Rename("y.zip".into()), Answer::Rename("z.zip".into())];
+    let (_, asked) = run(OpKind::Copy, &a, zip(&to), &answers);
+    assert!(matches!(asked[1], Question::ArchiveExists { can_overwrite: false, .. }));
+    assert_eq!(read(to.clone()), "old");
+    assert_eq!(names(&dst.join("z.zip")), ["a"]);
+
+    run(OpKind::Copy, &a, zip(&to), &[OVERWRITE]);
+    assert_eq!(names(&to), ["a"]);
+    no_leftovers(&dst);
+}
+
+#[test]
+fn refuses_a_zip_inside_its_source() {
+    let (_t, src, _dst) = tree();
+    for to in [src.join("dir/x.zip"), src.join("dir/deep/x.zip")] {
+        let (s, asked) =
+            run(OpKind::Move, &[src.join("a"), src.join("dir")], zip(&to), &[Answer::Cancel]);
+        assert!(s.cancelled);
+        assert!(
+            matches!(&asked[0], Question::Error { message, choices: Choices::Stop, .. } if message.contains("inside a folder"))
+        );
+        assert!(!to.exists() && src.join("a").exists() && src.join("dir/deep/c").exists());
+    }
+}
+
+#[test]
+fn refuses_replacing_a_source() {
+    let (_t, src, dst) = tree();
+    let old = dst.join("x.zip");
+    run(OpKind::Copy, &[src.join("a")], zip(&old), &[]);
+    let before = fs::read(&old).unwrap();
+    // The ZIP file itself, and something in it.
+    for source in [old.clone(), old.join("a")] {
+        let (s, asked) =
+            run(OpKind::Copy, &[src.join("dir"), source], zip(&old), &[Answer::Cancel]);
+        assert!(s.cancelled);
+        assert!(
+            matches!(&asked[0], Question::Error { message, choices: Choices::Stop, .. } if message.contains("replace"))
+        );
+        assert_eq!(fs::read(&old).unwrap(), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_leaves_the_old_zip() {
+    let (_t, src, dst) = tree();
+    lock(&src.join("dir/b"));
+    let to = dst.join("x.zip");
+    fs::write(&to, "old").unwrap();
+    let sources = [src.join("a"), src.join("dir")];
+    let (s, _) = run(OpKind::Move, &sources, zip(&to), &[OVERWRITE, Answer::Cancel]);
+    assert!(s.cancelled);
+    assert_eq!(read(to), "old");
+    assert!(src.join("a").exists());
+    no_leftovers(&dst);
+}
+
+#[cfg(unix)]
+#[test]
+fn creates_nothing_when_everything_is_skipped() {
+    let (_t, src, dst) = tree();
+    lock(&src.join("a"));
+    let to = dst.join("x.zip");
+    fs::write(&to, "old").unwrap();
+    let (s, _) = run(OpKind::Copy, &[src.join("a")], zip(&to), &[OVERWRITE, SKIP]);
+    assert!(s.nothing_packed && s.skipped == 1);
+    assert_eq!(read(to), "old");
+    no_leftovers(&dst);
+}
+
+#[test]
+fn packs_from_inside_a_zip() {
+    let (_t, src, dst) = tree();
+    let (first, second) = (dst.join("1.zip"), dst.join("2.zip"));
+    run(OpKind::Copy, &[src.join("a"), src.join("dir")], zip(&first), &[]);
+    let (s, _) = run(OpKind::Copy, &[first.join("a"), first.join("dir")], zip(&second), &[]);
+    assert_eq!(s, Summary::default());
+    assert_eq!(packed(&first), packed(&second));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_zip_from_a_downloaded_one_counts_as_downloaded() {
+    let (_t, src, dst) = tree();
+    let (first, second) = (dst.join("1.zip"), dst.join("2.zip"));
+    run(OpKind::Copy, &[src.join("a")], zip(&first), &[]);
+    let xattr = |args: &[&str], path: &Path| {
+        let out = std::process::Command::new("xattr").args(args).arg(path).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let mark = "0081;00000000;Test;";
+    let set = ["-w", "com.apple.quarantine", mark];
+    let out = std::process::Command::new("xattr").args(set).arg(&first).status().unwrap();
+    assert!(out.success());
+    run(OpKind::Copy, &[first.join("a")], zip(&second), &[]);
+    assert!(xattr(&["-p", "com.apple.quarantine"], &second).contains("Test"));
+}
+
+#[cfg(unix)]
+#[test]
+fn moving_deletes_nothing_if_the_zip_cant_get_its_name() {
+    let (_t, src, dst) = tree();
+    lock(&src.join("dir/b"));
+    let sources = vec![src.join("a"), src.join("dir")];
+    let destination = zip(&dst.join("x.zip"));
+    let mut job = Job::start(native(), Request { kind: OpKind::Move, sources, destination });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut errors = 0;
+    loop {
+        match job.poll() {
+            Some(Event::Finished(_)) => break,
+            Some(Event::Question(_)) => {
+                errors += 1;
+                // Something else removes the unfinished file.
+                for e in fs::read_dir(&dst).unwrap() {
+                    fs::remove_file(e.unwrap().path()).unwrap();
+                }
+                job.answer(SKIP);
+            }
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+        assert!(Instant::now() < deadline, "operation hangs");
+    }
+    assert_eq!(errors, 2);
+    assert!(src.join("a").exists() && src.join("dir/deep/c").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_zip_that_cant_be_created_is_reported_after_skip_all() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let (_t, src, dst) = tree();
+    lock(&src.join("dir/b"));
+    let sources = vec![src.join("a"), src.join("dir")];
+    let destination = zip(&dst.join("x.zip"));
+    let mut job = Job::start(native(), Request { kind: OpKind::Copy, sources, destination });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut paths = Vec::new();
+    let summary = loop {
+        match job.poll() {
+            Some(Event::Finished(s)) => break s,
+            Some(Event::Question(Question::Error { path, .. })) => {
+                paths.push(path);
+                if paths.len() == 1 {
+                    mode(&dst, 0o555);
+                    job.answer(Answer::Skip { all: true });
+                } else {
+                    mode(&dst, 0o755);
+                    job.answer(Answer::Retry);
+                }
+            }
+            Some(Event::Question(q)) => panic!("unexpected {q:?}"),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+        assert!(Instant::now() < deadline, "operation hangs");
+    };
+    mode(&dst, 0o755);
+    assert_eq!(paths, [src.join("dir/b"), dst.join("x.zip")]);
+    assert_eq!(summary.skipped, 1);
+    assert_eq!(names(&dst.join("x.zip")), ["a", "dir", "dir/deep", "dir/deep/c"]);
+}
+
+#[test]
+fn cancelling_at_the_very_end_leaves_the_old_zip() {
+    let (_t, src, dst) = tree();
+    // Something that doesn't get smaller, so that writing it to the disk takes a moment.
+    let mut x = 1_u32;
+    let noise = std::iter::repeat_with(|| {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x as u8
+    });
+    fs::write(src.join("a"), noise.take(24_000_000).collect::<Vec<_>>()).unwrap();
+    let to = dst.join("x.zip");
+    fs::write(&to, "old").unwrap();
+    let request =
+        Request { kind: OpKind::Move, sources: vec![src.join("a")], destination: zip(&to) };
+    let mut job = Job::start(native(), request);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let summary = loop {
+        match job.poll() {
+            Some(Event::Finished(s)) => break s,
+            Some(Event::Question(_)) => job.answer(OVERWRITE),
+            None => {}
+        }
+        // The archive is being completed.
+        if job.progress().current == to {
+            job.cancel();
+        }
+        assert!(Instant::now() < deadline, "operation hangs");
+    };
+    if summary.cancelled {
+        assert!(fs::read(&to).unwrap() == b"old", "the old one is gone");
+        assert!(src.join("a").exists());
+    }
+    no_leftovers(&dst);
+}
+
+/// macOS shows the same folder in two places, which looks like two different folders.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_unfinished_zip_never_goes_into_itself() {
+    let (_t, src, _dst) = tree();
+    let real = src.canonicalize().unwrap();
+    let other = Path::new("/System/Volumes/Data").join(real.strip_prefix("/").unwrap());
+    if !other.exists() {
+        return;
+    }
+    let to = other.join("dir/x.zip");
+    let request =
+        Request { kind: OpKind::Copy, sources: vec![src.join("dir")], destination: zip(&to) };
+    let mut job = Job::start(native(), request);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match job.poll() {
+            Some(Event::Finished(_)) => break,
+            Some(Event::Question(_)) => job.answer(Answer::Cancel),
+            None => std::thread::sleep(Duration::from_millis(1)),
+        }
+        assert!(Instant::now() < deadline, "it packs itself");
+    }
+    assert!(!to.exists() || !names(&to).iter().any(|n| n.contains(".partial")));
 }

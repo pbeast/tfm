@@ -31,6 +31,8 @@ pub struct Meta {
     pub modified: Option<SystemTime>,
     /// Whether reading the content would download it.
     pub offline: bool,
+    /// Unix permissions, where there are any.
+    pub mode: Option<u32>,
 }
 
 impl Meta {
@@ -66,6 +68,9 @@ pub trait Source: Send + Sync {
 
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<Meta>;
 
+    /// Where a link leads, as it is stored.
+    fn link_target(&self, path: &Path) -> io::Result<PathBuf>;
+
     /// Lets `f` read a file from its start.
     fn read(&self, path: &Path, f: &mut ReadWith) -> io::Result<()>;
 
@@ -99,7 +104,11 @@ impl Disk {
             FileKind::Special
         };
         let offline = self.0.is_offline(m);
-        Meta { kind, size: m.len(), modified: m.modified().ok(), offline }
+        #[cfg(unix)]
+        let mode = Some(std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777);
+        #[cfg(not(unix))]
+        let mode = None;
+        Meta { kind, size: m.len(), modified: m.modified().ok(), offline, mode }
     }
 }
 
@@ -158,6 +167,10 @@ impl Source for Disk {
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<Meta> {
         let meta = if follow { path.metadata() } else { path.symlink_metadata() };
         meta.map(|m| self.meta(&m))
+    }
+
+    fn link_target(&self, path: &Path) -> io::Result<PathBuf> {
+        fs::read_link(path)
     }
 
     fn read(&self, path: &Path, f: &mut ReadWith) -> io::Result<()> {
@@ -340,6 +353,11 @@ impl Files {
     pub fn metadata(&self, path: &Path, follow: bool) -> io::Result<Meta> {
         let (source, path) = self.item(path)?;
         source.metadata(&path, follow)
+    }
+
+    pub fn link_target(&self, path: &Path) -> io::Result<PathBuf> {
+        let (source, path) = self.item(path)?;
+        source.link_target(&path)
     }
 
     pub fn read(&self, path: &Path, f: &mut ReadWith) -> io::Result<()> {

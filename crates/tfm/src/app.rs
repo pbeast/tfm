@@ -9,6 +9,7 @@ use crate::dialog::{
 use crate::images::Images;
 use crate::input::TextInput;
 use crate::places::{Places, PlacesAction};
+use crate::transfer::{TransferAction, TransferDialog, zip_path};
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -22,7 +23,7 @@ use std::time::{Duration, Instant};
 use tfm_core::config::{self, Config, Favorite};
 use tfm_core::files::{Files, is_zip_name};
 use tfm_core::mask::{Mask, MaskMode};
-use tfm_core::ops::{self, Answer, Destination, Job, OpKind, Question, Request, Summary};
+use tfm_core::ops::{self, Answer, Choices, Destination, Job, OpKind, Question, Request, Summary};
 use tfm_core::panel::{Kind, Panel, SortKey, display};
 use tfm_core::platform::Platform;
 use tfm_core::preview::{Content, Preview};
@@ -489,6 +490,9 @@ impl App {
         };
         self.notice = Some(match s {
             Summary { cancelled: true, .. } => format!("{what}: cancelled"),
+            Summary { nothing_packed: true, .. } => {
+                format!("{what}: everything was skipped, so no ZIP file was created")
+            }
             Summary { skipped: 0, .. } => format!("{what}: done"),
             Summary { skipped, .. } => format!("{what}: done, {skipped} skipped"),
         });
@@ -537,6 +541,11 @@ impl App {
             return self.message("Error", text);
         }
         let answer = |a| Reply::Answer(id, a);
+        let describe = |i: &ops::FileInfo| {
+            let size = if i.is_dir { "folder".into() } else { crate::format::size(i.size) };
+            let time = i.modified.map(crate::format::full_time).unwrap_or_default();
+            format!("{size}, {time}")
+        };
         let choice = match q {
             Question::Conflict {
                 source,
@@ -558,11 +567,6 @@ impl App {
                 buttons.push(button("Skip all", 'k', answer(Answer::Skip { all: true })));
                 buttons.push(button("Rename", 'r', Reply::AskName(id)));
                 buttons.push(button("Cancel", 'c', answer(Answer::Cancel)));
-                let describe = |i: &ops::FileInfo| {
-                    let size = if i.is_dir { "folder".into() } else { crate::format::size(i.size) };
-                    let time = i.modified.map(crate::format::full_time).unwrap_or_default();
-                    format!("{size}, {time}")
-                };
                 Choice {
                     title: "Already exists".into(),
                     lines: vec![
@@ -578,15 +582,45 @@ impl App {
                     danger: false,
                 }
             }
-            Question::Error { path, message } => Choice {
+            Question::ArchiveExists { path, info, can_overwrite } => {
+                let mut buttons = vec![
+                    button("Rename", 'r', Reply::AskName(id)),
+                    button("Cancel", 'c', answer(Answer::Cancel)),
+                ];
+                if *can_overwrite {
+                    let overwrite = answer(Answer::Overwrite { all: false });
+                    buttons.insert(0, button("Overwrite", 'o', overwrite));
+                }
+                Choice {
+                    title: "Already exists".into(),
+                    lines: vec![
+                        display(path.as_os_str()),
+                        String::new(),
+                        format!("Existing: {}", describe(info)),
+                        "Overwriting it replaces the whole ZIP file.".into(),
+                    ],
+                    buttons,
+                    focus: 0,
+                    vertical: false,
+                    danger: false,
+                }
+            }
+            Question::Error { path, message, choices } => Choice {
                 title: "Error".into(),
                 lines: vec![display(path.as_os_str()), String::new(), message.clone()],
-                buttons: vec![
-                    button("Retry", 'r', answer(Answer::Retry)),
-                    button("Skip", 's', answer(Answer::Skip { all: false })),
-                    button("Skip all", 'k', answer(Answer::Skip { all: true })),
-                    button("Cancel", 'c', answer(Answer::Cancel)),
-                ],
+                buttons: match choices {
+                    Choices::RetryOrSkip => vec![
+                        button("Retry", 'r', answer(Answer::Retry)),
+                        button("Skip", 's', answer(Answer::Skip { all: false })),
+                        button("Skip all", 'k', answer(Answer::Skip { all: true })),
+                        button("Cancel", 'c', answer(Answer::Cancel)),
+                    ],
+                    Choices::Retry => vec![
+                        button("Retry", 'r', answer(Answer::Retry)),
+                        button("Cancel", 'c', answer(Answer::Cancel)),
+                    ],
+                    Choices::Stop => vec![button("OK", 'o', answer(Answer::Cancel))],
+                },
                 focus: 0,
                 vertical: false,
                 danger: true,
@@ -621,6 +655,11 @@ impl App {
     pub fn paste(&mut self, text: &str) {
         match &mut self.dialog {
             Some(Dialog::Input(d)) => d.input.insert(text),
+            Some(Dialog::Transfer(d)) => {
+                if let Some(input) = d.input() {
+                    input.insert(text);
+                }
+            }
             None if self.viewer.is_none() => self.command.insert(text),
             _ => {}
         }
@@ -1106,8 +1145,7 @@ impl App {
             Action::Rename => {
                 if let Some(path) = self.panel().current_path() {
                     let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    let purpose = Purpose::Transfer { kind: OpKind::Move, sources: vec![path] };
-                    self.ask("Rename", "New name:".into(), &name, purpose);
+                    self.ask("Rename", "New name:".into(), &name, Purpose::Rename(path));
                 }
             }
             Action::MakeDir => self.ask("Make folder", "Name:".into(), "", Purpose::MakeDir),
@@ -1219,16 +1257,14 @@ impl App {
         if sources.is_empty() {
             return;
         }
-        let (title, verb) = match kind {
-            OpKind::Copy => ("Copy", "Copy"),
-            _ => ("Move or rename", "Move"),
-        };
+        let verb = if kind == OpKind::Copy { "Copy" } else { "Move" };
         let mut target = self.panels[1 - self.active].panel.path().to_string_lossy().into_owned();
         if !target.ends_with(MAIN_SEPARATOR) {
             target.push(MAIN_SEPARATOR);
         }
         let label = format!("{verb} {} to:", describe(&sources));
-        self.ask(title, label, &target, Purpose::Transfer { kind, sources });
+        let dialog = TransferDialog::new(kind, sources, label, &target);
+        self.dialog = Some(Dialog::Transfer(dialog));
     }
 
     fn confirm_delete(&mut self, kind: OpKind) {
@@ -1490,6 +1526,24 @@ impl App {
                     self.places_action(panel, action);
                 }
             }
+            Dialog::Transfer(d) => match d.key(key) {
+                None => {}
+                Some(TransferAction::Cancel) => self.dialog = None,
+                Some(TransferAction::Start) => {
+                    let text = d.target.text().to_string();
+                    let path = self.typed_destination(&text);
+                    // It stays open with a problem, so that nothing has to be typed again.
+                    match (&mut self.dialog, path) {
+                        (Some(Dialog::Transfer(d)), Err(problem)) => d.problem = Some(problem),
+                        (dialog, Ok(path)) => {
+                            if let Some(Dialog::Transfer(d)) = dialog.take() {
+                                self.start_transfer(d, &text, path);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
             Dialog::Input(d) => match key.code {
                 KeyCode::Esc => {
                     let purpose = match self.dialog.take() {
@@ -1544,8 +1598,13 @@ impl App {
             Reply::Answer(id, answer) => self.answer(id, answer),
             Reply::AskName(id) => {
                 let question = self.job(id).and_then(|r| r.question.as_ref());
-                if let Some(Question::Conflict { destination, .. }) = question {
-                    let name = free_name(destination);
+                let taken = question.and_then(|q| match q {
+                    Question::Conflict { destination, .. } => Some(destination),
+                    Question::ArchiveExists { path, .. } => Some(path),
+                    Question::Error { .. } => None,
+                });
+                if let Some(path) = taken {
+                    let name = free_name(path);
                     self.ask("Rename", "New name:".into(), &name, Purpose::ConflictName(id));
                 }
             }
@@ -1559,7 +1618,12 @@ impl App {
             Purpose::ViewerSearch => return self.viewer_search(text),
             Purpose::ConflictName(id) => {
                 let one_name = Path::new(&text).file_name().is_some_and(|n| n == text.as_str());
+                let question = self.job(id).and_then(|r| r.question.as_ref());
+                let archive = matches!(question, Some(Question::ArchiveExists { .. }));
                 if one_name {
+                    // Without the ending, tfm couldn't go inside.
+                    let end = if archive && !is_zip_name(Path::new(&text)) { ".zip" } else { "" };
+                    let text = text + end;
                     self.answer(id, Answer::Rename(text.into()));
                 } else {
                     // Not a usable name: ask the question again.
@@ -1580,16 +1644,10 @@ impl App {
         }
         let base = self.panel().path().to_path_buf();
         match d.purpose {
-            Purpose::Transfer { kind, sources } => {
-                let path = base.join(expand_home(&text));
-                // Below a ZIP file only tfm knows what ".." means.
-                let path = if self.in_archive() { normalize(&path) } else { path };
-                if self.is_in_archive(&path, &text) {
-                    return self.message("Error", format!("{CANT_CHANGE}."));
-                }
-                let destination = self.destination(&text, path, &sources);
-                self.start_job(Request { kind, sources, destination: Some(destination) }, None);
-            }
+            Purpose::Rename(source) => match self.typed_destination(&text) {
+                Ok(path) => self.transfer(OpKind::Move, vec![source], &text, path),
+                Err(problem) => self.message("Error", problem),
+            },
             Purpose::MakeDir => {
                 let path = base.join(expand_home(&text));
                 if self.is_in_archive(&path, &text) {
@@ -1626,6 +1684,34 @@ impl App {
             | Purpose::FavoriteName { .. }
             | Purpose::Password { .. } => {}
         }
+    }
+
+    /// The place that a typed destination means, or why it can't be used.
+    fn typed_destination(&self, text: &str) -> Result<PathBuf, String> {
+        if text.is_empty() {
+            return Err("Type a destination.".into());
+        }
+        let path = self.panel().path().join(expand_home(text));
+        // Below a ZIP file only tfm knows what ".." means.
+        let path = if self.in_archive() { normalize(&path) } else { path };
+        if self.is_in_archive(&path, text) {
+            return Err(format!("{CANT_CHANGE}."));
+        }
+        Ok(path)
+    }
+
+    fn start_transfer(&mut self, d: TransferDialog, text: &str, path: PathBuf) {
+        if !d.zip {
+            return self.transfer(d.kind, d.sources, text, path);
+        }
+        let protection = d.protection();
+        let destination = Some(Destination::Zip { path: zip_path(text, path), protection });
+        self.start_job(Request { kind: d.kind, sources: d.sources, destination }, None);
+    }
+
+    fn transfer(&mut self, kind: OpKind, sources: Vec<PathBuf>, text: &str, path: PathBuf) {
+        let destination = self.destination(text, path, &sources);
+        self.start_job(Request { kind, sources, destination: Some(destination) }, None);
     }
 
     /// Decides whether the typed destination is a folder to put things in or a new name.

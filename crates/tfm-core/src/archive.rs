@@ -281,7 +281,7 @@ impl Archive {
                 target: None,
             };
             if kind == FileKind::Link && !entry.encrypted() {
-                node.target = self.link_target(index).ok();
+                node.target = self.read_link(index).ok();
             }
             match parts(&name) {
                 Some(parts) => self.insert(&parts, node),
@@ -424,7 +424,7 @@ impl Archive {
         f(&mut Limited { left: file.size(), inner: file }, modified)
     }
 
-    fn link_target(&self, index: usize) -> io::Result<PathBuf> {
+    fn read_link(&self, index: usize) -> io::Result<PathBuf> {
         let mut target = String::new();
         self.with_entry(index, |r, _| r.take(MAX_LINK).read_to_string(&mut target))?;
         Ok(target.into())
@@ -529,7 +529,16 @@ impl Source for Archive {
 
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<Meta> {
         let node = self.find(path, follow)?;
-        Ok(Meta { kind: node.kind, size: node.size, modified: node.modified, offline: false })
+        let Node { kind, size, modified, mode, .. } = *node;
+        Ok(Meta { kind, size, modified, offline: false, mode })
+    }
+
+    fn link_target(&self, path: &Path) -> io::Result<PathBuf> {
+        let node = self.find(path, false)?;
+        match (node.kind, node.index) {
+            (FileKind::Link, Some(index)) => self.read_link(index),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "This isn't a link.")),
+        }
     }
 
     fn read(&self, path: &Path, f: &mut ReadWith) -> io::Result<()> {
@@ -550,7 +559,7 @@ impl Source for Archive {
         let node = self.find(path, false)?;
         let index = node.index.ok_or(io::ErrorKind::InvalidInput)?;
         if node.kind == FileKind::Link {
-            let target = self.link_target(index)?;
+            let target = self.read_link(index)?;
             if !stays_inside(&target, path.parent().unwrap_or(Path::new("")), root) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,

@@ -3,7 +3,10 @@
 //! The worker publishes a [`Progress`] snapshot and sends a [`Question`] when it needs a decision;
 //! it then waits for the [`Answer`].
 
+mod packing;
+
 use crate::files::{FileKind, Files, Meta};
+use crate::pack::Protection;
 use crate::platform::Platform;
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
@@ -11,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::SystemTime;
 
@@ -29,6 +32,8 @@ pub enum Destination {
     Into(PathBuf),
     /// Give the single source exactly this path.
     Exact(PathBuf),
+    /// Put the sources into a new ZIP file with exactly this path.
+    Zip { path: PathBuf, protection: Option<Protection> },
 }
 
 #[derive(Debug, Clone)]
@@ -79,10 +84,27 @@ pub enum Question {
         destination_info: FileInfo,
         can_overwrite: bool,
     },
+    /// The new ZIP file exists. The answer is `Overwrite`, if possible, `Rename` or `Cancel`.
+    ArchiveExists {
+        path: PathBuf,
+        info: FileInfo,
+        can_overwrite: bool,
+    },
     Error {
         path: PathBuf,
         message: String,
+        choices: Choices,
     },
+}
+
+/// What can be answered to an error, besides `Cancel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choices {
+    RetryOrSkip,
+    /// The operation makes no sense without this step.
+    Retry,
+    /// The operation can't go on.
+    Stop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,11 +127,17 @@ pub enum Answer {
 pub struct Summary {
     pub cancelled: bool,
     pub skipped: u64,
+    /// No ZIP file was created, because everything for it was skipped.
+    pub nothing_packed: bool,
 }
 
 struct Shared {
     cancel: AtomicBool,
     progress: Mutex<Progress>,
+}
+
+fn lock_progress(shared: &Shared) -> MutexGuard<'_, Progress> {
+    shared.progress.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A running operation. Dropping it cancels the operation and waits for its cleanup.
@@ -142,22 +170,27 @@ impl Job {
             files,
             root: PathBuf::new(),
             shared: shared.clone(),
-            questions: question_tx,
-            answers: answer_rx,
+            talk: Talk {
+                shared: shared.clone(),
+                questions: question_tx,
+                answers: Arc::new(Mutex::new(answer_rx)),
+            },
             overwrite_all: false,
             skip_conflicts: false,
             skip_errors: false,
             skipped: 0,
+            nothing_packed: false,
         };
         let thread = thread::spawn(move || {
             let cancelled = worker.run(request).is_err();
-            Summary { cancelled, skipped: worker.skipped }
+            let Worker { skipped, nothing_packed, .. } = worker;
+            Summary { cancelled, skipped, nothing_packed }
         });
         Job { kind, sources, shared, questions, answers: Some(answers), thread: Some(thread) }
     }
 
     pub fn progress(&self) -> Progress {
-        self.shared.progress.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        lock_progress(&self.shared).clone()
     }
 
     pub fn cancel(&mut self) {
@@ -180,7 +213,9 @@ impl Job {
             Err(TryRecvError::Disconnected) => {
                 let summary = self.thread.take()?.join();
                 // A panicking worker didn't finish its work.
-                Some(Event::Finished(summary.unwrap_or(Summary { cancelled: true, skipped: 0 })))
+                Some(Event::Finished(
+                    summary.unwrap_or(Summary { cancelled: true, ..Summary::default() }),
+                ))
             }
         }
     }
@@ -206,12 +241,36 @@ struct Worker {
     /// The folder of the source being copied; links inside an archive mustn't lead out of it.
     root: PathBuf,
     shared: Arc<Shared>,
-    questions: Sender<Question>,
-    answers: Receiver<Answer>,
+    talk: Talk,
     overwrite_all: bool,
     skip_conflicts: bool,
     skip_errors: bool,
     skipped: u64,
+    nothing_packed: bool,
+}
+
+/// Asks the user, and waits for the answer.
+#[derive(Clone)]
+struct Talk {
+    shared: Arc<Shared>,
+    questions: Sender<Question>,
+    answers: Arc<Mutex<Receiver<Answer>>>,
+}
+
+impl Talk {
+    fn check(&self) -> Result<(), Cancelled> {
+        if self.shared.cancel.load(Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) }
+    }
+
+    fn ask(&self, question: Question) -> Result<Answer, Cancelled> {
+        self.check()?;
+        self.questions.send(question).map_err(|_| Cancelled)?;
+        let answers = self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        match answers.recv() {
+            Ok(Answer::Cancel) | Err(_) => Err(Cancelled),
+            Ok(answer) => Ok(answer),
+        }
+    }
 }
 
 impl Worker {
@@ -243,10 +302,13 @@ impl Worker {
                 }
             }
             (OpKind::Copy | OpKind::Move, None) => {}
+            (OpKind::Copy | OpKind::Move, Some(Destination::Zip { path, protection })) => {
+                self.pack(&sources, path, protection, kind == OpKind::Move)?;
+            }
             (OpKind::Copy | OpKind::Move, Some(destination)) => {
                 let folder = match &destination {
                     Destination::Into(dir) => Some(dir.as_path()),
-                    Destination::Exact(path) => path.parent(),
+                    Destination::Exact(path) | Destination::Zip { path, .. } => path.parent(),
                 };
                 if let Some(dir) = folder
                     && self.attempt(dir, |_| fs::create_dir_all(dir))?.is_none()
@@ -255,7 +317,7 @@ impl Worker {
                 }
                 let target = |src: &Path| match &destination {
                     Destination::Into(dir) => dir.join(src.file_name().unwrap_or_default()),
-                    Destination::Exact(path) => path.clone(),
+                    Destination::Exact(path) | Destination::Zip { path, .. } => path.clone(),
                 };
                 let moving = kind == OpKind::Move;
                 if moving {
@@ -282,11 +344,11 @@ impl Worker {
     // --- Talking to the UI ---
 
     fn update(&self, f: impl FnOnce(&mut Progress)) {
-        f(&mut self.shared.progress.lock().unwrap_or_else(|e| e.into_inner()));
+        f(&mut lock_progress(&self.shared));
     }
 
     fn check(&self) -> Result<(), Cancelled> {
-        if self.shared.cancel.load(Ordering::Relaxed) { Err(Cancelled) } else { Ok(()) }
+        self.talk.check()
     }
 
     fn enter(&self, path: &Path) -> Result<(), Cancelled> {
@@ -296,19 +358,15 @@ impl Worker {
     }
 
     fn ask(&self, question: Question) -> Result<Answer, Cancelled> {
-        self.check()?;
-        self.questions.send(question).map_err(|_| Cancelled)?;
-        match self.answers.recv() {
-            Ok(Answer::Cancel) | Err(_) => Err(Cancelled),
-            Ok(answer) => Ok(answer),
-        }
+        self.talk.ask(question)
     }
 
     /// Reports an error. Returns true to retry, false to skip.
     fn failed(&mut self, path: &Path, message: String) -> Step {
         self.check()?;
         if !self.skip_errors {
-            match self.ask(Question::Error { path: path.to_path_buf(), message })? {
+            let choices = Choices::RetryOrSkip;
+            match self.ask(Question::Error { path: path.to_path_buf(), message, choices })? {
                 Answer::Retry => return Ok(true),
                 Answer::Skip { all } => self.skip_errors = all,
                 _ => {}
@@ -531,14 +589,14 @@ impl Worker {
             while self.failed(src, message.clone())? {}
             return Ok(Some(false));
         }
-        let before = self.shared.progress.lock().unwrap_or_else(|e| e.into_inner()).bytes_done;
+        let before = lock_progress(&self.shared).bytes_done;
         let published = self.attempt(src, |w| {
             let tmp = temporary_name(dst);
             let shared = w.shared.clone();
             let result = w
                 .files
                 .copy_file(src, &w.root, &tmp, &mut |copied| {
-                    let mut p = shared.progress.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut p = lock_progress(&shared);
                     p.bytes_done = before + copied;
                     !shared.cancel.load(Ordering::Relaxed)
                 })

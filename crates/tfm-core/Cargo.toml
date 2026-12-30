@@ -19,7 +19,8 @@ pulldown-cmark = { version = "0.13", default-features = false }
 unicode-width = "0.2"
 toml_edit = "0.25.22"
 # Without the default features, some of which need C libraries.
-zip = { version = "9.10", default-features = false, features = ["aes-crypto", "bzip2", "deflate", "deflate64", "lzma"] }
+# Exactly this version, because the legacy encryption is in its `unstable` module.
+zip = { version = "=9.10.1", default-features = false, features = ["aes-crypto", "bzip2", "deflate", "deflate64", "lzma"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

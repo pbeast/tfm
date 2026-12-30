@@ -1,7 +1,9 @@
 use super::*;
+use crate::transfer::TransferFocus;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use std::fs;
+use tfm_core::pack::Encryption;
 
 struct Test {
     dir: tempfile::TempDir,
@@ -117,6 +119,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
             let effect = effect.map(|e| std::mem::discriminant(&e));
             let dialog = t.app.dialog.as_ref().map(|d| match d {
                 Dialog::Input(d) => d.title.clone(),
+                Dialog::Transfer(d) => d.title().into(),
                 Dialog::Choice(c) => c.title.clone(),
                 Dialog::Help { .. } => "help".into(),
                 Dialog::Progress(_) => "progress".into(),
@@ -1508,7 +1511,7 @@ fn nothing_changes_inside_a_zip() {
     t.on("new");
     t.press(KeyCode::F(5));
     t.press(KeyCode::Enter);
-    assert!(t.choice().lines[0].contains("can't change ZIP files"));
+    assert!(t.screen(100, 30).contains("can't change ZIP files"));
     assert_eq!(fs::read(t.path("left/a.zip")).unwrap(), before);
 }
 
@@ -1525,4 +1528,264 @@ fn a_zip_file_itself_can_still_be_copied_and_renamed() {
     t.press(KeyCode::Enter);
     t.finish_jobs();
     assert!(t.path("left/b.zip").is_file() && !t.path("left/a.zip").exists());
+}
+
+// --- Creating ZIP files ---
+
+impl Test {
+    fn transfer(&self) -> &TransferDialog {
+        match &self.app.dialog {
+            Some(Dialog::Transfer(d)) => d,
+            _ => panic!("no transfer dialog"),
+        }
+    }
+
+    fn zip_names(&self, zip: &str) -> Vec<String> {
+        let list = self.app.files.list(&self.path(zip)).unwrap();
+        let mut names: Vec<_> = list.entries.iter().map(|e| e.display_name()).collect();
+        names.sort();
+        names
+    }
+
+    /// Enters a password twice, starting from any field.
+    fn passwords(&mut self, first: &str, second: &str) {
+        while self.transfer().focus != TransferFocus::Password {
+            self.press(KeyCode::Tab);
+        }
+        self.text(first);
+        self.press(KeyCode::Tab);
+        self.text(second);
+    }
+}
+
+#[test]
+fn f5_creates_archive_zip() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.press(KeyCode::Tab);
+    t.press(KeyCode::Char(' '));
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(t.zip_names("right/Archive.zip"), ["one.txt"]);
+    assert!(t.path("left/one.txt").exists());
+    assert!(t.app.panels[1].panel.entries().any(|e| e.name == "Archive.zip"));
+}
+
+#[test]
+fn f6_packs_and_deletes() {
+    let mut t = Test::new();
+    fs::write(t.path("left/sub/deep"), "deep").unwrap();
+    t.on("sub");
+    t.press(KeyCode::F(6));
+    t.ctrl('t');
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(t.zip_names("right/Archive.zip/sub"), ["deep"]);
+    assert!(!t.path("left/sub").exists());
+}
+
+#[test]
+fn a_name_ending_in_zip_is_used() {
+    let mut t = Test::new();
+    fs::create_dir(t.path("right/folder.zip")).unwrap();
+    for (typed, created) in [
+        ("../right/new.ZIP", "right/new.ZIP"),
+        ("../right/folder.zip", "right/folder.zip/Archive.zip"),
+        ("../right/other", "right/other/Archive.zip"),
+        ("../right/slash.zip/", "right/slash.zip/Archive.zip"),
+    ] {
+        t.on("one.txt");
+        t.press(KeyCode::F(5));
+        t.text(typed);
+        t.ctrl('t');
+        t.press(KeyCode::Enter);
+        t.finish_jobs();
+        assert_eq!(t.zip_names(created), ["one.txt"], "{typed}");
+    }
+}
+
+#[test]
+fn encryption_starts_as_aes_and_can_be_legacy() {
+    for (legacy, label) in [(false, "< AES-256 >"), (true, "< Legacy >")] {
+        let mut t = Test::new();
+        t.on("one.txt");
+        t.press(KeyCode::F(5));
+        t.ctrl('t');
+        assert!(!t.screen(100, 30).contains("Encryption"));
+        t.passwords("secret", "secret");
+        if legacy {
+            t.press(KeyCode::Tab);
+            t.press(KeyCode::Right);
+        }
+        let screen = t.screen(100, 30);
+        assert!(screen.contains(label) && !screen.contains("secret"), "{screen}");
+        assert!(screen.contains("stay visible without the password."), "{screen}");
+        t.press(KeyCode::Enter);
+        t.finish_jobs();
+        let zip = fs::File::open(t.path("right/Archive.zip")).unwrap();
+        let mut zip = zip::ZipArchive::new(zip).unwrap();
+        let aes = zip.get_aes_verification_key_and_salt(0).unwrap().is_some();
+        assert_eq!(aes, !legacy);
+        assert!(zip.by_index(0).is_err(), "it needs a password");
+        assert_eq!(zip.by_index_decrypt(0, b"secret").unwrap().size(), 3);
+    }
+}
+
+#[test]
+fn different_passwords_dont_start() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(6));
+    t.ctrl('t');
+    t.passwords("secret", "sectre");
+    t.press(KeyCode::Enter);
+    assert!(t.app.jobs.is_empty() && t.path("left/one.txt").exists());
+    assert_eq!((t.transfer().password.text(), t.transfer().repeat.text()), ("secret", "sectre"));
+    assert!(t.screen(100, 30).contains("The passwords are different"));
+    // Also when only the second field has something.
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.ctrl('t');
+    t.passwords("", "secret");
+    t.press(KeyCode::Enter);
+    assert!(t.app.jobs.is_empty());
+    t.press(KeyCode::Esc);
+    assert!(t.app.dialog.is_none());
+}
+
+#[test]
+fn a_refused_destination_keeps_what_was_typed() {
+    let mut t = Test::with_zip(None);
+    t.press(KeyCode::Enter);
+    t.wait();
+    t.press(KeyCode::Tab);
+    fs::write(t.path("right/new"), "new").unwrap();
+    t.app.reload();
+    t.on("new");
+    t.press(KeyCode::F(6));
+    t.ctrl('t');
+    t.passwords("secret", "secret");
+    t.press(KeyCode::Enter);
+    assert!(t.transfer().problem.is_some() && t.app.jobs.is_empty());
+    assert_eq!(t.transfer().password.text(), "secret");
+    // An empty one as well, and then it can be corrected.
+    while t.transfer().focus != TransferFocus::Target {
+        t.press(KeyCode::Tab);
+    }
+    t.ctrl('y');
+    t.press(KeyCode::Enter);
+    assert!(t.transfer().problem.is_some());
+    t.text("../left/");
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert!(t.path("left/Archive.zip").is_file() && !t.path("right/new").exists());
+}
+
+#[test]
+fn a_zip_inside_its_source_can_only_be_confirmed() {
+    let mut t = Test::new();
+    t.on("sub");
+    t.press(KeyCode::F(6));
+    t.text("sub/x.zip");
+    t.ctrl('t');
+    t.press(KeyCode::Enter);
+    let labels: Vec<_> = t.choice().buttons.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(labels, ["OK"]);
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert!(t.path("left/sub").exists() && !t.path("left/sub/x.zip").exists());
+}
+
+#[test]
+fn the_box_is_off_and_plain_copying_is_unchanged() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    assert!(!t.transfer().zip);
+    let screen = t.screen(100, 30);
+    assert!(screen.contains("[ ] Create a ZIP file") && !screen.contains("Password"), "{screen}");
+    // Tab goes around the two fields. A space is a character in a name.
+    t.press(KeyCode::Tab);
+    t.press(KeyCode::Tab);
+    t.text("a b");
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(fs::read(t.path("left/a b")).unwrap(), b"one");
+}
+
+#[test]
+fn an_existing_zip_can_be_renamed() {
+    let mut t = Test::new();
+    fs::write(t.path("right/Archive.zip"), "old").unwrap();
+    for (typed, created) in [(None, "right/Archive (2).zip"), (Some("other"), "right/other.zip")] {
+        t.on("one.txt");
+        t.press(KeyCode::F(5));
+        t.ctrl('t');
+        t.press(KeyCode::Enter);
+        let labels: Vec<_> = t.choice().buttons.iter().map(|b| b.label.as_str()).collect();
+        assert_eq!(labels, ["Overwrite", "Rename", "Cancel"]);
+        t.press(KeyCode::Char('r'));
+        if let Some(name) = typed {
+            t.text(name);
+        }
+        t.press(KeyCode::Enter);
+        t.finish_jobs();
+        assert_eq!(t.zip_names(created), ["one.txt"]);
+    }
+    assert_eq!(fs::read(t.path("right/Archive.zip")).unwrap(), b"old");
+}
+
+#[test]
+fn paste_goes_to_the_focused_field() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.app.paste("x");
+    assert_eq!(t.transfer().target.text(), "x");
+    t.ctrl('t');
+    t.passwords("", "");
+    t.app.paste("y\n");
+    assert_eq!((t.transfer().target.text(), t.transfer().repeat.text()), ("x", "y"));
+}
+
+#[test]
+fn the_box_and_the_encryption_can_be_clicked() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    let click = |t: &mut Test, letter: char| {
+        t.screen(100, 30);
+        let key = KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL);
+        let area = t.app.buttons.iter().find(|(_, k)| *k == key).unwrap().0;
+        t.app.mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: area.x,
+            row: area.y,
+            modifiers: KeyModifiers::NONE,
+        });
+    };
+    click(&mut t, 't');
+    assert!(t.transfer().zip);
+    t.passwords("x", "x");
+    click(&mut t, 'e');
+    assert_eq!(t.transfer().encryption, Encryption::Legacy);
+}
+
+#[test]
+fn everything_fits_on_small_screens() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.ctrl('t');
+    t.passwords("secret", "other");
+    t.press(KeyCode::Enter);
+    for (w, h) in [(80, 24), (40, 12)] {
+        let screen = t.screen(w, h);
+        for text in ["[x] Create", "Password", "Repeat", "AES-256", "different", "Enter OK"] {
+            assert!(screen.contains(text), "{text}\n{screen}");
+        }
+        assert!(!screen.contains("secret"));
+    }
 }

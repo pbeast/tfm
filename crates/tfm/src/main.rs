@@ -9,6 +9,7 @@ mod images;
 mod input;
 mod paint;
 mod places;
+mod transfer;
 
 use app::{App, Effect};
 use ratatui::DefaultTerminal;

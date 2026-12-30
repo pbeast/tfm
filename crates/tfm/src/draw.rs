@@ -8,6 +8,7 @@ use crate::images::Images;
 use crate::input::TextInput;
 use crate::paint::{self, Part};
 use crate::places::Places;
+use crate::transfer::{TransferDialog, TransferFocus};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
@@ -18,6 +19,7 @@ use std::path::Path;
 use tfm_core::highlight;
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::OpKind;
+use tfm_core::pack::Encryption;
 use tfm_core::panel::{Entry, Kind, SortKey, display};
 use tfm_core::preview::{Content, FolderInfo, MAX_BYTES, Piece, Preview};
 use tfm_core::theme::{TERMINAL, Theme};
@@ -41,6 +43,7 @@ const HELP: &str = "\
  F4   Ctrl+E   Edit in $EDITOR
  F5   Ctrl+C   Copy
  F6   Ctrl+X   Move or rename
+               Both: Ctrl+T creates a ZIP file, Ctrl+E changes its encryption
  F7   Ctrl+K   Make folder
  F8   Ctrl+D   Move to Trash
  F9   Ctrl+L   Sort menu; there T opens the settings
@@ -109,6 +112,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match &app.dialog {
         None => {}
         Some(Dialog::Input(d)) => app.buttons = draw_input(f, d, cursor(app)),
+        Some(Dialog::Transfer(d)) => app.buttons = draw_transfer(f, d, cursor(app)),
         Some(Dialog::Choice(c)) => app.buttons = draw_choice(f, c),
         Some(Dialog::Settings(s)) => app.buttons = draw_settings(f, s, app.theme.as_ref()),
         Some(Dialog::Places(p)) => app.buttons = draw_places(f, p),
@@ -620,7 +624,7 @@ fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Span::from(prompt).style(DIM), left);
     let cursor = match &app.dialog {
         // The dialog's field has the cursor.
-        Some(Dialog::Input(_)) => Cursor::Hidden,
+        Some(Dialog::Input(_) | Dialog::Transfer(_)) => Cursor::Hidden,
         _ => cursor(app),
     };
     draw_text_input(f, &app.command, right, Style::new(), cursor);
@@ -712,6 +716,82 @@ fn draw_input(f: &mut Frame, d: &InputDialog, cursor: Cursor) -> Vec<(Rect, KeyE
         f.render_widget(line, place);
         buttons.push((place, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
     }
+    buttons
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_transfer(f: &mut Frame, d: &TransferDialog, cursor: Cursor) -> Vec<(Rect, KeyEvent)> {
+    let mut height = 5;
+    if d.zip {
+        height += 2;
+    }
+    if d.encrypts() {
+        height += 3;
+    }
+    let inner = frame(f, d.title(), ACCENT, dialog_width(f), height);
+    let mut lines = inner.rows();
+    let mut line = || lines.next().unwrap_or_default();
+    let place = line();
+    f.render_widget(Line::from(shorten(&d.label, place.width as usize)), place);
+    let field = |f: &mut Frame, label: &str, input: &TextInput, focus, line: Rect| {
+        let width = label.width() as u16;
+        f.render_widget(label, line);
+        let focused = d.focus == focus;
+        let style = if focused && input.is_fresh() { CURSOR } else { Style::new().underlined() };
+        let cursor = if focused { cursor } else { Cursor::Hidden };
+        draw_text_input(f, input, part(line, width, line.width), style, cursor);
+    };
+    field(f, "", &d.target, TransferFocus::Target, line());
+
+    let mut buttons = Vec::new();
+    // A choice, and the key that changes it from anywhere in the dialog.
+    let mut option = |f: &mut Frame, label: &str, value: String, focus, letter: char, line| {
+        let style = if d.focus == focus { CURSOR } else { Style::new() };
+        let hint = format!("  Ctrl+{}", letter.to_ascii_uppercase());
+        let text = Line::from(vec![
+            Span::from(label.to_string()),
+            Span::from(value).style(style),
+            Span::from(hint).style(DIM),
+        ]);
+        let place = part(line, 0, text.width() as u16);
+        f.render_widget(text, place);
+        buttons.push((place, KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)));
+    };
+    let mark = if d.zip { 'x' } else { ' ' };
+    option(f, "", format!("[{mark}] Create a ZIP file"), TransferFocus::Zip, 't', line());
+    if d.zip {
+        field(f, "Password (optional): ", &d.password.masked(), TransferFocus::Password, line());
+        field(f, "Repeat password:     ", &d.repeat.masked(), TransferFocus::Repeat, line());
+    }
+    if d.encrypts() {
+        let (name, notes) = match d.encryption {
+            Encryption::Aes256 => (
+                "AES-256",
+                [
+                    "Some apps can't open it, such as macOS's unzip.",
+                    "File names and links stay visible without the password.",
+                ],
+            ),
+            Encryption::Legacy => (
+                "Legacy",
+                [
+                    "Opens in almost any app, but is easy to crack.",
+                    "File names stay visible without the password.",
+                ],
+            ),
+        };
+        option(f, "Encryption: ", format!("< {name} >"), TransferFocus::Encryption, 'e', line());
+        for note in notes {
+            f.render_widget(Span::from(note).style(DIM), line());
+        }
+    }
+    let gap = line();
+    if let Some(problem) = &d.problem {
+        f.render_widget(Span::from(problem.as_str()).fg(Color::Red).bold(), gap);
+    }
+    let keys =
+        [("Enter OK", KeyCode::Enter), ("Tab next", KeyCode::Tab), ("Esc cancel", KeyCode::Esc)];
+    buttons.extend(draw_hints(f, &keys, line()));
     buttons
 }
 

@@ -9,6 +9,7 @@ pub mod highlight;
 pub mod markdown;
 pub mod mask;
 pub mod ops;
+pub mod pack;
 pub mod panel;
 pub mod platform;
 pub mod preview;
