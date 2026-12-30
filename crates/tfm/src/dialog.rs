@@ -150,7 +150,6 @@ pub enum Reply {
     Answer(JobId, Answer),
     AskName(JobId),
     Sort(SortKey),
-    Settings,
     Quit,
 }
 

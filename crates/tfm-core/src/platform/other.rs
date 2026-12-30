@@ -7,6 +7,8 @@ use std::fs::{self, Metadata};
 use std::io;
 use std::path::Path;
 use std::process::Command;
+#[cfg(windows)]
+use {super::windowed, std::process::Stdio};
 
 pub struct Other;
 
@@ -150,6 +152,37 @@ impl Platform for Other {
     }
 
     #[cfg(windows)]
+    fn is_windowed(&self, program: &Path) -> bool {
+        windowed::is_windowed(program)
+    }
+
+    #[cfg(windows)]
+    fn starts_windowed(&self, command: &str, folder: &Path) -> bool {
+        let mut folders = vec![folder.to_path_buf()];
+        if let Some(path) = std::env::var_os("PATH") {
+            folders.extend(std::env::split_paths(&path));
+        }
+        let extensions = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        windowed::program_of(command, &folders, &extensions)
+            .is_some_and(|p| windowed::is_windowed(&p))
+    }
+
+    #[cfg(windows)]
+    fn start(&self, command: &mut Command) -> io::Result<()> {
+        use std::os::windows::process::CommandExt;
+        // For the `cmd` of a command line, which waits in the background: away from tfm's console,
+        // where Ctrl+C would reach it.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        command.creation_flags(CREATE_NO_WINDOW).spawn().map(drop)
+    }
+
+    #[cfg(windows)]
+    fn show_properties(&self, path: &Path) -> io::Result<()> {
+        properties::show(path)
+    }
+
+    #[cfg(windows)]
     fn shift_held(&self) -> bool {
         #[link(name = "user32")]
         unsafe extern "system" {
@@ -168,6 +201,52 @@ impl Platform for Other {
             format!("\"{name}\"")
         } else {
             name.into()
+        }
+    }
+}
+
+#[cfg(windows)]
+mod properties {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use std::sync::mpsc;
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows_sys::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+    };
+
+    /// The window belongs to tfm's process, so it closes when tfm quits.
+    pub fn show(path: &Path) -> io::Result<()> {
+        // Explorer's own message for a missing file would be a window behind the terminal.
+        path.symlink_metadata()?;
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let (send, receive) = mpsc::channel();
+        // The shell needs a thread that handles window messages for as long as the window is open,
+        // and doesn't say when it closes. So the thread stays until tfm quits; it uses no time.
+        std::thread::Builder::new().name("properties".into()).spawn(move || {
+            // SAFETY: the name ends with a zero and outlives the call, the other pointers may be
+            // null, and the message is only read after GetMessageW has filled it in.
+            unsafe {
+                CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+                let shown =
+                    SHObjectProperties(null_mut(), SHOP_FILEPATH as u32, name.as_ptr(), null());
+                let _ = send.send(shown != 0);
+                if shown == 0 {
+                    return;
+                }
+                let mut message: MSG = std::mem::zeroed();
+                while GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        })?;
+        match receive.recv() {
+            Ok(true) => Ok(()),
+            _ => Err(io::Error::other("Windows can't show the properties of this item.")),
         }
     }
 }

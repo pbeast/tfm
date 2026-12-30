@@ -2389,6 +2389,7 @@ dependencies = [
  "two-face",
  "unicode-normalization",
  "unicode-width",
+ "windows-sys 0.61.2",
  "x509-parser",
  "zip",
 ]
