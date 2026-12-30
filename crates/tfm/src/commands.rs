@@ -88,6 +88,8 @@ const fn command(
     UserCommand { name, action, main_key, second_key }
 }
 
+pub const MOVE_TO_TRASH: &str = if cfg!(windows) { "Move to Recycle Bin" } else { "Move to Trash" };
+
 /// In the order of the palette.
 pub static COMMANDS: &[UserCommand] = &[
     command("Command palette", Action::Palette, f(1), ctrl('p')),
@@ -97,7 +99,7 @@ pub static COMMANDS: &[UserCommand] = &[
     command("Copy", Action::Copy, f(5), ctrl('c')),
     command("Move/Rename", Action::Move, f(6), ctrl('x')),
     command("Make folder", Action::MakeDir, f(7), ctrl('k')),
-    command("Move to Trash", Action::Trash, f(8), ctrl('d')),
+    command(MOVE_TO_TRASH, Action::Trash, f(8), ctrl('d')),
     command("Sort menu", Action::SortMenu, f(9), ctrl('l')),
     command("Quit", Action::Quit, f(10), None),
     command("Rename in place", Action::Rename, shift_f(6), ctrl('r')),

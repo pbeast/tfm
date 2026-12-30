@@ -2,7 +2,7 @@
 //! `paint` replaces them at the end.
 
 use crate::app::{App, PanelView, PreviewView, RunningJob};
-use crate::commands::key_name;
+use crate::commands::{MOVE_TO_TRASH, key_name};
 use crate::dialog::{Choice, Dialog, InputDialog, Purpose, SecretDialog, Settings, SettingsFocus};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::images::Images;
@@ -217,7 +217,7 @@ fn draw_main(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
         (5, "Copy"),
         (6, "Move"),
         (7, "Folder"),
-        (8, "Trash"),
+        (8, if cfg!(windows) { "Recycle" } else { "Trash" }),
         (9, "Sort"),
         (10, "Quit"),
     ];
@@ -312,6 +312,7 @@ fn title(kind: OpKind) -> &'static str {
     match kind {
         OpKind::Copy => "Copying",
         OpKind::Move => "Moving",
+        OpKind::Trash if cfg!(windows) => "Moving to Recycle Bin",
         OpKind::Trash => "Moving to Trash",
         OpKind::Delete => "Deleting",
         OpKind::MakeDir => "Making a folder",
@@ -1218,13 +1219,17 @@ fn draw_palette(f: &mut Frame, p: &mut Palette, cursor: Cursor) -> Vec<(Rect, Ke
     places
 }
 
+fn help() -> String {
+    HELP.replace("Move to Trash", MOVE_TO_TRASH)
+}
+
 fn draw_help(f: &mut Frame, scroll: u16) {
     let lines = HELP.lines().count() as u16;
     let cut_off = lines + 2 > f.area().height;
     let title = if cut_off { "Help · ↑↓ scroll" } else { "Help" };
     let inner = frame(f, title, ACCENT, HELP_WIDTH + 4, lines);
     let scroll = scroll.min(lines.saturating_sub(inner.height));
-    f.render_widget(Paragraph::new(HELP).scroll((scroll, 0)), inner);
+    f.render_widget(Paragraph::new(help()).scroll((scroll, 0)), inner);
 }
 
 /// Returns where the dialog can be clicked.
@@ -1417,7 +1422,7 @@ mod tests {
 
     #[test]
     fn the_help_fits_its_dialog() {
-        for line in HELP.lines() {
+        for line in help().lines() {
             assert!(line.width() <= HELP_WIDTH.into(), "{line}");
         }
     }

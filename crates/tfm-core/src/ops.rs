@@ -9,7 +9,7 @@ mod packing;
 use crate::files::{FileKind, Files, Meta};
 use crate::pack::Protection;
 use crate::panel::Kind;
-use crate::platform::Platform;
+use crate::platform::{Platform, TRASH};
 use crate::sftp::{address, disconnected_server, set_aside};
 use std::ffi::OsString;
 use std::fmt;
@@ -352,10 +352,10 @@ impl Worker {
                     self.enter(path)?;
                     self.attempt(path, |w| {
                         if address::is_remote(path) {
-                            return Err(io::Error::other("A server has no Trash."));
+                            return Err(io::Error::other(format!("A server has no {TRASH}.")));
                         }
                         if w.files.is_inside(path) {
-                            return Err(io::Error::other("A ZIP file has no Trash."));
+                            return Err(io::Error::other(format!("A ZIP file has no {TRASH}.")));
                         }
                         w.platform.trash(path)
                     })?;

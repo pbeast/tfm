@@ -31,7 +31,7 @@ use tfm_core::ops::{
     self, Answer, Choices, Destination, Job, OpKind, Question, Request, Secret, Summary,
 };
 use tfm_core::panel::{Kind, Panel, SortKey, display};
-use tfm_core::platform::Platform;
+use tfm_core::platform::{Platform, TRASH};
 use tfm_core::preview::{Content, Preview};
 use tfm_core::render::{self, Page, Rendering};
 use tfm_core::sftp::address;
@@ -454,7 +454,7 @@ impl App {
         let what = match r.job.kind {
             OpKind::Copy => "Copy",
             OpKind::Move => "Move",
-            OpKind::Trash => "Move to Trash",
+            OpKind::Trash => commands::MOVE_TO_TRASH,
             OpKind::Delete => "Delete",
             OpKind::MakeDir => "Make folder",
         };
@@ -1337,7 +1337,7 @@ impl App {
         let kind = if inside || remote { OpKind::Delete } else { kind };
         const SHOWN: usize = 6;
         let mut lines = vec![if kind == OpKind::Trash {
-            format!("Move {} to the Trash?", describe(&sources))
+            format!("Move {} to the {TRASH}?", describe(&sources))
         } else {
             format!("Permanently delete {}? This can't be undone.", describe(&sources))
         }];
@@ -1350,16 +1350,16 @@ impl App {
             }
         }
         if inside {
-            lines.extend([String::new(), "A ZIP file has no Trash.".into()]);
+            lines.extend([String::new(), format!("A ZIP file has no {TRASH}.")]);
         }
         if remote {
             lines.extend([String::new(), "Files on a server are deleted permanently.".into()]);
         }
         let permanent = kind == OpKind::Delete;
-        let label = if permanent { "Delete permanently" } else { "Move to Trash" };
+        let label = if permanent { "Delete permanently" } else { commands::MOVE_TO_TRASH };
         let hotkey = if permanent { 'd' } else { 't' };
         self.dialog = Some(Dialog::Choice(Choice {
-            title: if permanent { "Delete permanently" } else { "Trash" }.into(),
+            title: if permanent { "Delete permanently" } else { TRASH }.into(),
             lines,
             buttons: vec![
                 button(label, hotkey, Reply::Start(kind, sources)),
