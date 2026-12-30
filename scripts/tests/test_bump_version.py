@@ -69,6 +69,18 @@ class BumpVersion(unittest.TestCase):
             with self.subTest(labels=labels, current=current, files=files):
                 self.assertEqual(bump_version.status(labels, "0.1.0", current, files)["state"], state)
 
+    def test_documentation_only(self):
+        cases = [
+            (["README.md", "LICENSE", "docs/windows-sftp.md"], True),
+            (["README.md", "crates/tfm/src/draw.rs"], False),
+            (["docs/x.md", ".github/workflows/ci.yml"], False),
+            (["crates/docs/README.md"], False),
+            ([], False),
+        ]
+        for files, expected in cases:
+            with self.subTest(files=files):
+                self.assertEqual(bump_version.documentation_only(files), expected)
+
     def test_the_status_description_fits_github(self):
         status = bump_version.status(["patch"], "100.100.100", "100.100.100", ["src/x.rs"])
         self.assertLessEqual(len(status["description"]), 140)

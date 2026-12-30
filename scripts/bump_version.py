@@ -5,9 +5,11 @@
     bump_version.py set VERSION                       write VERSION to Cargo.toml and Cargo.lock
     bump_version.py status LABELS BASE CURRENT        print the commit status (JSON) of a pull request at version
                                                       CURRENT that changes the files listed on standard input
+    bump_version.py code                              print true if the files listed on standard input are more than
+                                                      documentation, otherwise false
 
-LABELS is a JSON list of label names or a comma-separated list. Used by .github/workflows/version-bump.yml and
-version.yml.
+LABELS is a JSON list of label names or a comma-separated list. Used by .github/workflows/version-bump.yml,
+version.yml and ci.yml.
 """
 
 import json
@@ -18,7 +20,7 @@ from pathlib import Path
 
 KINDS = ("major", "minor", "patch")
 MANIFEST = Path(__file__).resolve().parent.parent / "Cargo.toml"
-# Pull requests that change only these need no version bump, like those in docs/.
+# Pull requests that change only these need no version bump and no tests, like those in docs/.
 UNVERSIONED = ("README.md", "LICENSE")
 # Only in [workspace.package]: dependencies can have such lines too.
 _VERSION_LINE = re.compile(r'(^\[workspace\.package\]\n(?:[^\[\n].*\n|\n)*?version = )"(\d+\.\d+\.\d+)"$', re.MULTILINE)
@@ -79,9 +81,14 @@ def check(labels: list[str], base: str, current: str) -> str | None:
     return None
 
 
+def documentation_only(files: list[str]) -> bool:
+    """False without files: then something went wrong, and skipping the tests would hide it."""
+    return bool(files) and all(name in UNVERSIONED or name.startswith("docs/") for name in files)
+
+
 def status(labels: list[str], base: str, current: str, files: list[str]) -> dict[str, str]:
     """The commit status `version`; GitHub accepts descriptions of up to 140 characters."""
-    if files and all(name in UNVERSIONED or name.startswith("docs/") for name in files):
+    if documentation_only(files):
         return {"state": "success", "description": "Documentation only: no version bump needed."}
     problem = check(labels, base, current)
     if problem:
@@ -110,6 +117,9 @@ def main(argv: list[str]) -> int:
         return 0
     if command == "status" and len(args) == 3:
         print(json.dumps(status(parse_labels(args[0]), args[1], args[2], sys.stdin.read().splitlines())))
+        return 0
+    if command == "code" and not args:
+        print("false" if documentation_only(sys.stdin.read().splitlines()) else "true")
         return 0
     print(__doc__, file=sys.stderr)
     return 2

@@ -1,6 +1,6 @@
 # SFTP on Windows
 
-tfm opens SFTP servers through `ssh`, the OpenSSH client. Windows 10 and 11 can install it, and many PCs already have it.
+TFM opens SFTP servers through `ssh`, the OpenSSH client. Windows 10 and 11 can install it, and many PCs already have it.
 Run the commands on this page in PowerShell.
 
 ## Check what you have
@@ -9,8 +9,8 @@ Run the commands on this page in PowerShell.
 ssh -V
 ```
 
-- **8.4 or newer**, such as `OpenSSH_for_Windows_9.5p2`: you are ready. That one is tested with tfm.
-- **Older than 8.4:** tfm can't ask you for passwords. [Update it](#update-it).
+- **8.4 or newer**, such as `OpenSSH_for_Windows_9.5p2`: you are ready. That one is tested with TFM.
+- **Older than 8.4:** TFM can't ask you for passwords. [Update it](#update-it).
 - **"ssh is not recognized":** [install it](#install-it).
 
 ## Install it
@@ -40,7 +40,7 @@ from [Microsoft's OpenSSH releases](https://github.com/PowerShell/Win32-OpenSSH/
 
 ## Your servers
 
-In tfm, press F2 and then `0` for the list of servers, and `+` to add one. Servers in ssh's own configuration are in the
+In TFM, press F2 and then `0` for the list of servers, and `+` to add one. Servers in ssh's own configuration are in the
 list too. That is the file `%USERPROFILE%\.ssh\config`, without an extension:
 
 ```
@@ -61,7 +61,7 @@ ssh-keygen -t ed25519
 Add the content of `%USERPROFILE%\.ssh\id_ed25519.pub` to the file `~/.ssh/authorized_keys` on the server. Never share the
 file without `.pub`.
 
-tfm asks for the passphrase, and can save it in Windows Credential Manager. Or let an agent keep the key:
+TFM asks for the passphrase, and can save it in Windows Credential Manager. Or let an agent keep the key:
 
 - **The agent of Windows** is off at first. Turn it on in PowerShell as an administrator, then add the key:
 
@@ -76,7 +76,7 @@ tfm asks for the passphrase, and can save it in Windows Credential Manager. Or l
 
 ## When it doesn't work
 
-First try `ssh name` in a terminal. If that fails too, the problem is in ssh or on the server, not in tfm.
+First try `ssh name` in a terminal. If that fails too, the problem is in ssh or on the server, not in TFM.
 
 | Message | What to do |
 |---------|------------|
@@ -84,7 +84,7 @@ First try `ssh name` in a terminal. If that fails too, the problem is in ssh or 
 | Permission denied, without a question | Check that `ssh -V` shows 8.4 or newer. If it does, the server doesn't accept your key or user name. |
 | Bad owner or permissions | Others may change the file `config`. Use the command below. |
 | Unprotected private key file | Others may read the key. Use the command below with the name of the key. |
-| The server's key has changed | Ask whoever runs the server. Only if the change is expected, run the command that tfm shows. |
+| The server's key has changed | Ask whoever runs the server. Only if the change is expected, run the command that TFM shows. |
 | Could not resolve hostname | Check the name for typing errors, and whether you need a VPN. |
 | Connection timed out, connection refused | Check the port, and that the server is on and accepts SSH. |
 
