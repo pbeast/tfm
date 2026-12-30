@@ -497,6 +497,14 @@ impl Files {
         Ok(Arc::new(DiskStore(self.platform.clone())))
     }
 
+    /// Fails if the place of `path` can't have a file or folder with its name.
+    pub fn check_name(&self, path: &Path) -> io::Result<()> {
+        match path.file_name() {
+            Some(name) if !address::is_remote(path) => store::check_name(name),
+            _ => Ok(()),
+        }
+    }
+
     pub fn create_dirs(&self, dir: &Path) -> io::Result<()> {
         self.store(dir)?.create_dirs(dir)
     }

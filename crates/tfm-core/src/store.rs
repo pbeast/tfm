@@ -3,11 +3,12 @@
 
 use crate::files::Meta;
 use crate::platform::{CopyProgress, Platform};
+use std::ffi::OsStr;
 #[cfg(unix)]
 use std::fs::File;
 use std::fs::{self, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 /// A place that files can be put into. Every method may be slow and may fail.
@@ -89,6 +90,13 @@ fn set_mode(path: &Path, meta: &Meta) -> io::Result<()> {
 
 impl Store for DiskStore {
     fn create_dirs(&self, dir: &Path) -> io::Result<()> {
+        if !dir.is_dir() {
+            for part in dir.components() {
+                if let Component::Normal(name) = part {
+                    check_name(name)?;
+                }
+            }
+        }
         fs::create_dir_all(dir)
     }
 
@@ -116,6 +124,7 @@ impl Store for DiskStore {
     }
 
     fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
+        dst.file_name().map_or(Ok(()), check_name)?;
         self.0.rename(src, dst, replace)
     }
 
@@ -167,6 +176,32 @@ impl Store for DiskStore {
         }
         set_mode(dir, meta)
     }
+}
+
+/// Whether Windows can't have a file with this name, or would take it for something else.
+fn windows_refuses(name: &str) -> bool {
+    let device = |name: &str| {
+        let name = name.to_uppercase();
+        let port = name.strip_prefix("COM").or_else(|| name.strip_prefix("LPT"));
+        matches!(&*name, "CON" | "PRN" | "AUX" | "NUL")
+            || port.is_some_and(|n| {
+                let mut n = n.chars();
+                matches!(n.next(), Some('1'..='9' | '¹' | '²' | '³')) && n.next().is_none()
+            })
+    };
+    // After ":" is the name of a hidden stream. Dots and spaces at the end are dropped.
+    name.contains(|c: char| c < ' ' || ":*?\"<>|".contains(c))
+        || name.ends_with(['.', ' '])
+        || device(name)
+}
+
+/// Fails if this computer can't have a file or folder with this name.
+pub(crate) fn check_name(name: &OsStr) -> io::Result<()> {
+    if cfg!(windows) && windows_refuses(&name.to_string_lossy()) {
+        let text = "Windows can't store a file or folder with this name.";
+        return Err(io::Error::new(io::ErrorKind::InvalidFilename, text));
+    }
+    Ok(())
 }
 
 /// Whether `path` is inside the folder `folder`. `path` itself needn't exist.
@@ -231,5 +266,51 @@ mod tests {
         let content = vec![0; 1_000_000];
         let path = dir.path().join("a");
         assert!(store.write_new(&path, &meta(0), &mut &content[..], &mut |_| false).is_err());
+    }
+
+    #[test]
+    fn names_that_windows_cannot_store_are_refused() {
+        let bad = [
+            "a:b",
+            "a*",
+            "a?",
+            "\"a",
+            "<a",
+            "a>",
+            "a|b",
+            "a\u{7}",
+            "a.",
+            "a ",
+            "...",
+            "CON",
+            "nul",
+            "Aux",
+            "PRN",
+            "COM1",
+            "lpt9",
+            "COM\u{b9}",
+        ];
+        for name in bad {
+            assert!(windows_refuses(name), "{name:?}");
+        }
+        for name in
+            ["a", ".a", "a.b", "a b", " a", "CONSOLE", "COM0", "COM10", "null", "é", "nul.txt"]
+        {
+            assert!(!windows_refuses(name), "{name:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_name_leaves_no_hidden_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, stream) = (dir.path().join("a"), dir.path().join("b:c"));
+        fs::write(&a, "x").unwrap();
+        let store = DiskStore(native());
+        assert!(store.rename(&a, &stream, false).is_err());
+        assert!(store.create_dirs(&dir.path().join("d.").join("e")).is_err());
+        assert!(store.create_dirs(&dir.path().join("d").join("e")).is_ok());
+        assert_eq!(fs::read(&a).unwrap(), b"x");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

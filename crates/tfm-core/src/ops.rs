@@ -610,6 +610,11 @@ impl Worker {
         }
         let mut replace = false;
         loop {
+            // First, because Windows would find another file or folder under such a name.
+            if let Err(e) = self.files.check_name(&dst) {
+                while self.failed(src, e.to_string())? {}
+                return Ok(false);
+            }
             if !replace && let Ok(existing) = self.files.metadata(&dst, false) {
                 if self.files.same_file(src, &dst) {
                     // Changing only the case of a name finds the source itself on macOS and Windows.
