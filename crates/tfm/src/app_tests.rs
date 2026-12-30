@@ -8,6 +8,8 @@ use tfm_core::pack::Encryption;
 #[cfg(unix)]
 #[path = "remote_tests.rs"]
 mod remote;
+#[path = "updates_tests.rs"]
+mod updates;
 
 struct Test {
     dir: tempfile::TempDir,
@@ -129,6 +131,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Progress(_) => "progress".into(),
                 Dialog::Opening => "opening".into(),
                 Dialog::Connecting => "connecting".into(),
+                Dialog::CheckingUpdates => "checking".into(),
                 Dialog::Secret(d) => d.title.clone(),
                 Dialog::Palette(_) => "palette".into(),
                 Dialog::Settings(_) => "settings".into(),
@@ -1251,6 +1254,37 @@ fn settings_show_a_theme_at_once_and_save_it() {
     t.press(KeyCode::Enter);
     other.app.configure(Some(config));
     assert!(t.app.theme.is_none());
+}
+
+#[test]
+fn the_check_for_updates_can_be_turned_off() {
+    let mut t = Test::new();
+    t.app.configure(Some(t.path("config.toml")));
+    assert!(t.app.check_for_updates);
+    let open = |t: &mut Test| t.app.key(KeyEvent::new(KeyCode::F(9), KeyModifiers::SHIFT));
+    open(&mut t);
+    assert!(t.screen(80, 24).contains("[x] Check for new versions"));
+    t.press(KeyCode::Down);
+    t.press(KeyCode::Char(' '));
+    assert!(t.screen(80, 24).contains("[ ] Check for new versions"));
+    t.press(KeyCode::Esc);
+    assert!(t.app.check_for_updates, "cancelled");
+    open(&mut t);
+    t.click_text("Check for new versions");
+    t.press(KeyCode::Enter);
+    assert!(!t.app.check_for_updates);
+    let saved = fs::read_to_string(t.path("config.toml")).unwrap();
+    assert!(saved.contains("check_for_updates = false"), "{saved}");
+}
+
+#[test]
+fn the_default_check_for_updates_is_not_written() {
+    let mut t = Test::new();
+    t.app.configure(Some(t.path("config.toml")));
+    t.app.key(KeyEvent::new(KeyCode::F(9), KeyModifiers::SHIFT));
+    t.press(KeyCode::Enter);
+    let saved = fs::read_to_string(t.path("config.toml")).unwrap();
+    assert!(!saved.contains("check_for_updates"), "{saved}");
 }
 
 #[test]

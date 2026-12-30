@@ -12,6 +12,7 @@ use tfm_core::mask::MaskMode;
 use tfm_core::ops::{Answer, OpKind};
 use tfm_core::panel::SortKey;
 use tfm_core::theme::Theme;
+use tfm_core::update::Version;
 
 pub type JobId = u64;
 
@@ -24,6 +25,8 @@ pub enum Dialog {
     Opening,
     /// The user is waiting for a server.
     Connecting,
+    /// GitHub is being asked for the latest version.
+    CheckingUpdates,
     Secret(SecretDialog),
     Help {
         scroll: u16,
@@ -39,11 +42,14 @@ pub struct Settings {
     pub focus: SettingsFocus,
     /// The theme to go back to when cancelled, because choosing one shows it at once.
     pub before: Option<Theme>,
+    /// Whether to look for new versions, once saved.
+    pub check_for_updates: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsFocus {
     Theme,
+    Updates,
     Save,
     Cancel,
 }
@@ -60,7 +66,7 @@ pub enum SettingsAction {
 
 impl Settings {
     pub fn key(&mut self, key: KeyEvent) -> Option<SettingsAction> {
-        use SettingsFocus::{Cancel, Save, Theme};
+        use SettingsFocus::{Cancel, Save, Theme, Updates};
         // A shortcut such as Ctrl+C must not press a button.
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return None;
@@ -68,7 +74,8 @@ impl Settings {
         match key.code {
             KeyCode::Tab => {
                 self.focus = match self.focus {
-                    Theme => Save,
+                    Theme => Updates,
+                    Updates => Save,
                     Save => Cancel,
                     Cancel => Theme,
                 }
@@ -76,15 +83,35 @@ impl Settings {
             KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Theme => Cancel,
-                    Save => Theme,
+                    Updates => Theme,
+                    Save => Updates,
                     Cancel => Save,
                 }
             }
-            KeyCode::Up | KeyCode::Down => {
-                self.focus = if self.focus == Theme { Save } else { Theme };
+            KeyCode::Up => {
+                self.focus = match self.focus {
+                    Theme => Save,
+                    Updates => Theme,
+                    Save | Cancel => Updates,
+                }
+            }
+            KeyCode::Down => {
+                self.focus = match self.focus {
+                    Theme => Updates,
+                    Updates => Save,
+                    Save | Cancel => Theme,
+                }
             }
             KeyCode::Left | KeyCode::Right if self.focus == Theme => {
                 return Some(SettingsAction::Theme { back: key.code == KeyCode::Left });
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.focus == Updates => {
+                self.check_for_updates = !self.check_for_updates;
+            }
+            // Also what clicking the line sends.
+            KeyCode::Char('n' | 'N') => {
+                self.focus = Updates;
+                self.check_for_updates = !self.check_for_updates;
             }
             KeyCode::Left | KeyCode::Right => {
                 self.focus = if self.focus == Save { Cancel } else { Save };
@@ -179,6 +206,8 @@ pub enum Reply {
         from_places: bool,
         name: String,
     },
+    /// Install this version of tfm.
+    Update(Version),
     Quit,
 }
 
@@ -196,6 +225,11 @@ impl Choice {
             vertical: false,
             danger: true,
         }
+    }
+
+    /// A message that isn't about a problem.
+    pub fn info(title: &str, text: String) -> Choice {
+        Choice { danger: false, ..Choice::message(title, text) }
     }
 
     /// Moves the focus, or returns the chosen button's reply.

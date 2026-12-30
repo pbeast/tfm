@@ -13,6 +13,8 @@ use toml_edit::{
 pub struct Config {
     /// The name of the theme.
     pub theme: Option<String>,
+    /// Whether to ask GitHub regularly for a new version.
+    pub check_for_updates: bool,
     /// In the user's order.
     pub favorites: Vec<Favorite>,
     pub servers: Vec<Server>,
@@ -20,7 +22,12 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { theme: None, favorites: vec![Favorite::new("~".into())], servers: Vec::new() }
+        Config {
+            theme: None,
+            check_for_updates: true,
+            favorites: vec![Favorite::new("~".into())],
+            servers: Vec::new(),
+        }
     }
 }
 
@@ -71,15 +78,17 @@ impl Server {
     }
 }
 
+/// The folder in an environment variable.
+pub(crate) fn folder_from(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
 /// Where the file is, unless the system doesn't say where the user's folder is.
 pub fn default_path() -> Option<PathBuf> {
-    let folder = |name: &str| {
-        std::env::var_os(name).map(PathBuf::from).filter(|p: &PathBuf| p.is_absolute())
-    };
     let base = if cfg!(windows) {
-        folder("APPDATA")
+        folder_from("APPDATA")
     } else {
-        folder("XDG_CONFIG_HOME").or_else(|| Some(folder("HOME")?.join(".config")))
+        folder_from("XDG_CONFIG_HOME").or_else(|| Some(folder_from("HOME")?.join(".config")))
     };
     Some(base?.join("tfm").join("config.toml"))
 }
@@ -88,6 +97,9 @@ pub fn default_path() -> Option<PathBuf> {
 pub fn load(path: &Path) -> Result<Config, String> {
     let file = read(path)?;
     let mut config = Config { theme: theme(&file)?, servers: servers(&file)?, ..Config::default() };
+    if let Some(check) = check_for_updates(&file)? {
+        config.check_for_updates = check;
+    }
     if let Some(favorites) = favorites(&file)? {
         config.favorites = favorites;
     }
@@ -105,13 +117,29 @@ pub fn save_theme(path: &Path, name: &str) -> Result<(), String> {
     let mut file = read(path)?;
     // Something else under this name may be the user's work as well.
     theme(&file)?;
-    let mut value = Value::from(name);
-    if let Some(old) = file.get("theme").and_then(Item::as_value) {
-        // Spaces and a comment around the old value.
+    set(&mut file, "theme", name.into());
+    write(path, &file.to_string()).map_err(|e| e.to_string())
+}
+
+fn check_for_updates(file: &DocumentMut) -> Result<Option<bool>, String> {
+    let Some(item) = file.get("check_for_updates") else { return Ok(None) };
+    item.as_bool().map(Some).ok_or("check_for_updates must be true or false".into())
+}
+
+/// Saves whether to look for new versions, as `save_theme` does the theme.
+pub fn save_check_for_updates(path: &Path, on: bool) -> Result<(), String> {
+    let mut file = read(path)?;
+    check_for_updates(&file)?;
+    set(&mut file, "check_for_updates", on.into());
+    write(path, &file.to_string()).map_err(|e| e.to_string())
+}
+
+/// Sets a value, and keeps the spaces and the comment around the old one.
+fn set(file: &mut DocumentMut, key: &str, mut value: Value) {
+    if let Some(old) = file.get(key).and_then(Item::as_value) {
         *value.decor_mut() = old.decor().clone();
     }
-    file["theme"] = Item::Value(value);
-    write(path, &file.to_string()).map_err(|e| e.to_string())
+    file[key] = Item::Value(value);
 }
 
 /// The favorites, or `None` if the user never changed them.
@@ -446,7 +474,7 @@ fn read(path: &Path) -> Result<DocumentMut, String> {
 }
 
 /// Replaces the file in one step, so that it is never half written.
-fn write(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write(path: &Path, text: &str) -> io::Result<()> {
     // The file may be a link, for example into a folder with all the user's settings.
     let path = match fs::canonicalize(path) {
         Ok(real) => real,
@@ -457,7 +485,8 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
     };
     let folder = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(folder)?;
-    let tmp = folder.join(format!(".config.toml.{}.tmp", std::process::id()));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = folder.join(format!(".{name}.{}.tmp", std::process::id()));
     let written = fs::write(&tmp, text).and_then(|()| {
         if let Ok(old) = path.metadata() {
             fs::set_permissions(&tmp, old.permissions())?;
@@ -496,6 +525,20 @@ mod tests {
         fs::write(&path, "[later]\nx = 1\n").unwrap();
         save_theme(&path, "Nord").unwrap();
         assert_eq!(load(&path).unwrap().theme.as_deref(), Some("Nord"));
+    }
+
+    #[test]
+    fn checks_for_updates_unless_told_not_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(load(&path).unwrap().check_for_updates);
+        fs::write(&path, "check_for_updates = true # mine\n").unwrap();
+        save_check_for_updates(&path, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "check_for_updates = false # mine\n");
+        assert!(!load(&path).unwrap().check_for_updates);
+        fs::write(&path, "check_for_updates = \"no\"\n").unwrap();
+        assert_eq!(load(&path).unwrap_err(), "check_for_updates must be true or false");
+        assert!(save_check_for_updates(&path, false).is_err());
     }
 
     #[test]
