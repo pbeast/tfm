@@ -13,3 +13,21 @@ repository = "https://github.com/pbeast/tfm"
 
 [profile.release]
 lto = "thin"
+
+# Loading the languages and highlighting is so slow without optimization that tests time out on slow computers.
+[profile.dev.package.syntect]
+opt-level = 2
+[profile.dev.package.two-face]
+opt-level = 2
+[profile.dev.package.fancy-regex]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.regex-syntax]
+opt-level = 2
+[profile.dev.package.bincode]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
