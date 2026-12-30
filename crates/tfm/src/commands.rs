@@ -128,8 +128,18 @@ pub static COMMANDS: &[UserCommand] = &[
     command("Show command output", Action::Output, None, ctrl('o')),
     command("Earlier command", Action::EarlierCommand, alt(KeyCode::Up), None),
     command("Later command", Action::LaterCommand, alt(KeyCode::Down), ctrl('n')),
-    command("Insert file name", Action::InsertName, None, ctrl('j')),
-    command("Insert full path", Action::InsertPath, None, ctrl('f')),
+    command(
+        "Insert file name",
+        Action::InsertName,
+        Some((KeyCode::Enter, KeyModifiers::CONTROL)),
+        ctrl('j'),
+    ),
+    command(
+        "Insert full path",
+        Action::InsertPath,
+        Some((KeyCode::Enter, KeyModifiers::CONTROL.union(KeyModifiers::SHIFT))),
+        ctrl('f'),
+    ),
     command(
         "Clear command line",
         Action::ClearCommandLine,
@@ -172,13 +182,13 @@ pub fn key_name((code, modifiers): Key) -> String {
         KeyCode::Insert => "Ins".into(),
         code => format!("{code:?}"),
     };
-    let modifier = match modifiers {
-        KeyModifiers::CONTROL => "Ctrl-",
-        KeyModifiers::ALT => "Alt-",
-        KeyModifiers::SHIFT => "Shift-",
-        _ => "",
-    };
-    format!("{modifier}{code}")
+    let names = [
+        (KeyModifiers::CONTROL, "Ctrl-"),
+        (KeyModifiers::ALT, "Alt-"),
+        (KeyModifiers::SHIFT, "Shift-"),
+    ];
+    let pressed = names.into_iter().filter(|(m, _)| modifiers.contains(*m));
+    pressed.map(|(_, name)| name).chain([code.as_str()]).collect()
 }
 
 #[cfg(test)]
@@ -215,6 +225,8 @@ mod tests {
         assert_eq!(names(Action::Hidden), ["", "Ctrl-H"]);
         assert_eq!(names(Action::Properties), ["Alt-Enter", "Ctrl-I"]);
         assert_eq!(names(Action::Select), ["Ins", "Ctrl-T"]);
+        assert_eq!(names(Action::InsertName), ["Ctrl-Enter", "Ctrl-J"]);
+        assert_eq!(names(Action::InsertPath), ["Ctrl-Shift-Enter", "Ctrl-F"]);
         assert_eq!(names(Action::ClearCommandLine), ["Esc", "Ctrl-Y"]);
     }
 }

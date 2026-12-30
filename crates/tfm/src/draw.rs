@@ -38,6 +38,8 @@ const SOURCE: &str = "source";
 const SIZE_WIDTH: usize = 6;
 const TIME_WIDTH: usize = 12;
 
+/// Of the longest line in the help.
+const HELP_WIDTH: u16 = 72;
 const HELP: &str = "\
  F1   Ctrl+P   Palette: find and run any command
       Ctrl+G   This help
@@ -46,7 +48,7 @@ const HELP: &str = "\
  F4   Ctrl+E   Edit in $EDITOR
  F5   Ctrl+C   Copy
  F6   Ctrl+X   Move or rename
-               Both: Ctrl+T creates a ZIP file, Ctrl+E changes its encryption
+               Both: Ctrl+T makes a ZIP file, Ctrl+E sets its encryption
  F7   Ctrl+K   Make folder
  F8   Ctrl+D   Move to Trash (in a ZIP file: delete permanently)
  F9   Ctrl+L   Sort menu
@@ -64,14 +66,14 @@ Panels
              The command open name.zip uses its application
  Ctrl+PgUp   Parent folder        Ctrl+H   Hidden files on/off
  Ctrl+Q      Preview in the other panel; Tab there and back to scroll it
- Ctrl+]      Source or rendered view of Markdown, in the preview and viewer
+ Ctrl+]      Source or rendered Markdown, in the preview and viewer
  Alt+Enter  Ctrl+I    Properties (on a Mac, Finder's Get Info); in some
                       terminals Ctrl+I is the same as Tab
  Ctrl+S  Alt+letter   Quick find; Ctrl+S next, Ctrl+P previous
 
 Places
  +   Add the panel's folder to the favorites
- F6  Ctrl+X   Rename a favorite      F8  Ctrl+D   Remove it from the list
+ F6  Ctrl+X   Rename a favorite      F8  Ctrl+D   Remove a favorite
  Shift+↑↓     Move it; the first nine have the keys 1 to 9
 
 Selection
@@ -92,8 +94,10 @@ Mouse
 Command line
  Enter    Run               Esc  Ctrl+Y      Clear
  Ctrl+O   Show output       Alt+↑            Earlier command
- Ctrl+J   Insert name       Alt+↓  Ctrl+N    Later command
- Ctrl+F   Insert full path
+ Alt+↓  Ctrl+N    Later command
+ Ctrl+Enter  Ctrl+J          Insert name
+ Ctrl+Shift+Enter  Ctrl+F    Insert full path
+             In some terminals only Ctrl+J and Ctrl+F do this
 
 Background operations
  Ctrl+B   Show progress, answer questions, cancel
@@ -957,7 +961,8 @@ fn draw_places(f: &mut Frame, p: &Places) -> Vec<(Rect, KeyEvent)> {
 
 /// Returns where the dialog can be clicked.
 fn draw_palette(f: &mut Frame, p: &mut Palette, cursor: Cursor) -> Vec<(Rect, KeyEvent)> {
-    const KEY: usize = 11;
+    const MAIN: usize = 16;
+    const SECOND: usize = 11;
     // The size for all commands, so that the dialog doesn't jump while typing.
     let inner = frame(f, "Palette", ACCENT, 64, Palette::all().count() as u16 + 4);
     let [field, _, list, _, hint] = Layout::vertical([
@@ -977,12 +982,12 @@ fn draw_palette(f: &mut Frame, p: &mut Palette, cursor: Cursor) -> Vec<(Rect, Ke
         f.render_widget(Span::from("No command has this name").style(DIM), list);
     }
     let skip = (p.focus() + 1).saturating_sub(p.page);
-    let name_width = (list.width as usize).saturating_sub(2 * KEY + 3);
+    let name_width = (list.width as usize).saturating_sub(MAIN + SECOND + 3);
     let mut places = Vec::new();
     for ((row, c), line) in matches.iter().enumerate().skip(skip).zip(list.rows()) {
         let key = |key: Option<_>| key.map(key_name).unwrap_or_default();
         let (main, second) = (key(c.main_key), key(c.second_key));
-        let text = format!(" {} {main:<KEY$} {second:<KEY$}", fit(c.name, name_width));
+        let text = format!(" {} {main:<MAIN$} {second:<SECOND$}", fit(c.name, name_width));
         let style = if row == p.focus() { CURSOR } else { Style::new() };
         f.render_widget(Span::styled(text, style), line);
         places.push((line, Palette::click_key(row).into()));
@@ -996,7 +1001,7 @@ fn draw_help(f: &mut Frame, scroll: u16) {
     let lines = HELP.lines().count() as u16;
     let cut_off = lines + 2 > f.area().height;
     let title = if cut_off { "Help · ↑↓ scroll" } else { "Help" };
-    let inner = frame(f, title, ACCENT, 76, lines);
+    let inner = frame(f, title, ACCENT, HELP_WIDTH + 4, lines);
     let scroll = scroll.min(lines.saturating_sub(inner.height));
     f.render_widget(Paragraph::new(HELP).scroll((scroll, 0)), inner);
 }
@@ -1133,4 +1138,16 @@ fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
         Part::Keys
     };
     vec![(header, Part::Main), (body, Part::Main), (footer, bottom)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_help_fits_its_dialog() {
+        for line in HELP.lines() {
+            assert!(line.width() <= HELP_WIDTH.into(), "{line}");
+        }
+    }
 }
