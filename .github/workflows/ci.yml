@@ -1,10 +1,8 @@
 name: CI
 
-# Not for `master`: it requires a branch to be up to date with it, so what a pull request tested is exactly what lands
-# there. The version bump is reported by version.yml.
+# Pull requests only: `master` requires a branch to be up to date with it, so what a pull request tested is exactly what
+# lands there. The version bump is reported by version.yml.
 on:
-  push:
-    branches: [development]
   pull_request:
 
 permissions:

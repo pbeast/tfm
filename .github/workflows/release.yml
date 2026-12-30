@@ -3,7 +3,7 @@ name: Release
 # Every pull request merged into master whose version has no release yet becomes a GitHub release vX.Y.Z of the merge commit, with
 # the built programs, and the Homebrew and Scoop recipes are updated to it. Merges that keep the version (documentation
 # only) find the release and do nothing.
-# Pull requests from forks go into development: merged into master directly, they get no secrets and can't release.
+# Pull requests from forks get no secrets, so merging one can't release: bring its commits into a branch here first.
 on:
   pull_request:
     types: [closed]
