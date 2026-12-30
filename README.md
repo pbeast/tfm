@@ -53,4 +53,4 @@ System Settings > Privacy & Security.
 The colours of the themes are those published by their projects, mostly as collected in
 [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) (MIT licence).
 
-See [docs/design.md](docs/design.md) for the design. Windows builds, but isn't supported yet.
+Windows builds, but isn't supported yet.
