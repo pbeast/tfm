@@ -2,11 +2,11 @@
 
 use super::change::Change;
 use super::{
-    Answer, Cancelled, Choices, Conflict, Destination, Question, Step, Worker, contains,
-    lock_progress,
+    Answer, Cancelled, Choices, Conflict, Destination, Question, Step, Worker, lock_progress,
 };
 use crate::files::{FileKind, Meta, is_zip_name};
 use crate::pack::{OnError, Protection, entry_name};
+use crate::sftp::disconnected_server;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -71,7 +71,7 @@ impl Worker {
     pub(super) fn archive_for(&self, destination: &Destination) -> Option<(PathBuf, PathBuf)> {
         match destination {
             Destination::Into(path) => self.files.archive_of(path),
-            Destination::Exact(path) => {
+            Destination::Exact(path) | Destination::Typed(path) => {
                 self.files.archive_of(path).filter(|(_, inner)| !inner.as_os_str().is_empty())
             }
             Destination::Zip { .. } => None,
@@ -136,7 +136,8 @@ impl Worker {
                     let message = self.platform.explain_error(path, &e);
                     let choices = Choices::Retry;
                     let path = path.to_path_buf();
-                    match self.ask(Question::Error { path, message, choices })? {
+                    let disconnected = disconnected_server(&e).map(String::from);
+                    match self.ask(Question::Error { path, message, choices, disconnected })? {
                         Answer::Retry => {}
                         _ => return Err(Cancelled),
                     }
@@ -147,8 +148,12 @@ impl Worker {
 
     /// Says why the archive can't be created or changed.
     pub(super) fn stop(&self, path: &Path, message: String) -> Cancelled {
-        let _ =
-            self.ask(Question::Error { path: path.to_path_buf(), message, choices: Choices::Stop });
+        let _ = self.ask(Question::Error {
+            path: path.to_path_buf(),
+            message,
+            choices: Choices::Stop,
+            disconnected: None,
+        });
         Cancelled
     }
 
@@ -158,7 +163,12 @@ impl Worker {
         Box::new(move |e| {
             let message = platform.explain_error(&path, e);
             let choices = Choices::Retry;
-            let answer = talk.ask(Question::Error { path: path.clone(), message, choices });
+            let answer = talk.ask(Question::Error {
+                path: path.clone(),
+                message,
+                choices,
+                disconnected: None,
+            });
             let retry = matches!(answer, Ok(Answer::Retry));
             if !retry {
                 talk.shared.cancel.store(true, Ordering::Relaxed);
@@ -225,7 +235,7 @@ impl Worker {
             // Something in an archive is read from that archive.
             let inside = self.files.is_inside(src);
             let file = self.files.archive_of(src).filter(|_| inside).map(|(archive, _)| archive);
-            if self.platform.same_file(file.as_deref().unwrap_or(src), path) {
+            if self.files.same_file(file.as_deref().unwrap_or(src), path) {
                 return Some("The new ZIP file would replace something that goes into it.");
             }
             self.folder_refusal(src, path)
@@ -234,11 +244,11 @@ impl Worker {
 
     /// Why an archive can't take a source from the disk.
     fn folder_refusal(&self, src: &Path, archive: &Path) -> Option<&'static str> {
-        if self.platform.same_file(src, archive) {
+        if self.files.same_file(src, archive) {
             return Some("A ZIP file can't go into itself.");
         }
-        let folder = src.symlink_metadata().is_ok_and(|m| m.is_dir());
-        (folder && contains(src, archive))
+        let folder = self.files.metadata(src, false).is_ok_and(|m| m.is_dir());
+        (folder && self.files.contains(src, archive))
             .then_some("The ZIP file can't be inside a folder that goes into it.")
     }
 

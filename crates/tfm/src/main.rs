@@ -11,6 +11,7 @@ mod input;
 mod paint;
 mod palette;
 mod places;
+mod remote;
 mod transfer;
 
 use app::{App, Effect};
@@ -39,6 +40,10 @@ use std::time::{Duration, Instant};
 const USAGE: &str = "Usage: tfm [LEFT FOLDER] [RIGHT FOLDER]";
 
 fn main() -> ExitCode {
+    // ssh starts tfm to ask for a password.
+    if let Some(code) = tfm_core::sftp::askpass::answer_if_asked() {
+        return code;
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
         Some("-h" | "--help") => {

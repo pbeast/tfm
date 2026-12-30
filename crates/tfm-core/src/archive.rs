@@ -622,7 +622,12 @@ impl Source for Archive {
                 modified: node.modified,
             })
         });
-        Ok(Listing { entries: entries.collect(), stamp: self.stamp, marks_executables: true })
+        Ok(Listing {
+            entries: entries.collect(),
+            stamp: self.stamp,
+            marks_executables: true,
+            refused: 0,
+        })
     }
 
     fn names(&self, dir: &Path) -> io::Result<Vec<OsString>> {

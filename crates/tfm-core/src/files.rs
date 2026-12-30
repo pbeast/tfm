@@ -7,6 +7,9 @@
 use crate::archive::{Archive, Unlock};
 use crate::panel::{Entry, Kind};
 use crate::platform::{CopyProgress, Platform};
+use crate::sftp::remote::RemoteFs;
+use crate::sftp::{Remotes, address};
+use crate::store::{self, DiskStore, Store};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
@@ -51,6 +54,8 @@ pub struct Listing {
     pub stamp: Stamp,
     /// Whether the executable permission means anything here.
     pub marks_executables: bool,
+    /// How many names are left out, because they are unsafe or not possible on this system.
+    pub refused: usize,
 }
 
 /// Something that has files. Every method may be slow and may fail.
@@ -141,7 +146,7 @@ impl Source for Disk {
                 kind,
             });
         }
-        Ok(Listing { entries, stamp, marks_executables })
+        Ok(Listing { entries, stamp, marks_executables, refused: 0 })
     }
 
     fn names(&self, dir: &Path) -> io::Result<Vec<OsString>> {
@@ -225,6 +230,7 @@ pub struct Files {
     passwords: Arc<Mutex<HashMap<PathBuf, String>>>,
     /// The archives that operations are changing.
     changing: Arc<Mutex<HashSet<PathBuf>>>,
+    remotes: Remotes,
 }
 
 impl From<Arc<dyn Platform>> for Files {
@@ -236,6 +242,7 @@ impl From<Arc<dyn Platform>> for Files {
             archives: Arc::default(),
             passwords: Arc::default(),
             changing: Arc::default(),
+            remotes: Remotes::default(),
         }
     }
 }
@@ -253,8 +260,24 @@ impl Files {
         &self.platform
     }
 
+    /// The servers that tfm is connected to.
+    pub fn remotes(&self) -> &Remotes {
+        &self.remotes
+    }
+
+    fn remote(&self, path: &Path) -> Option<io::Result<Arc<RemoteFs>>> {
+        let (server, _) = address::split(path)?;
+        let disk = DiskStore(self.platform.clone());
+        let connection = self.remotes.get(&server);
+        Some(connection.map(|connection| Arc::new(RemoteFs { server, connection, disk })))
+    }
+
     /// Splits a path into an archive and the place inside, which is empty for the archive itself.
+    /// On a server, an archive is an ordinary file.
     pub fn archive_of(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        if address::is_remote(path) {
+            return None;
+        }
         let mut archive = PathBuf::new();
         let mut parts = path.components();
         while let Some(part) = parts.next() {
@@ -350,6 +373,9 @@ impl Files {
 
     /// The source of an item, and its path there. An archive itself is a file on the disk.
     fn item(&self, path: &Path) -> io::Result<(Arc<dyn Source>, PathBuf)> {
+        if let Some(remote) = self.remote(path) {
+            return Ok((remote?, path.to_path_buf()));
+        }
         match self.archive_of(path) {
             Some((archive, inner)) if !inner.as_os_str().is_empty() => {
                 Ok((self.archive(&archive)?, inner))
@@ -360,6 +386,9 @@ impl Files {
 
     /// The source of a folder, and its path there. An archive itself is the folder at its top.
     fn folder(&self, path: &Path) -> io::Result<(Arc<dyn Source>, PathBuf)> {
+        if let Some(remote) = self.remote(path) {
+            return Ok((remote?, path.to_path_buf()));
+        }
         match self.archive_of(path) {
             Some((archive, inner)) => Ok((self.archive(&archive)?, inner)),
             None => Ok((self.disk.clone(), path.to_path_buf())),
@@ -383,6 +412,7 @@ impl Files {
         match self.archive_of(dir) {
             // Without opening it, because that may be what failed.
             Some((archive, _)) => Archive::stamp_of(&archive),
+            None if address::is_remote(dir) => Stamp::default(),
             None => self.disk.stamp(dir),
         }
     }
@@ -390,7 +420,7 @@ impl Files {
     pub fn is_stale(&self, dir: &Path, listing: &Listing) -> bool {
         match self.archive_of(dir) {
             Some((archive, _)) => Archive::stamp_of(&archive) != listing.stamp,
-            None => self.disk.is_stale(dir, listing),
+            None => !address::is_remote(dir) && self.disk.is_stale(dir, listing),
         }
     }
 
@@ -416,6 +446,9 @@ impl Files {
         dst: &Path,
         progress: &mut CopyProgress,
     ) -> io::Result<()> {
+        if address::is_remote(dst) {
+            return self.upload(path, root, dst, progress);
+        }
         let (source, inner) = self.item(path)?;
         let root = match self.archive_of(root) {
             Some((_, root)) => root,
@@ -424,8 +457,144 @@ impl Files {
         source.copy_file(&inner, &root, dst, progress)
     }
 
+    /// Copies a file or a link to a server.
+    fn upload(
+        &self,
+        path: &Path,
+        root: &Path,
+        dst: &Path,
+        progress: &mut CopyProgress,
+    ) -> io::Result<()> {
+        let store = self.store(dst)?;
+        let meta = self.metadata(path, false)?;
+        if meta.kind != FileKind::Link {
+            return self.read(path, &mut |from| store.write_new(dst, &meta, from, progress));
+        }
+        if !self.is_inside(path) {
+            return store.write_link(dst, &self.link_target(path)?);
+        }
+        // Copying it to the disk checks whether it leads out of what is being copied.
+        let dir = tempfile::Builder::new().prefix("tfm-").tempdir()?;
+        let link = dir.path().join("link");
+        self.copy_file(path, root, &link, progress)?;
+        store.write_link(dst, &fs::read_link(link)?)
+    }
+
     pub fn copy_dir_metadata(&self, path: &Path, dst: &Path) -> io::Result<()> {
+        if address::is_remote(dst) {
+            return self.store(dst)?.set_dir_metadata(dst, &self.metadata(path, false)?);
+        }
         let (source, path) = self.item(path)?;
         source.copy_dir_metadata(&path, dst)
+    }
+
+    // --- The same as in `Store`, for any path that isn't inside an archive ---
+
+    fn store(&self, path: &Path) -> io::Result<Arc<dyn Store>> {
+        if let Some(remote) = self.remote(path) {
+            return Ok(remote?);
+        }
+        Ok(Arc::new(DiskStore(self.platform.clone())))
+    }
+
+    pub fn create_dirs(&self, dir: &Path) -> io::Result<()> {
+        self.store(dir)?.create_dirs(dir)
+    }
+
+    pub fn create_private_dir(&self, dir: &Path) -> io::Result<()> {
+        self.store(dir)?.create_private_dir(dir)
+    }
+
+    pub fn remove_file(&self, path: &Path) -> io::Result<()> {
+        self.store(path)?.remove_file(path)
+    }
+
+    pub fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        self.store(path)?.remove_dir(path)
+    }
+
+    /// Fails with `CrossesDevices` if the file has to be copied instead.
+    pub fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
+        if !self.same_place(src, dst) {
+            return Err(io::ErrorKind::CrossesDevices.into());
+        }
+        self.store(dst)?.rename(src, dst, replace)
+    }
+
+    pub fn publish(&self, tmp: &Path, dst: &Path, replace: bool) -> io::Result<()> {
+        self.store(dst)?.publish(tmp, dst, replace)
+    }
+
+    pub fn discard(&self, tmp: &Path) -> io::Result<()> {
+        self.store(tmp)?.discard(tmp)
+    }
+
+    /// Whether both are on the disk or on the same server, so that a rename may be enough.
+    pub fn same_place(&self, a: &Path, b: &Path) -> bool {
+        address::split(a).map(|(server, _)| server) == address::split(b).map(|(server, _)| server)
+    }
+
+    /// Whether both paths lead to one account on one server, also under different names. Without a
+    /// connection, or with other names for the address, this isn't known.
+    fn same_account(&self, a: &Path, b: &Path) -> bool {
+        let resolved = |path| Some(self.remote(path)?.ok()?.connection.resolved().clone());
+        let (Some(a), Some(b)) = (resolved(a), resolved(b)) else { return false };
+        a.user == b.user && a.host.eq_ignore_ascii_case(&b.host) && a.port == b.port
+    }
+
+    /// The path without links, as the computer that has it knows it.
+    fn real(&self, path: &Path) -> Option<Vec<u8>> {
+        match self.remote(path) {
+            Some(remote) => {
+                let (_, there) = address::split(path)?;
+                remote.ok()?.connection.client().real_path(&there).ok()
+            }
+            None => Some(path.canonicalize().ok()?.into_os_string().into_encoded_bytes()),
+        }
+    }
+
+    /// Whether two paths are the same file (not following links). For different servers the answer
+    /// is no, because it can't be known: see [`Files::shows`].
+    pub fn same_file(&self, a: &Path, b: &Path) -> bool {
+        if !address::is_remote(a) && !address::is_remote(b) {
+            return self.platform.same_file(a, b);
+        }
+        let folder = |path: &Path| path.parent().and_then(|p| self.real(p));
+        self.same_account(a, b) && a.file_name() == b.file_name() && folder(a) == folder(b)
+    }
+
+    /// Whether a new item is also there in another place, which then is the same place under
+    /// another name: a server can have several, or its files can be on this computer's disk.
+    pub fn shows(&self, folder: &Path, new: &Path) -> bool {
+        let there = folder.join(new.file_name().unwrap_or_default());
+        !self.same_place(folder, new) && self.metadata(&there, false).is_ok()
+    }
+
+    /// Whether `path` is inside the folder `folder`. `path` itself needn't exist.
+    pub fn contains(&self, folder: &Path, path: &Path) -> bool {
+        if !address::is_remote(folder) && !address::is_remote(path) {
+            return store::contains(folder, path);
+        }
+        let Some(parent) = path.parent() else { return false };
+        let (Some(outer), Some(inner)) = (self.real(folder), self.real(parent)) else {
+            return false;
+        };
+        let Some(rest) = inner.strip_prefix(&outer[..]) else { return false };
+        if !(rest.is_empty() || rest.starts_with(b"/") || outer.ends_with(b"/")) {
+            return false;
+        }
+        if self.same_account(folder, path) {
+            return true;
+        }
+        // The same path, but perhaps on another computer. A new folder shows whether it is.
+        let probe = crate::ops::temporary_name(path);
+        if self.create_private_dir(&probe).is_err() {
+            return false;
+        }
+        let mut place = folder.to_path_buf();
+        place.extend(rest.split(|&b| b == b'/').filter_map(address::name));
+        let same = self.shows(&place, &probe);
+        let _ = self.remove_dir(&probe);
+        same
     }
 }

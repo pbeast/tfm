@@ -2,11 +2,12 @@
 //! huge folder never holds up the user.
 
 use crate::certificate;
-use crate::files::{FileKind, Files, Source};
+use crate::files::{FileKind, Files, Meta, Source};
 use crate::highlight::{Highlighter, Style};
 use crate::panel::Kind;
 use crate::platform::Platform;
 use crate::render::{self, Document};
+use crate::sftp::address;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::fs::{self, File, Metadata};
@@ -77,6 +78,8 @@ pub enum Content {
     },
     /// Not text.
     Binary,
+    /// On a server. Only what the server says about it, because reading it could take long.
+    Remote(Meta),
     /// Reading it would download it from the cloud.
     NotDownloaded,
     Error(String),
@@ -184,6 +187,7 @@ impl Worker {
 
     fn read(&self, path: &Path) -> Content {
         let result = match self.files.archive_of(path) {
+            _ if address::is_remote(path) => self.files.metadata(path, false).map(Content::Remote),
             // Whatever only has the name of a ZIP file is previewed like any other file.
             Some((archive, inner)) if inner.as_os_str().is_empty() => self
                 .files

@@ -11,6 +11,7 @@ use crate::images::Images;
 use crate::input::TextInput;
 use crate::palette::{Palette, PaletteAction};
 use crate::places::{Places, PlacesAction};
+use crate::remote::{AfterConnecting, Remote};
 use crate::transfer::{TransferAction, TransferDialog, zip_path};
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -23,7 +24,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tfm_core::config::{self, Config, Favorite};
-use tfm_core::files::{Files, is_zip_name};
+use tfm_core::files::{Files, Listing, is_zip_name};
 use tfm_core::mask::{Mask, MaskMode};
 use tfm_core::ops::{
     self, Answer, Choices, Destination, Job, OpKind, Question, Request, Secret, Summary,
@@ -32,6 +33,7 @@ use tfm_core::panel::{Kind, Panel, SortKey, display};
 use tfm_core::platform::Platform;
 use tfm_core::preview::{Content, Preview};
 use tfm_core::render::{self, Page, Rendering};
+use tfm_core::sftp::address;
 use tfm_core::theme::{self, Theme};
 use tfm_core::viewer::Viewer;
 
@@ -166,7 +168,8 @@ pub struct App {
     /// Whether Shift is held, so that the bottom line shows what the F-keys do with it.
     pub shift: bool,
     /// The configuration file.
-    config: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub remote: Remote,
     pub quick_find: Option<String>,
     /// Places on the screen that act like a key when clicked; kept up to date by drawing.
     pub buttons: Vec<(Rect, KeyEvent)>,
@@ -220,6 +223,7 @@ impl App {
             focused: true,
             shift: false,
             config: None,
+            remote: Remote::default(),
             quick_find: None,
             last_click: None,
             last_press: None,
@@ -250,7 +254,7 @@ impl App {
                 }
             }
             Err(e) => {
-                let path = display(path.as_os_str());
+                let path = address::show(path);
                 self.notice = Some(format!("Settings not used: {e} ({path})"));
             }
         }
@@ -270,13 +274,25 @@ impl App {
 
     pub fn error(&mut self, path: &Path, e: &io::Error) {
         let text = self.platform.explain_error(path, e);
-        self.message("Error", format!("{}\n{text}", display(path.as_os_str())));
+        self.message("Error", format!("{}\n{text}", address::show(path)));
     }
 
     pub fn reload(&mut self) {
         for i in 0..2 {
+            if address::is_remote(self.panels[i].panel.path()) {
+                self.refresh_remote(i);
+            }
+        }
+        self.reload_disk();
+    }
+
+    fn reload_disk(&mut self) {
+        for i in 0..2 {
             let p = &mut self.panels[i].panel;
             let path = p.path().to_path_buf();
+            if address::is_remote(&path) {
+                continue;
+            }
             if let Err(e) = p.reload() {
                 self.notice = Some(self.platform.explain_error(&path, &e));
             }
@@ -290,10 +306,11 @@ impl App {
     pub fn tick(&mut self) {
         self.poll_jobs();
         self.poll_opening();
+        self.poll_remote();
         if self.last_check.elapsed() > self.check_interval {
             let start = Instant::now();
             if self.panels.iter().any(|v| v.panel.is_stale()) {
-                self.reload();
+                self.reload_disk();
             }
             // Huge or slow folders are checked less often, to take at most 5% of the time.
             self.check_interval = MIN_CHECK_INTERVAL.max(start.elapsed() * 20);
@@ -325,7 +342,7 @@ impl App {
         Duration::from_millis(match preview {
             Some(p) if !p.is_done() => 50,
             Some(_) if self.images.is_waiting() => 20,
-            _ if self.opening.is_some() => 50,
+            _ if self.opening.is_some() || self.remote.is_busy() => 50,
             _ if !self.jobs.is_empty() => 100,
             _ => 500,
         })
@@ -411,6 +428,7 @@ impl App {
         self.reload();
         if let (OpKind::MakeDir, [path]) = (r.job.kind, &r.job.sources[..]) {
             self.move_to_new(path);
+            self.remote.created = Some(path.clone()).filter(|p| address::is_remote(p));
         }
         let what = match r.job.kind {
             OpKind::Copy => "Copy",
@@ -456,7 +474,7 @@ impl App {
         self.show_job(id);
     }
 
-    fn show_job(&mut self, id: JobId) {
+    pub fn show_job(&mut self, id: JobId) {
         let Some(r) = self.job(id) else {
             self.dialog = None;
             return;
@@ -465,9 +483,11 @@ impl App {
             self.dialog = Some(Dialog::Progress(id));
             return;
         };
-        if let (Some(unpacked), Question::Error { message, .. }) = (&r.unpacked, q) {
+        if let (Some(unpacked), Question::Error { message, disconnected: None, .. }) =
+            (&r.unpacked, q)
+        {
             // Without the file there is nothing to show, so there is nothing to decide either.
-            let text = format!("{}\n{message}", display(unpacked.path.as_os_str()));
+            let text = format!("{}\n{message}", address::show(&unpacked.path));
             self.cancel_job(id);
             return self.message("Error", text);
         }
@@ -501,11 +521,11 @@ impl App {
                 Choice {
                     title: "Already exists".into(),
                     lines: vec![
-                        display(destination.as_os_str()),
+                        address::show(destination),
                         String::new(),
                         format!("Existing: {}", describe(destination_info)),
                         format!("New:      {}", describe(source_info)),
-                        format!("From:     {}", display(source.as_os_str())),
+                        format!("From:     {}", address::show(source)),
                     ],
                     buttons,
                     focus: 0,
@@ -528,7 +548,7 @@ impl App {
                 Choice {
                     title: "Already exists".into(),
                     lines: vec![
-                        display(path.as_os_str()),
+                        address::show(path),
                         String::new(),
                         format!("Existing: {}", describe(info)),
                         "Overwriting it replaces the whole ZIP file.".into(),
@@ -543,10 +563,23 @@ impl App {
                 let label = password_label(path, *wrong);
                 return self.ask("Password", label, "", Purpose::JobPassword(id));
             }
-            Question::Error { path, message, choices } => Choice {
+            Question::Error { path, message, choices, disconnected } => Choice {
                 title: "Error".into(),
-                lines: vec![display(path.as_os_str()), String::new(), message.clone()],
+                lines: vec![address::show(path), String::new(), message.clone()],
                 buttons: match choices {
+                    _ if let Some(server) = disconnected => {
+                        let mut buttons = vec![
+                            button("Reconnect", 'r', Reply::Reconnect(id, server.clone())),
+                            button("Skip", 's', answer(Answer::Skip { all: false })),
+                            button("Skip all", 'k', answer(Answer::Skip { all: true })),
+                            button("Cancel", 'c', answer(Answer::Cancel)),
+                        ];
+                        if r.unpacked.is_some() {
+                            // Only one file, so there is nothing to go on with.
+                            buttons.drain(1..3);
+                        }
+                        buttons
+                    }
                     Choices::RetryOrSkip => vec![
                         button("Retry", 'r', answer(Answer::Retry)),
                         button("Skip", 's', answer(Answer::Skip { all: false })),
@@ -567,7 +600,7 @@ impl App {
         self.dialog = Some(Dialog::Choice(choice));
     }
 
-    fn answer(&mut self, id: JobId, answer: Answer) {
+    pub fn answer(&mut self, id: JobId, answer: Answer) {
         if let Some(r) = self.jobs.iter_mut().find(|r| r.id == id) {
             r.question = None;
             if answer == Answer::Cancel {
@@ -594,6 +627,7 @@ impl App {
         match &mut self.dialog {
             Some(Dialog::Input(d)) => d.input.insert(text),
             Some(Dialog::Palette(p)) => p.insert(text),
+            Some(Dialog::Secret(d)) => d.input.insert(text),
             Some(Dialog::Transfer(d)) => {
                 if let Some(input) = d.input() {
                     input.insert(text);
@@ -910,6 +944,9 @@ impl App {
     // --- Opening things ---
 
     pub fn open_dir(&mut self, path: &Path) {
+        if address::is_remote(path) {
+            return self.open_remote(path);
+        }
         match self.files.archive_of(path) {
             Some((archive, _)) if !self.files.is_ready(&archive) => {
                 self.enter_archive(path.to_path_buf(), archive, None);
@@ -919,19 +956,29 @@ impl App {
     }
 
     pub fn show_dir(&mut self, path: &Path) {
-        let old = self.panel().path().to_path_buf();
-        match self.panel_mut().open(path) {
-            Ok(()) => {
-                if old != path {
-                    self.previous_dir = Some(old);
-                }
+        match self.files.list(path) {
+            Ok(listing) => self.show_listing(path, listing),
+            Err(e) => {
+                self.error(path, &e);
+                self.close_unused_archives();
             }
-            Err(e) => self.error(path, &e),
+        }
+    }
+
+    /// Goes to a folder that has been read already.
+    pub fn show_listing(&mut self, path: &Path, listing: Listing) {
+        let old = self.panel().path().to_path_buf();
+        self.panel_mut().show(path, listing);
+        if old != path {
+            self.previous_dir = Some(old);
         }
         self.close_unused_archives();
     }
 
     fn go_up(&mut self) {
+        if address::is_top(self.panel().path()) {
+            return;
+        }
         if let Some(parent) = self.panel().path().parent().map(Path::to_path_buf) {
             self.open_dir(&parent);
         }
@@ -959,9 +1006,14 @@ impl App {
         let path = self.panel().current_path()?;
         match kind {
             Kind::Dir | Kind::LinkToDir => self.open_dir(&path),
-            Kind::File | Kind::LinkToFile if self.in_archive() => {
+            Kind::File | Kind::LinkToFile if self.in_archive() || self.in_remote() => {
                 if self.panel().current().is_some_and(|e| e.executable) {
-                    self.notice = Some("Copy this program out first (F5) to run it".into());
+                    let text = if self.in_remote() {
+                        "Copy this program to this computer first (F5) to run it"
+                    } else {
+                        "Copy this program out first (F5) to run it"
+                    };
+                    self.notice = Some(text.into());
                 } else {
                     self.unpack(path, false);
                 }
@@ -974,7 +1026,7 @@ impl App {
                     self.start_windowed(&path, command);
                     return None;
                 }
-                return Some(Effect::Run { title: display(path.as_os_str()), command });
+                return Some(Effect::Run { title: address::show(&path), command });
             }
             Kind::File | Kind::LinkToFile => self.open_in_application(&path),
             Kind::BrokenLink => self.message("Error", "The link's target doesn't exist."),
@@ -987,7 +1039,7 @@ impl App {
         // Only the system's own way of opening asks for an administrator's permission.
         const ELEVATION_REQUIRED: i32 = 740;
         match self.platform.start(&mut command) {
-            Ok(()) => self.notice = Some(format!("Started {}", display(path.as_os_str()))),
+            Ok(()) => self.notice = Some(format!("Started {}", address::show(path))),
             Err(e) if cfg!(windows) && e.raw_os_error() == Some(ELEVATION_REQUIRED) => {
                 self.open_in_application(path);
             }
@@ -1010,7 +1062,9 @@ impl App {
 
     /// On "..", shows the panel's own folder.
     fn show_properties(&mut self) {
-        if self.refuse_in_archive("The system can't show properties of files inside a ZIP file") {
+        if self.refuse_in_archive("The system can't show properties of files inside a ZIP file")
+            || self.refuse_in_remote("The system can't show properties of files on a server")
+        {
             return;
         }
         let current = self.panel().current_path();
@@ -1029,7 +1083,10 @@ impl App {
         let line = self.command.text().trim().to_string();
         let own = line == "exit" || parse_cd(&line).is_some();
         // The command stays, to run it elsewhere.
-        if !own && self.refuse_in_archive("Commands can't run inside a ZIP file, except cd") {
+        if !own
+            && (self.refuse_in_archive("Commands can't run inside a ZIP file, except cd")
+                || self.refuse_in_remote("Commands can't run on a server, except cd"))
+        {
             return None;
         }
         self.command.set("");
@@ -1043,7 +1100,7 @@ impl App {
         if let Some(target) = parse_cd(&line) {
             let path = match target.as_str() {
                 "-" => self.previous_dir.clone()?,
-                t => normalize(&self.panel().path().join(expand_home(t))),
+                t => self.resolve(t),
             };
             self.open_dir(&path);
             return None;
@@ -1102,8 +1159,9 @@ impl App {
             Action::QuickFind => self.quick_find = Some(String::new()),
             Action::ParentFolder => self.go_up(),
             Action::RootFolder => {
-                let root = self.panel().path().ancestors().last().map(Path::to_path_buf);
-                if let Some(root) = root {
+                let path = self.panel().path();
+                let top = path.ancestors().find(|p| address::is_top(p));
+                if let Some(root) = top.or(path.ancestors().last()).map(Path::to_path_buf) {
                     self.open_dir(&root);
                 }
             }
@@ -1116,7 +1174,7 @@ impl App {
                 self.insert_quoted(name);
             }
             Action::InsertPath => {
-                let path = self.panel().current_path().map(|p| p.to_string_lossy().into_owned());
+                let path = self.panel().current_path().map(|p| address::text(&p));
                 self.insert_quoted(path);
             }
             Action::ClearCommandLine => self.command.set(""),
@@ -1158,7 +1216,7 @@ impl App {
 
     fn view(&mut self) {
         let Some(path) = self.current_file() else { return };
-        if self.in_archive() {
+        if self.in_archive() || self.in_remote() {
             self.unpack(path, true);
         } else {
             self.view_file(&path, path.clone(), None);
@@ -1199,7 +1257,9 @@ impl App {
     }
 
     fn edit(&mut self) -> Option<Effect> {
-        if self.refuse_in_archive("Copy the file out of the ZIP file first (F5) to edit it") {
+        if self.refuse_in_archive("Copy the file out of the ZIP file first (F5) to edit it")
+            || self.refuse_in_remote("Copy the file to this computer first (F5) to edit it")
+        {
             return None;
         }
         let path = self.current_file()?;
@@ -1214,9 +1274,11 @@ impl App {
             return;
         }
         let verb = if kind == OpKind::Copy { "Copy" } else { "Move" };
-        let mut target = self.panels[1 - self.active].panel.path().to_string_lossy().into_owned();
-        if !target.ends_with(MAIN_SEPARATOR) {
-            target.push(MAIN_SEPARATOR);
+        let folder = self.panels[1 - self.active].panel.path();
+        let separator = if address::is_remote(folder) { '/' } else { MAIN_SEPARATOR };
+        let mut target = address::text(folder);
+        if !target.ends_with(separator) {
+            target.push(separator);
         }
         let label = format!("{verb} {} to:", describe(&sources));
         let dialog = TransferDialog::new(kind, sources, label, &target);
@@ -1230,7 +1292,8 @@ impl App {
         }
         // A ZIP file has no Trash.
         let inside = self.in_archive();
-        let kind = if inside { OpKind::Delete } else { kind };
+        let remote = self.in_remote();
+        let kind = if inside || remote { OpKind::Delete } else { kind };
         const SHOWN: usize = 6;
         let mut lines = vec![if kind == OpKind::Trash {
             format!("Move {} to the Trash?", describe(&sources))
@@ -1247,6 +1310,9 @@ impl App {
         }
         if inside {
             lines.extend([String::new(), "A ZIP file has no Trash.".into()]);
+        }
+        if remote {
+            lines.extend([String::new(), "Files on a server are deleted permanently.".into()]);
         }
         let permanent = kind == OpKind::Delete;
         let label = if permanent { "Delete permanently" } else { "Move to Trash" };
@@ -1312,7 +1378,7 @@ impl App {
                 let path = self.panels[panel].panel.path().to_path_buf();
                 let Some(text) = shorten_home(&path) else {
                     let text = "This folder's name can't be saved in the settings.";
-                    return self.message("Error", format!("{}\n{text}", display(path.as_os_str())));
+                    return self.message("Error", format!("{}\n{text}", address::show(&path)));
                 };
                 self.change_favorites(panel, |list| {
                     let known = list.iter().position(|f| expand_home(&f.path) == path);
@@ -1420,7 +1486,7 @@ impl App {
     /// Changes the configuration file, or returns what to tell the user.
     fn save(&self, change: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
         let (place, result) = match &self.config {
-            Some(path) => (display(path.as_os_str()), change(path)),
+            Some(path) => (address::show(path), change(path)),
             None => ("The settings".into(), Err("tfm can't tell where your folder is".into())),
         };
         result.map_err(|e| format!("{place}\nNot saved: {e}."))
@@ -1442,6 +1508,24 @@ impl App {
                     self.stop_opening();
                 }
             }
+            Dialog::Connecting => {
+                if key.code == KeyCode::Esc {
+                    self.stop_trip();
+                }
+            }
+            Dialog::Secret(d) => match key.code {
+                KeyCode::Esc => self.stop_trip(),
+                KeyCode::Enter => {
+                    let (secret, save) = (Secret(d.input.text().into()), d.save);
+                    self.answer_server(secret, save);
+                }
+                KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
+                    d.save = d.save.map(|save| !save);
+                }
+                _ => {
+                    d.input.key(key);
+                }
+            },
             Dialog::Progress(id) => {
                 let id = *id;
                 let unpacking = self.job(id).is_some_and(|r| r.unpacked.is_some());
@@ -1501,6 +1585,10 @@ impl App {
                     let text = d.target.text().to_string();
                     let zip = d.zip;
                     let path = self.typed_destination(&text).and_then(|path| {
+                        if zip && address::is_remote(&path) {
+                            let text = "tfm can't create a ZIP file on a server.";
+                            return Err(text.into());
+                        }
                         if zip && self.is_in_archive(&path, &text) {
                             return Err("tfm can't create a ZIP file inside another one.".into());
                         }
@@ -1565,13 +1653,16 @@ impl App {
     fn reply(&mut self, reply: Reply) -> Option<Effect> {
         match reply {
             // For a job's question this means "later": it stays in the background.
+            Reply::Close if self.server_asks() => self.stop_trip(),
             Reply::Close => {}
+            Reply::TrustServer => self.answer_server(Secret("yes".into()), None),
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),
             Reply::Start(kind, sources) => {
                 self.start_job(Request { kind, sources, destination: None }, None);
             }
             Reply::Answer(id, answer) => self.answer(id, answer),
+            Reply::Reconnect(id, server) => self.connect_then(&server, AfterConnecting::Retry(id)),
             Reply::AskName(id) => {
                 let question = self.job(id).and_then(|r| r.question.as_ref());
                 let taken = question.and_then(|q| match q {
@@ -1625,17 +1716,17 @@ impl App {
             _ if text.is_empty() => return,
             _ => {}
         }
-        let base = self.panel().path().to_path_buf();
         match d.purpose {
             Purpose::Rename(source) => match self.typed_destination(&text) {
                 Ok(path) => self.transfer(OpKind::Move, vec![source], &text, path),
                 Err(problem) => self.message("Error", problem),
             },
             Purpose::MakeDir => {
-                let path = base.join(expand_home(&text));
-                let path = self.without_dots(path);
-                if self.files.is_inside(&path) {
-                    if self.files.metadata(&path, false).is_ok() {
+                let path = self.without_dots(self.place(&text));
+                let remote = address::is_remote(&path);
+                if remote || self.files.is_inside(&path) {
+                    // For a server, the operation finds out.
+                    if !remote && self.files.metadata(&path, false).is_ok() {
                         return self.message("Error", "This name already exists.");
                     }
                     let request =
@@ -1679,14 +1770,17 @@ impl App {
             |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
         let stem = part(path.file_stem());
         let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        (2u32..)
-            .map(|n| format!("{stem} ({n}){ext}"))
-            .find(|name| self.files.metadata(&path.with_file_name(name), false).is_err())
-            .unwrap_or(stem)
+        // Asking a server could take long, but a panel may show what is there.
+        let shown = self.panels.iter().find(|v| Some(v.panel.path()) == path.parent());
+        let taken = |name: &str| match address::is_remote(path) {
+            true => shown.is_some_and(|v| v.panel.has(name.as_ref())),
+            false => self.files.metadata(&path.with_file_name(name), false).is_ok(),
+        };
+        (2u32..).map(|n| format!("{stem} ({n}){ext}")).find(|name| !taken(name)).unwrap_or(stem)
     }
 
     /// Moves the cursor to a new folder, or to the one that holds it, if the panel shows it.
-    fn move_to_new(&mut self, path: &Path) {
+    pub fn move_to_new(&mut self, path: &Path) {
         let base = self.panel().path().to_path_buf();
         if let Some(name) = path.strip_prefix(&base).ok().and_then(|p| p.iter().next()) {
             self.panel_mut().move_to_name(name);
@@ -1703,8 +1797,7 @@ impl App {
         if text.is_empty() {
             return Err("Type a destination.".into());
         }
-        let path = self.panel().path().join(expand_home(text));
-        Ok(self.without_dots(path))
+        Ok(self.without_dots(self.place(text)))
     }
 
     fn start_transfer(&mut self, d: TransferDialog, text: &str, path: PathBuf) {
@@ -1723,6 +1816,14 @@ impl App {
 
     /// Decides whether the typed destination is a folder to put things in or a new name.
     fn destination(&self, text: &str, path: PathBuf, sources: &[PathBuf]) -> Destination {
+        if address::is_remote(&path) {
+            // The operation looks at the server.
+            return match sources {
+                [one] if *one == path => Destination::Exact(path),
+                [_] if !text.ends_with(std::path::is_separator) => Destination::Typed(path),
+                _ => Destination::Into(path),
+            };
+        }
         let single = match sources {
             // "photos" to "Photos" finds the folder itself, but means its new name.
             [one] if *one == path || self.platform.same_file(one, &path) => {
@@ -1871,6 +1972,9 @@ pub fn expand_home(text: &str) -> PathBuf {
 
 /// The opposite of [`expand_home`], or `None` if the path isn't text.
 fn shorten_home(path: &Path) -> Option<String> {
+    if address::is_remote(path) {
+        return path.to_str().map(|_| address::text(path));
+    }
     let below = home().and_then(|home| Some(path.strip_prefix(home).ok()?.to_path_buf()));
     match below {
         Some(p) if p.as_os_str().is_empty() => Some("~".into()),
@@ -1880,7 +1984,7 @@ fn shorten_home(path: &Path) -> Option<String> {
 }
 
 /// Resolves "." and ".." by text, as the shell's `cd` does.
-fn normalize(path: &Path) -> PathBuf {
+pub fn normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in path.components() {

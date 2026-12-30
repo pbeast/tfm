@@ -5,6 +5,10 @@ use ratatui::backend::TestBackend;
 use std::fs;
 use tfm_core::pack::Encryption;
 
+#[cfg(unix)]
+#[path = "remote_tests.rs"]
+mod remote;
+
 struct Test {
     dir: tempfile::TempDir,
     app: App,
@@ -124,6 +128,8 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Help { .. } => "help".into(),
                 Dialog::Progress(_) => "progress".into(),
                 Dialog::Opening => "opening".into(),
+                Dialog::Connecting => "connecting".into(),
+                Dialog::Secret(d) => d.title.clone(),
                 Dialog::Palette(_) => "palette".into(),
                 Dialog::Settings(_) => "settings".into(),
                 Dialog::Places(_) => "places".into(),

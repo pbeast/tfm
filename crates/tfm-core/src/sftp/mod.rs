@@ -1,0 +1,108 @@
+//! Files on servers, through the system's `ssh` and version 3 of the SFTP protocol.
+
+pub mod address;
+pub mod askpass;
+pub mod client;
+pub mod hosts;
+pub mod prompt;
+pub mod remote;
+pub mod ssh;
+mod wire;
+
+use client::Client;
+use ssh::{Resolved, Running};
+use std::collections::HashMap;
+use std::fmt;
+use std::io;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// A server that tfm is signed in to. Dropping it ends the connection.
+pub struct Connection {
+    client: Client,
+    resolved: Resolved,
+    _ssh: Option<Running>,
+}
+
+impl Connection {
+    fn new(client: Client, resolved: Resolved, ssh: Option<Running>) -> Connection {
+        Connection { client, resolved, _ssh: ssh }
+    }
+
+    /// A connection that doesn't come from ssh, for tests.
+    pub fn from_client(client: Client, resolved: Resolved) -> Connection {
+        Connection::new(client, resolved, None)
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub fn resolved(&self) -> &Resolved {
+        &self.resolved
+    }
+}
+
+type Connections = HashMap<String, Arc<Connection>>;
+
+/// The servers that tfm is connected to, by their names in paths. Clones share them.
+#[derive(Clone, Default)]
+pub struct Remotes(Arc<Mutex<Connections>>);
+
+impl Remotes {
+    fn with<T>(&self, f: impl FnOnce(&mut Connections) -> T) -> T {
+        f(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub fn insert(&self, name: &str, connection: Connection) {
+        // The old one is dropped without holding up others.
+        let _old = self.with(|all| all.insert(name.into(), Arc::new(connection)));
+    }
+
+    pub fn get(&self, name: &str) -> io::Result<Arc<Connection>> {
+        let found = self.with(|all| all.get(name).cloned());
+        found.filter(|c| !c.client.is_closed()).ok_or_else(|| {
+            let error = Disconnected { server: name.into(), lost: false };
+            io::Error::new(io::ErrorKind::NotConnected, error)
+        })
+    }
+
+    pub fn is_connected(&self, name: &str) -> bool {
+        self.get(name).is_ok()
+    }
+
+    pub fn disconnect(&self, name: &str) {
+        let _old = self.with(|all| all.remove(name));
+    }
+}
+
+/// The reason of an error that a new connection would solve.
+#[derive(Debug)]
+struct Disconnected {
+    server: String,
+    /// Whether there was a connection.
+    lost: bool,
+}
+
+impl fmt::Display for Disconnected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let server = &self.server;
+        if self.lost {
+            write!(f, "The connection to {server} was lost.")
+        } else {
+            write!(f, "Not connected to {server}.")
+        }
+    }
+}
+
+impl std::error::Error for Disconnected {}
+
+fn lost(server: &str) -> io::Error {
+    let error = Disconnected { server: server.into(), lost: true };
+    io::Error::new(io::ErrorKind::ConnectionAborted, error)
+}
+
+/// The server to connect to again, if something failed only because of that.
+pub fn disconnected_server(e: &io::Error) -> Option<&str> {
+    let error = e.get_ref()?.downcast_ref::<Disconnected>()?;
+    Some(&error.server)
+}

@@ -21,6 +21,9 @@ pub enum Dialog {
     Progress(JobId),
     /// The list of an archive is being read.
     Opening,
+    /// The user is waiting for a server.
+    Connecting,
+    Secret(SecretDialog),
     Help {
         scroll: u16,
     },
@@ -104,6 +107,15 @@ pub struct InputDialog {
     pub purpose: Purpose,
 }
 
+/// A question of ssh whose answer nobody should see.
+pub struct SecretDialog {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub input: TextInput,
+    /// Whether to save the answer, if that is possible.
+    pub save: Option<bool>,
+}
+
 pub enum Purpose {
     /// A new name or place for one item.
     Rename(PathBuf),
@@ -151,7 +163,11 @@ pub enum Reply {
     Start(OpKind, Vec<PathBuf>),
     Answer(JobId, Answer),
     AskName(JobId),
+    /// Connect to a server, and then let the job try again.
+    Reconnect(JobId, String),
     Sort(SortKey),
+    /// Connect to a server with an unknown key.
+    TrustServer,
     Quit,
 }
 
