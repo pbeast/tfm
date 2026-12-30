@@ -47,7 +47,8 @@ fn asking(questions: Questions) -> Connect {
 }
 
 fn host_key() -> Prompt {
-    Prompt::HostKey { key_type: "ED25519".into(), fingerprint: "SHA256:abc".into() }
+    let (host, key_type) = ("web".into(), "ED25519".into());
+    Prompt::HostKey { host, key_type, fingerprint: "SHA256:abc".into() }
 }
 
 const PASSWORD: &str = "pavel@web's password: ";
@@ -768,8 +769,6 @@ fn removing_a_server_removes_its_secrets() {
     // Enter alone removes nothing.
     t.press(KeyCode::Enter);
     assert_eq!(config::load(&config).unwrap().servers.len(), 1);
-    t.servers();
-    t.press(KeyCode::Up);
     t.ctrl('d');
     t.press(KeyCode::Char('r'));
     t.settle();
@@ -936,4 +935,61 @@ fn a_connected_server_offers_to_be_saved() {
     let screen = t.screen(100, 20);
     assert!(!screen.contains("├─ Connected ─") && screen.contains("F4 Edit"), "{screen}");
     assert!(t.app.files.remotes().is_connected(name));
+}
+
+#[test]
+fn the_key_of_a_server_on_the_way_has_its_name() {
+    let text = "The authenticity of host 'jump.example (192.0.2.7)' can't be established.\n\
+        ED25519 key fingerprint is: SHA256:abc\n\
+        Are you sure you want to continue connecting (yes/no/[fingerprint])? ";
+    let prompt = tfm_core::sftp::prompt::parse(text, "pavel", "web");
+    let mut t = Test::with_server(client());
+    t.app.files.remotes().disconnect("web");
+    t.app.remote.connect = asking(vec![(prompt, text, "yes")]);
+    t.text("cd sftp://web/");
+    t.press(KeyCode::Enter);
+    t.settle();
+    let screen = t.screen(100, 24);
+    assert!(screen.contains("jump.example") && screen.contains("on the way to web"), "{screen}");
+}
+
+#[test]
+fn quitting_does_not_wait_for_a_silent_server() {
+    let (sender, reading) = std::sync::mpsc::channel();
+    let mut t = Test::with_server(client_through(true, move |kind, _| {
+        if kind == READ {
+            let _ = sender.send(());
+            std::thread::sleep(Duration::from_secs(4));
+        }
+        Fate::Pass
+    }));
+    let (sources, to) = (vec![t.web("left/one.txt")], Destination::Into(t.path("right")));
+    t.app.start_job(Request { kind: OpKind::Copy, sources, destination: Some(to) }, None);
+    reading.recv().unwrap();
+    let start = Instant::now();
+    t.app.finish(Duration::from_millis(200));
+    assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+#[test]
+fn keeping_a_server_goes_back_to_the_list() {
+    let (mut t, config, _) = Test::with_servers();
+    for key in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('c')] {
+        t.servers();
+        t.press(KeyCode::Up);
+        t.press(KeyCode::F(8));
+        assert!(t.screen(90, 24).contains("Remove customer"), "{key:?}");
+        t.press(key);
+        // On the same server, and Esc still leads to Places from there.
+        match &t.app.dialog {
+            Some(Dialog::Servers(s)) => {
+                assert_eq!(s.rows[s.focus].server.title(), "customer", "{key:?}");
+            }
+            _ => panic!("{key:?}: the list is closed"),
+        }
+        t.press(KeyCode::Esc);
+        assert!(matches!(t.app.dialog, Some(Dialog::Places(_))), "{key:?}");
+        t.press(KeyCode::Esc);
+    }
+    assert_eq!(config::load(&config).unwrap().servers.len(), 1);
 }

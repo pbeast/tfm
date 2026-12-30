@@ -173,6 +173,12 @@ pub enum Reply {
     TrustServer,
     /// Remove tfm's settings and secrets for a server.
     RemoveServer(Box<Server>),
+    /// Back to the list of servers, to the one with this name.
+    Servers {
+        panel: usize,
+        from_places: bool,
+        name: String,
+    },
     Quit,
 }
 
@@ -199,7 +205,11 @@ impl Choice {
             KeyCode::Left | KeyCode::Up | KeyCode::BackTab => self.focus = (self.focus + n - 1) % n,
             KeyCode::Right | KeyCode::Down | KeyCode::Tab => self.focus = (self.focus + 1) % n,
             KeyCode::Enter => return Some(self.buttons[self.focus].reply.clone()),
-            KeyCode::Esc => return Some(Reply::Close),
+            KeyCode::Esc => {
+                let mut replies = self.buttons.iter().map(|b| &b.reply);
+                let back = replies.find(|r| matches!(r, Reply::Servers { .. }));
+                return Some(back.cloned().unwrap_or(Reply::Close));
+            }
             // A shortcut pressed twice, such as Ctrl+C, must not press a button.
             KeyCode::Char(c)
                 if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>

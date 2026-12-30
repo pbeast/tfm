@@ -76,6 +76,8 @@ pub fn options(target: &Target, strict: bool) -> Vec<OsString> {
         "ForwardAgent=no",
         "PermitLocalCommand=no",
         "ControlMaster=no",
+        // Not a connection of the terminal either, which would end with it.
+        "ControlPath=none",
         "LogLevel=ERROR",
         "ConnectTimeout=15",
         "ServerAliveInterval=15",
@@ -327,7 +329,8 @@ mod tests {
     fn options_override_what_would_break_sftp() {
         let always = "-o BatchMode=no -o RemoteCommand=none -o RequestTTY=no \
             -o ClearAllForwardings=yes -o ForwardAgent=no -o PermitLocalCommand=no \
-            -o ControlMaster=no -o LogLevel=ERROR -o ConnectTimeout=15 -o ServerAliveInterval=15 \
+            -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR -o ConnectTimeout=15 \
+            -o ServerAliveInterval=15 \
             -o ServerAliveCountMax=3";
         let own = "-l deploy -p 2222 -i /k/id -o IdentitiesOnly=yes";
         let text = |strict| {
@@ -344,7 +347,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config");
         let text = "Host *\n RemoteCommand top\n LocalForward 8080 localhost:80\n BatchMode yes\n \
-            StrictHostKeyChecking no\n ControlMaster auto\n ForwardAgent yes\n LogLevel QUIET\n";
+            StrictHostKeyChecking no\n ControlMaster auto\n ControlPath /tmp/x-%C\n ForwardAgent yes\n LogLevel QUIET\n";
         std::fs::write(&config, text).unwrap();
         // ssh ignores a key file that doesn't exist.
         let key = config.clone();
@@ -363,6 +366,7 @@ mod tests {
         };
         is("stricthostkeychecking", &["ask"]);
         is("controlmaster", &["no", "false"]);
+        is("controlpath", &["none", ""]);
         is("forwardagent", &["no"]);
         is("loglevel", &["ERROR"]);
         is("remotecommand", &["none", ""]);

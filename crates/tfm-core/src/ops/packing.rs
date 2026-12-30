@@ -248,7 +248,7 @@ impl Worker {
             return Some("A ZIP file can't go into itself.");
         }
         let folder = self.files.metadata(src, false).is_ok_and(|m| m.is_dir());
-        (folder && self.files.contains(src, archive))
+        (folder && self.files.contains(src, archive).unwrap_or(false))
             .then_some("The ZIP file can't be inside a folder that goes into it.")
     }
 

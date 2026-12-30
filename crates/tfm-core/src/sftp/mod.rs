@@ -14,23 +14,30 @@ use ssh::{Resolved, Running};
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// A server that tfm is signed in to. Dropping it ends the connection.
 pub struct Connection {
     client: Client,
     resolved: Resolved,
-    _ssh: Option<Running>,
+    ssh: Mutex<Option<Running>>,
 }
 
 impl Connection {
     fn new(client: Client, resolved: Resolved, ssh: Option<Running>) -> Connection {
-        Connection { client, resolved, _ssh: ssh }
+        Connection { client, resolved, ssh: Mutex::new(ssh) }
     }
 
     /// A connection that doesn't come from ssh, for tests.
     pub fn from_client(client: Client, resolved: Resolved) -> Connection {
         Connection::new(client, resolved, None)
+    }
+
+    /// Ends the connection, also for operations that still use it.
+    fn close(&self) {
+        self.client.close();
+        self.ssh.lock().unwrap_or_else(PoisonError::into_inner).take();
     }
 
     pub fn client(&self) -> &Client {
@@ -61,7 +68,7 @@ impl Remotes {
     pub fn get(&self, name: &str) -> io::Result<Arc<Connection>> {
         let found = self.with(|all| all.get(name).cloned());
         found.filter(|c| !c.client.is_closed()).ok_or_else(|| {
-            let error = Disconnected { server: name.into(), lost: false };
+            let error = Disconnected { server: name.into(), lost: false, aside: None };
             io::Error::new(io::ErrorKind::NotConnected, error)
         })
     }
@@ -87,7 +94,15 @@ impl Remotes {
     }
 
     pub fn disconnect(&self, name: &str) {
-        let _old = self.with(|all| all.remove(name));
+        if let Some(old) = self.with(|all| all.remove(name)) {
+            old.close();
+        }
+    }
+
+    pub fn disconnect_all(&self) {
+        for (_, old) in self.with(std::mem::take) {
+            old.close();
+        }
     }
 }
 
@@ -97,6 +112,8 @@ struct Disconnected {
     server: String,
     /// Whether there was a connection.
     lost: bool,
+    /// See [`set_aside`].
+    aside: Option<PathBuf>,
 }
 
 impl fmt::Display for Disconnected {
@@ -113,8 +130,36 @@ impl fmt::Display for Disconnected {
 impl std::error::Error for Disconnected {}
 
 fn lost(server: &str) -> io::Error {
-    let error = Disconnected { server: server.into(), lost: true };
+    lost_with(server, None)
+}
+
+fn lost_with(server: &str, aside: Option<PathBuf>) -> io::Error {
+    let error = Disconnected { server: server.into(), lost: true, aside };
     io::Error::new(io::ErrorKind::ConnectionAborted, error)
+}
+
+/// An error that left the old file under another name.
+#[derive(Debug)]
+struct SetAside {
+    reason: io::Error,
+    name: PathBuf,
+}
+
+impl fmt::Display for SetAside {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.reason.fmt(f)
+    }
+}
+
+impl std::error::Error for SetAside {}
+
+/// The name that a file to replace may have now, if replacing it failed halfway.
+pub fn set_aside(e: &io::Error) -> Option<&Path> {
+    let error = e.get_ref()?;
+    if let Some(error) = error.downcast_ref::<Disconnected>() {
+        return error.aside.as_deref();
+    }
+    error.downcast_ref::<SetAside>().map(|e| &*e.name)
 }
 
 /// The server to connect to again, if something failed only because of that.

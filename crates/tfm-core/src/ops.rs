@@ -10,7 +10,7 @@ use crate::files::{FileKind, Files, Meta};
 use crate::pack::Protection;
 use crate::panel::Kind;
 use crate::platform::Platform;
-use crate::sftp::{address, disconnected_server};
+use crate::sftp::{address, disconnected_server, set_aside};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::Metadata;
@@ -248,6 +248,12 @@ impl Job {
                 ))
             }
         }
+    }
+}
+
+impl Job {
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 }
 
@@ -603,12 +609,18 @@ impl Worker {
         let Some(meta) = self.attempt(src, |w| w.files.metadata(src, false))? else {
             return Ok(false);
         };
-        if meta.is_dir() && self.files.contains(src, &dst) {
+        let inside = match meta.is_dir() {
+            true => self.attempt(src, |w| w.files.contains(src, &dst))?,
+            false => Some(false),
+        };
+        let Some(inside) = inside else { return Ok(false) };
+        if inside {
             let message = "A folder can't be copied or moved into itself.".to_string();
             while self.failed(src, message.clone())? {}
             return Ok(false);
         }
         let mut replace = false;
+        let mut aside = None;
         loop {
             // First, because Windows would find another file or folder under such a name.
             if let Err(e) = self.files.check_name(&dst) {
@@ -641,7 +653,11 @@ impl Worker {
             }
 
             if moving && !self.files.is_inside(src) {
-                match self.files.rename(src, &dst, replace) {
+                let renamed = self
+                    .put_back(&mut aside, &dst)
+                    .and_then(|()| self.files.rename(src, &dst, replace));
+                self.after_replacing(&mut aside, &dst, renamed.as_ref().err());
+                match renamed {
                     Ok(()) => {
                         self.item_done(&meta);
                         return Ok(true);
@@ -664,6 +680,46 @@ impl Worker {
                 return Ok(done);
             }
         }
+    }
+
+    /// Gives a file that was to be replaced its name again, after replacing it failed halfway.
+    fn put_back(&mut self, aside: &mut Option<PathBuf>, dst: &Path) -> io::Result<()> {
+        let Some(old) = aside.as_deref() else { return Ok(()) };
+        match self.files.rename(old, dst, false) {
+            // Then it still has its name, or the new file is there already.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                self.note_aside(old);
+                return Err(e);
+            }
+            _ => {}
+        }
+        *aside = None;
+        Ok(())
+    }
+
+    /// Remembers where the old file is if replacing it has failed, or else removes it.
+    fn after_replacing(
+        &mut self,
+        aside: &mut Option<PathBuf>,
+        dst: &Path,
+        error: Option<&io::Error>,
+    ) {
+        let Some(e) = error else {
+            self.left.extend(aside.take().filter(|old| self.files.discard(old).is_err()));
+            return;
+        };
+        if let Some(name) = set_aside(e) {
+            *aside = Some(dst.with_file_name(name));
+        }
+        if let Some(old) = aside {
+            self.note_aside(old);
+        }
+    }
+
+    fn note_aside(&mut self, old: &Path) {
+        let name = old.file_name().unwrap_or_default().to_string_lossy();
+        self.note = Some(format!("The old file may now have the name {name}"));
     }
 
     /// Whether something in an archive would replace that archive itself.
@@ -731,6 +787,22 @@ impl Worker {
         let Some(children) = self.attempt(src, |w| w.files.children(src))? else {
             return Ok(false);
         };
+        // A server can have several names, or be this computer. Then everything would seem to be
+        // there already, and empty folders would be removed. What is below needs no check.
+        let top = src.parent() == Some(&self.root);
+        if moving && merge && top && !self.files.is_inside(src) && !self.files.same_place(src, dst)
+        {
+            let checked = self.attempt(src, |w| match w.files.same_folder(src, dst)? {
+                true => {
+                    let text = "The source and the destination are the same folder.";
+                    Err(io::Error::other(text))
+                }
+                false => Ok(()),
+            })?;
+            if checked.is_none() {
+                return Ok(false);
+            }
+        }
         if !merge && self.attempt(dst, |w| w.files.create_private_dir(dst))?.is_none() {
             return Ok(false);
         }
@@ -768,9 +840,11 @@ impl Worker {
         let elsewhere = !self.files.is_inside(src) && !self.files.same_place(src, dst);
         let suspicious =
             elsewhere && (src.file_name() == dst.file_name() || differs_in_case_only(src, dst));
+        let mut aside = None;
         let published = self.attempt(src, |w| {
             // There may be a new connection now.
             w.left.retain(|tmp| w.files.discard(tmp).is_err());
+            w.put_back(&mut aside, dst)?;
             let tmp = temporary_name(dst);
             let shared = w.shared.clone();
             let result = w
@@ -784,16 +858,24 @@ impl Worker {
                     if shared.cancel.load(Ordering::Relaxed) {
                         return Err(io::Error::other("cancelled"));
                     }
-                    if suspicious && src.parent().is_some_and(|p| w.files.shows(p, &tmp)) {
+                    if suspicious
+                        && let Some(folder) = src.parent()
+                        && w.files.shows(folder, &tmp)?
+                    {
                         let text = "The source and the destination are the same file.";
                         return Err(io::Error::other(text));
                     }
                     w.files.publish(&tmp, dst, replace)
                 });
+            w.after_replacing(&mut aside, dst, result.as_ref().err());
             // After a successful rename there is nothing left at the temporary name.
             if result.is_err() && w.files.discard(&tmp).is_err() {
                 let name = tmp.file_name().unwrap_or_default().to_string_lossy();
-                w.note = Some(format!("An unfinished copy is left: {name}"));
+                let text = format!("An unfinished copy is left: {name}");
+                w.note = Some(match w.note.take() {
+                    Some(note) => format!("{note}\n{text}"),
+                    None => text,
+                });
                 w.left.push(tmp);
             }
             w.update(|p| p.bytes_done = before);

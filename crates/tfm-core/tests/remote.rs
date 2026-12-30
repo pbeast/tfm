@@ -660,3 +660,136 @@ fn nothing_gets_lost_when_the_server_is_this_computer() {
         }
     }
 }
+
+// --- What the review of the branch found ---
+
+impl Setup {
+    /// Runs an operation, overwriting, and connecting again whenever a connection is lost.
+    fn insist(&self, kind: OpKind, source: PathBuf, to: PathBuf) -> (Summary, usize) {
+        let mut job = self.start(kind, &[source], into(to));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut lost = 0;
+        loop {
+            match job.poll() {
+                Some(Event::Finished(s)) => return (s, lost),
+                Some(Event::Question(Question::Conflict { .. })) => job.answer(OVERWRITE),
+                Some(Event::Question(Question::Error { disconnected: Some(server), .. })) => {
+                    lost += 1;
+                    let host = format!("{server}.example");
+                    self.files.remotes().insert(&server, connection(&host, client()));
+                    job.answer(Answer::Retry);
+                }
+                Some(Event::Question(_)) => job.answer(SKIP),
+                None => std::thread::sleep(Duration::from_millis(1)),
+            }
+            assert!(Instant::now() < deadline, "operation hangs");
+        }
+    }
+}
+
+/// A server without `posix-rename`, whose connection ends at this rename.
+fn cut_at_rename(n: usize) -> Client {
+    let mut renames = 0;
+    client_through(false, move |kind, _| {
+        renames += usize::from(kind == RENAME);
+        if kind == RENAME && renames == n { Fate::Cut } else { Fate::Pass }
+    })
+}
+
+#[test]
+fn a_connection_lost_while_replacing_says_where_the_old_file_is() {
+    let t = Setup::with(cut_at_rename(2));
+    t.write("here/a", "new");
+    t.write("there/a", "old");
+    let (_, asked) =
+        t.run(OpKind::Copy, &[t.path("here/a")], into(t.web("there")), &[OVERWRITE, SKIP]);
+    let shown = message(&asked[1]);
+    let old = fs::read_dir(t.path("there")).unwrap().map(|e| e.unwrap());
+    let old = old.filter(|e| fs::read(e.path()).unwrap() == b"old").map(|e| e.file_name());
+    let old = old.last().unwrap().into_string().unwrap();
+    assert!(shown.contains("old file") && shown.contains(&old), "{old}: {shown}");
+    assert!(matches!(&asked[1], Question::Error { disconnected: Some(s), .. } if s == "web"));
+}
+
+#[test]
+fn replacing_goes_on_after_connecting_again() {
+    for n in [1, 2] {
+        let t = Setup::with(cut_at_rename(n));
+        t.write("here/a", "new");
+        t.write("there/a", "old");
+        let done = t.insist(OpKind::Copy, t.path("here/a"), t.web("there"));
+        assert_eq!(done, (Summary::default(), 1), "{n}");
+        assert_eq!(t.read("there/a"), "new", "{n}");
+        t.no_leftovers();
+    }
+}
+
+#[test]
+fn a_file_survives_when_the_check_for_itself_is_cut_off() {
+    const CLOSE: u8 = 4;
+    let t = Setup::with(client_through(
+        true,
+        |kind, _| {
+            if kind == CLOSE { Fate::Cut } else { Fate::Pass }
+        },
+    ));
+    t.files.remotes().insert("nas", connection("nas.example", client()));
+    t.write("there/a", "precious");
+    let (summary, lost) = t.insist(OpKind::Move, t.web("there/a"), t.on("nas", "there"));
+    assert_eq!(t.read("there/a"), "precious");
+    assert_eq!((summary.skipped, lost), (1, 1));
+}
+
+#[test]
+fn a_folder_moved_onto_itself_under_two_names_stays() {
+    let t = Setup::new();
+    t.files.remotes().insert("nas", connection("nas.example", client()));
+    fs::create_dir_all(t.path("there/d/sub")).unwrap();
+    let places = [t.web("there"), t.on("nas", "there"), t.path("there")];
+    for (from, to) in [(0, 1), (0, 2), (2, 0)] {
+        let from = [places[from].join("d")];
+        let (s, asked) = t.run(OpKind::Move, &from, into(places[to].clone()), &[SKIP]);
+        assert_eq!(s.skipped, 1);
+        assert!(message(&asked[0]).contains("same folder"), "{asked:?}");
+        assert!(t.path("there/d/sub").exists(), "{from:?}");
+    }
+    // Really another folder with that name.
+    fs::create_dir_all(t.path("here/d/more")).unwrap();
+    t.does(OpKind::Move, &[t.path("here/d")], into(t.web("there")));
+    assert!(t.path("there/d/more").exists() && !t.path("here/d").exists());
+    t.no_leftovers();
+}
+
+#[test]
+fn a_file_that_ends_too_early_is_not_complete() {
+    let mut reads = 0;
+    let t = Setup::with(client_through(true, move |kind, _| {
+        reads += usize::from(kind == READ);
+        if kind == READ && reads > 3 { status(1, "") } else { Fate::Pass }
+    }));
+    t.write("there/a", vec![1; 1_000_000]);
+    let (s, asked) = t.run(OpKind::Move, &[t.web("there/a")], into(t.path("here")), &[SKIP]);
+    assert!(message(&asked[0]).contains("too early"), "{asked:?}");
+    assert_eq!((s.skipped, fs::read(t.path("there/a")).unwrap().len()), (1, 1_000_000));
+    assert_eq!(fs::read_dir(t.path("here")).unwrap().count(), 0);
+}
+
+#[test]
+fn disconnecting_frees_an_operation_from_a_silent_server() {
+    let (sender, reading) = std::sync::mpsc::channel();
+    let t = Setup::with(client_through(true, move |kind, _| {
+        if kind == READ {
+            let _ = sender.send(());
+            std::thread::sleep(Duration::from_secs(4));
+        }
+        Fate::Pass
+    }));
+    t.write("there/a", "a");
+    let mut job = t.start(OpKind::Copy, &[t.web("there/a")], into(t.path("here")));
+    reading.recv().unwrap();
+    let start = Instant::now();
+    t.files.remotes().disconnect("web");
+    job.cancel();
+    drop(job);
+    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+}

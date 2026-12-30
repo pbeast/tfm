@@ -274,7 +274,8 @@ mod tests {
         let (store, vault) = vault();
         store.set(&web(), &secret("pw")).unwrap();
         let mut answers = Answers::new(vault);
-        let host = Prompt::HostKey { key_type: String::new(), fingerprint: String::new() };
+        let empty = String::new;
+        let host = Prompt::HostKey { host: empty(), key_type: empty(), fingerprint: empty() };
         for other in [ask(Prompt::Other, "Code: "), ask(host, "?")] {
             assert_eq!(answers.saved(&other), None);
             assert!(!answers.can_save(&other));

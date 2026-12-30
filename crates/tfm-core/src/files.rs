@@ -8,7 +8,7 @@ use crate::archive::{Archive, Unlock};
 use crate::panel::{Entry, Kind};
 use crate::platform::{CopyProgress, Platform};
 use crate::sftp::remote::RemoteFs;
-use crate::sftp::{Remotes, address};
+use crate::sftp::{Remotes, address, disconnected_server};
 use crate::store::{self, DiskStore, Store};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -551,13 +551,13 @@ impl Files {
     }
 
     /// The path without links, as the computer that has it knows it.
-    fn real(&self, path: &Path) -> Option<Vec<u8>> {
+    fn real(&self, path: &Path) -> io::Result<Vec<u8>> {
         match self.remote(path) {
             Some(remote) => {
-                let (_, there) = address::split(path)?;
-                remote.ok()?.connection.client().real_path(&there).ok()
+                let (_, there) = address::split(path).ok_or(io::ErrorKind::InvalidInput)?;
+                remote?.real_path(path, &there)
             }
-            None => Some(path.canonicalize().ok()?.into_os_string().into_encoded_bytes()),
+            None => Ok(path.canonicalize()?.into_os_string().into_encoded_bytes()),
         }
     }
 
@@ -567,42 +567,64 @@ impl Files {
         if !address::is_remote(a) && !address::is_remote(b) {
             return self.platform.same_file(a, b);
         }
-        let folder = |path: &Path| path.parent().and_then(|p| self.real(p));
+        let folder = |path: &Path| path.parent().and_then(|p| self.real(p).ok());
         self.same_account(a, b) && a.file_name() == b.file_name() && folder(a) == folder(b)
     }
 
     /// Whether a new item is also there in another place, which then is the same place under
     /// another name: a server can have several, or its files can be on this computer's disk.
-    pub fn shows(&self, folder: &Path, new: &Path) -> bool {
-        let there = folder.join(new.file_name().unwrap_or_default());
-        !self.same_place(folder, new) && self.metadata(&there, false).is_ok()
+    pub fn shows(&self, folder: &Path, new: &Path) -> io::Result<bool> {
+        if self.same_place(folder, new) {
+            return Ok(false);
+        }
+        match self.metadata(&folder.join(new.file_name().unwrap_or_default()), false) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            // Some servers don't say why. But not knowing must not count as a no.
+            Err(e) if disconnected_server(&e).is_some() => Err(e),
+            Err(e) => self.metadata(folder, false).map(|_| false).map_err(|_| e),
+        }
     }
 
-    /// Whether `path` is inside the folder `folder`. `path` itself needn't exist.
-    pub fn contains(&self, folder: &Path, path: &Path) -> bool {
+    /// Whether a new folder at `probe` is also in `folder`.
+    fn shows_probe(&self, folder: &Path, probe: &Path) -> io::Result<bool> {
+        self.create_private_dir(probe)?;
+        let shown = self.shows(folder, probe);
+        let _ = self.remove_dir(probe);
+        shown
+    }
+
+    /// Whether two folders in different places are the same one, which only a new item in it shows.
+    pub fn same_folder(&self, a: &Path, b: &Path) -> io::Result<bool> {
+        self.shows_probe(a, &crate::ops::temporary_name(&b.join("x")))
+    }
+
+    /// Whether `path` is inside the folder `folder`. `path` itself needn't exist. Fails only if a
+    /// connection is needed.
+    pub fn contains(&self, folder: &Path, path: &Path) -> io::Result<bool> {
         if !address::is_remote(folder) && !address::is_remote(path) {
-            return store::contains(folder, path);
+            return Ok(store::contains(folder, path));
         }
-        let Some(parent) = path.parent() else { return false };
-        let (Some(outer), Some(inner)) = (self.real(folder), self.real(parent)) else {
-            return false;
+        let unknown = |e| if disconnected_server(&e).is_some() { Err(e) } else { Ok(false) };
+        let Some(parent) = path.parent() else { return Ok(false) };
+        let outer = match self.real(folder) {
+            Ok(outer) => outer,
+            Err(e) => return unknown(e),
         };
-        let Some(rest) = inner.strip_prefix(&outer[..]) else { return false };
+        let inner = match self.real(parent) {
+            Ok(inner) => inner,
+            Err(e) => return unknown(e),
+        };
+        let Some(rest) = inner.strip_prefix(&outer[..]) else { return Ok(false) };
         if !(rest.is_empty() || rest.starts_with(b"/") || outer.ends_with(b"/")) {
-            return false;
+            return Ok(false);
         }
         if self.same_account(folder, path) {
-            return true;
+            return Ok(true);
         }
         // The same path, but perhaps on another computer. A new folder shows whether it is.
-        let probe = crate::ops::temporary_name(path);
-        if self.create_private_dir(&probe).is_err() {
-            return false;
-        }
         let mut place = folder.to_path_buf();
         place.extend(rest.split(|&b| b == b'/').filter_map(address::name));
-        let same = self.shows(&place, &probe);
-        let _ = self.remove_dir(&probe);
-        same
+        self.shows_probe(&place, &crate::ops::temporary_name(path)).or_else(unknown)
     }
 }

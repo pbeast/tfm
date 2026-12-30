@@ -613,6 +613,18 @@ impl App {
         self.follow(id);
     }
 
+    /// Ends all operations before tfm quits.
+    /// They get this long to remove unfinished copies, because a server may never answer.
+    pub fn finish(&mut self, patience: Duration) {
+        self.jobs.iter_mut().for_each(|r| r.job.cancel());
+        let start = Instant::now();
+        while start.elapsed() < patience && !self.jobs.iter().all(|r| r.job.is_finished()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.files.remotes().disconnect_all();
+        self.jobs.clear();
+    }
+
     fn cancel_job(&mut self, id: JobId) {
         if let Some(r) = self.jobs.iter_mut().find(|r| r.id == id) {
             r.question = None;
@@ -1676,6 +1688,9 @@ impl App {
             Reply::Close if self.server_asks() => self.stop_trip(),
             Reply::Close => {}
             Reply::RemoveServer(server) => self.remove_server(&server),
+            Reply::Servers { panel, from_places, name } => {
+                self.open_servers(panel, from_places, Some(&name));
+            }
             Reply::TrustServer => self.answer_server(Secret("yes".into()), None),
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),

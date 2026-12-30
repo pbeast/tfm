@@ -166,6 +166,11 @@ impl Client {
         Ok(Client { output: Mutex::new(output), waiting, next: AtomicU32::new(0), extensions })
     }
 
+    /// Ends all requests, also those that the server never answers.
+    pub fn close(&self) {
+        lock(&self.waiting).take();
+    }
+
     pub fn is_closed(&self) -> bool {
         lock(&self.waiting).is_none()
     }
@@ -292,8 +297,12 @@ impl Client {
     }
 
     pub fn open(&self, path: &[u8]) -> io::Result<RemoteReader<'_>> {
+        let handle = self.open_with(path, READING, Attrs::default())?;
+        let size = self.on_path(FSTAT, &handle.id)?;
         Ok(RemoteReader {
-            handle: self.open_with(path, READING, Attrs::default())?,
+            handle,
+            size: Some(size),
+            received: 0,
             requested: 0,
             window: 2,
             requests: VecDeque::new(),
@@ -336,6 +345,9 @@ impl Drop for Handle<'_> {
 /// Reads a file from its start.
 pub struct RemoteReader<'a> {
     handle: Handle<'a>,
+    /// The request for the size of the file at the start.
+    size: Option<Pending>,
+    received: u64,
     /// Up to where the file was asked for.
     requested: u64,
     /// How many requests may be under way. Grows, so that small files take only a few.
@@ -367,7 +379,7 @@ impl RemoteReader<'_> {
             Err(e) if is_end(&e) => {
                 self.ended = true;
                 self.requests.clear();
-                return Ok(());
+                return self.check_size();
             }
             Err(e) => return Err(e),
         };
@@ -381,8 +393,24 @@ impl RemoteReader<'_> {
             self.requests.push_front(rest);
         }
         self.data = data.to_vec();
+        self.received += u64::from(got);
         self.used = 0;
         Ok(())
+    }
+
+    /// Fails if the server has ended the file before its end. A file may shrink or grow meanwhile,
+    /// and some servers don't tell its size.
+    fn check_size(&mut self) -> io::Result<()> {
+        let size = |request: Pending| Fields(&request.wait(ATTRS)?).attrs().map(|a| a.size);
+        let expected = self.size.take().and_then(|r| size(r).ok().flatten()).unwrap_or(0);
+        if self.received >= expected {
+            return Ok(());
+        }
+        let now = size(self.handle.client.on_path(FSTAT, &self.handle.id)?)?;
+        if now.is_some_and(|now| self.received >= now) {
+            return Ok(());
+        }
+        Err(io::Error::other("The server ended the file too early."))
     }
 }
 

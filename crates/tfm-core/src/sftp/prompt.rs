@@ -3,8 +3,9 @@
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prompt {
-    /// The server isn't known yet.
+    /// The server isn't known yet. It can also be one on the way to the one to connect to.
     HostKey {
+        host: String,
         key_type: String,
         fingerprint: String,
     },
@@ -31,10 +32,17 @@ pub fn parse(text: &str, user: &str, host: &str) -> Prompt {
 }
 
 fn host_key(text: &str) -> Option<Prompt> {
+    // With the address in parentheses, and a port other than 22 as in "[web]:2222".
+    let host = text.strip_prefix("The authenticity of host '")?.split_once("' can't be")?.0;
+    let host = host.split_once(" (").map_or(host, |(host, _)| host);
     let (key_type, rest) = text.lines().find_map(|line| line.split_once(" key fingerprint is"))?;
     let fingerprint = rest.trim_start_matches(':').trim().trim_end_matches('.');
     let known = fingerprint.starts_with("SHA256:") || fingerprint.starts_with("MD5:");
-    known.then(|| Prompt::HostKey { key_type: key_type.into(), fingerprint: fingerprint.into() })
+    known.then(|| Prompt::HostKey {
+        host: host.into(),
+        key_type: key_type.into(),
+        fingerprint: fingerprint.into(),
+    })
 }
 
 fn is_password(text: &str, user: &str, host: &str) -> bool {
@@ -72,7 +80,8 @@ mod tests {
     #[test]
     fn reads_the_questions_of_openssh_10_6() {
         let fingerprint = "SHA256:rpMH9TZRm40XoGffKYGMAeyTOhEeFpAFrIPk+jBtxIA".to_string();
-        let host_key = Prompt::HostKey { key_type: "ED25519".into(), fingerprint };
+        let host = "[127.0.0.1]:4501".to_string();
+        let host_key = Prompt::HostKey { host, key_type: "ED25519".into(), fingerprint };
         assert_eq!(ask(HOST_KEY), host_key);
         assert_eq!(ask("pavel@127.0.0.1's password: "), Prompt::Password);
         assert_eq!(ask("(pavel@127.0.0.1) Password: "), Prompt::Password);

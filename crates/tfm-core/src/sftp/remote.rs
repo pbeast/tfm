@@ -2,7 +2,7 @@
 
 use super::address::{name, split};
 use super::client::{Attrs, Client};
-use super::{Connection, lost};
+use super::{Connection, SetAside, lost, lost_with, set_aside};
 use crate::files::{FileKind, Listing, Meta, ReadWith, Source, Stamp};
 use crate::panel::{Entry, Kind};
 use crate::platform::CopyProgress;
@@ -57,8 +57,16 @@ impl RemoteFs {
         f(client, &there).map_err(|e| {
             let ours = e.kind() == io::ErrorKind::ConnectionAborted && client.is_closed();
             // An error of another server passes through here when copying from one to the other.
-            if ours && super::disconnected_server(&e).is_none() { lost(&self.server) } else { e }
+            if !ours || super::disconnected_server(&e).is_some() {
+                return e;
+            }
+            lost_with(&self.server, set_aside(&e).map(Path::to_path_buf))
         })
+    }
+
+    /// The path `there` without links. `path` is for the error.
+    pub(crate) fn real_path(&self, path: &Path, there: &[u8]) -> io::Result<Vec<u8>> {
+        self.on(path, |client, _| client.real_path(there))
     }
 
     /// Gives something new its permissions and date. Some servers can't do that, for example those
@@ -81,16 +89,17 @@ impl RemoteFs {
         if client.lstat(to).is_err() {
             return client.rename(from, to);
         }
-        let aside = crate::ops::temporary_name(Path::new("x"));
-        let aside = joined(parent(to).unwrap_or(b"/"), aside.as_os_str().as_encoded_bytes());
-        client.rename(to, &aside)?;
+        let name = crate::ops::temporary_name(Path::new("x"));
+        let aside = joined(parent(to).unwrap_or(b"/"), name.as_os_str().as_encoded_bytes());
+        let set_aside = |e: io::Error| io::Error::new(e.kind(), SetAside { reason: e, name });
+        if let Err(e) = client.rename(to, &aside) {
+            // Without a reply, it may have happened.
+            return Err(if client.is_closed() { set_aside(e) } else { e });
+        }
         if let Err(e) = client.rename(from, to) {
             return Err(match client.rename(&aside, to) {
                 Ok(()) => e,
-                Err(_) => {
-                    let aside = String::from_utf8_lossy(&aside);
-                    io::Error::new(e.kind(), format!("{e} The old file is now {aside}."))
-                }
+                Err(_) => set_aside(e),
             });
         }
         // The new file is in place, so this is no reason to call it a failure.

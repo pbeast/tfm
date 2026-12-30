@@ -493,12 +493,14 @@ impl App {
                         (text, "Forget", 'f')
                     }
                 };
+                let back =
+                    Reply::Servers { panel, from_places, name: server.address().to_string() };
                 self.dialog = Some(Dialog::Choice(Choice {
                     title: format!("{label} server"),
                     lines: vec![text],
                     buttons: vec![
                         button(label, key, Reply::RemoveServer(Box::new(server))),
-                        button("Cancel", 'c', Reply::Close),
+                        button("Cancel", 'c', back),
                     ],
                     focus: 1,
                     vertical: false,
@@ -692,12 +694,19 @@ fn question(ask: &Ask, save: Option<bool>, wrong: bool) -> Dialog {
     let server = &ask.resolved;
     let place = display(format!("{}@{}", server.user, server.host).as_ref());
     let title = match &ask.prompt {
-        Prompt::HostKey { key_type, fingerprint } => {
+        Prompt::HostKey { host, key_type, fingerprint } => {
             let key = display(format!("{key_type} key {fingerprint}").as_ref());
+            // A port is written as in "[web]:2222".
+            let name = host.strip_prefix('[').and_then(|h| h.rsplit_once("]:"));
+            let name = name.map_or(&**host, |(name, _)| name);
+            let mut who = display(host.as_ref());
+            if !name.eq_ignore_ascii_case(&server.host) {
+                who.push_str(&format!(", on the way to {}", display(server.host.as_ref())));
+            }
             return Dialog::Choice(Choice {
                 title: "Unknown server".into(),
                 lines: vec![
-                    display(server.host.as_ref()),
+                    who,
                     String::new(),
                     "This computer has never connected to this server. It identifies itself with:"
                         .into(),

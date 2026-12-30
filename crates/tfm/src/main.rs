@@ -103,6 +103,7 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
     ratatui::restore();
     if !app.jobs.is_empty() {
         println!("Cancelling running operations…");
+        app.finish(Duration::from_secs(5));
     }
     result
 }
