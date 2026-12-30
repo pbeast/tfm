@@ -79,6 +79,13 @@ Places
  +   Add the panel's folder to the favorites
  F6  Ctrl+X   Rename a favorite      F8  Ctrl+D   Remove a favorite
  Shift+↑↓     Move it; the first nine have the keys 1 to 9
+ 0   SFTP servers: Enter connects, + adds one, - disconnects,
+     F4 changes or saves one, F8 removes it
+
+Servers (SFTP)
+ cd sftp://name/folder   Open a folder on a server
+ cd ~                    Back to this computer
+ F8 deletes permanently there. F4 and commands don't work there
 
 Selection
  Ctrl+T  Ins  Shift+↑↓   Select
