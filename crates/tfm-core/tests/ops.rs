@@ -618,3 +618,21 @@ fn the_unfinished_zip_never_goes_into_itself() {
     }
     assert!(!to.exists() || !names(&to).iter().any(|n| n.contains(".partial")));
 }
+
+#[cfg(windows)]
+#[test]
+fn a_name_that_windows_cannot_store_is_an_error() {
+    let (_t, src, dst) = tree();
+    fs::write(dst.join("bc"), "old").unwrap();
+    // Not "b:c", which would be a file on the drive B.
+    for name in ["bc:d", "bc."] {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let to = Some(Destination::Exact(dst.join(name)));
+            let (s, asked) = run(kind, &[src.join("a")], to, &[Answer::Skip { all: false }]);
+            assert_eq!(s.skipped, 1);
+            assert!(format!("{asked:?}").contains("Windows can't store"), "{asked:?}");
+        }
+    }
+    assert_eq!((read(src.join("a")), read(dst.join("bc"))), ("a".into(), "old".into()));
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+}

@@ -2,6 +2,7 @@
 
 use crate::files::{Files, Listing};
 use crate::mask::{Mask, MaskMode, fold, quick_match};
+use crate::sftp::address;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -117,6 +118,11 @@ impl Panel {
         Some(self.path.join(&e.name))
     }
 
+    /// Whether the folder has something with this name, also if it is hidden.
+    pub fn has(&self, name: &OsStr) -> bool {
+        self.listing.entries.iter().any(|e| e.name == name)
+    }
+
     pub fn move_to(&mut self, index: usize) {
         self.cursor = index.min(self.len().saturating_sub(1));
     }
@@ -135,9 +141,9 @@ impl Panel {
 
     // --- Reading folders ---
 
-    fn read(&self, path: &Path) -> io::Result<Listing> {
-        let mut listing = self.files.list(path)?;
-        if path.parent().is_some() {
+    /// Adds the ".." entry, unless nothing is above the folder.
+    fn with_parent(path: &Path, mut listing: Listing) -> Listing {
+        if path.parent().is_some() && !address::is_top(path) {
             let parent = Entry {
                 name: "..".into(),
                 kind: Kind::Parent,
@@ -148,38 +154,48 @@ impl Panel {
             };
             listing.entries.insert(0, parent);
         }
-        Ok(listing)
+        listing
     }
 
     /// Opens a folder. On failure the panel stays as it was.
     pub fn open(&mut self, path: &Path) -> io::Result<()> {
-        let listing = self.read(path)?;
+        let listing = self.files.list(path)?;
+        self.show(path, listing);
+        Ok(())
+    }
+
+    /// Goes to a folder that has been read already.
+    pub fn show(&mut self, path: &Path, listing: Listing) {
         let came_from = (self.path.parent() == Some(path))
             .then(|| self.path.file_name().map(OsStr::to_os_string))
             .flatten();
         self.path = path.to_path_buf();
-        self.listing = listing;
+        self.listing = Panel::with_parent(path, listing);
         self.selected.clear();
         self.cursor = 0;
         self.arrange();
         if let Some(name) = came_from {
             self.move_to_name(&name);
         }
-        Ok(())
+    }
+
+    /// Shows what is in the folder now, keeping the cursor and selection.
+    pub fn refresh(&mut self, listing: Listing) {
+        let name = self.current().map(|e| e.name.clone());
+        self.listing = Panel::with_parent(&self.path, listing);
+        self.arrange();
+        if let Some(name) = name {
+            self.move_to_name(&name);
+        }
     }
 
     /// Rereads the folder, keeping the cursor and selection. If the folder is gone, opens the
     /// nearest one that still exists.
     pub fn reload(&mut self) -> io::Result<()> {
         let stamp = self.files.stamp(&self.path);
-        match self.read(&self.path) {
+        match self.files.list(&self.path) {
             Ok(listing) => {
-                let name = self.current().map(|e| e.name.clone());
-                self.listing = listing;
-                self.arrange();
-                if let Some(name) = name {
-                    self.move_to_name(&name);
-                }
+                self.refresh(listing);
                 Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {

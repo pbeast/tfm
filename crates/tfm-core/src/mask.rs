@@ -7,6 +7,11 @@ pub fn fold(s: &str) -> String {
     s.nfc().collect::<String>().to_lowercase()
 }
 
+/// Whether a name fits a pattern with `*` and `?`, where capitals matter.
+pub fn matches(pattern: &str, name: &str) -> bool {
+    matches_folded(pattern, name)
+}
+
 /// Matches an already folded name against an already folded pattern.
 fn matches_folded(pattern: &str, name: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();

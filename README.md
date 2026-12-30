@@ -42,6 +42,7 @@ Then start it with `tfm`, or with the folders to show: `tfm ~/Downloads ~/Docume
 - **Previews in the other panel.** Rendered Markdown, code with colours, pictures, certificates and folder sizes.
 - **Opens ZIP files like folders.** Look inside, copy in and out, rename and delete, and create new ones, with a password
   if you like.
+- **Opens SFTP servers in a panel.** Copy, move and view files there, with your own ssh configuration and keys.
 - **Keeps the command line at hand.** Just type: commands run in the folder of the active panel.
 - **Remembers your places.** Favorite folders and volumes are one key away.
 - **Looks the way you want.** It uses your terminal's colours, or one of 18 themes, from Catppuccin to Norton Commander.
@@ -79,6 +80,12 @@ Then start it with `tfm`, or with the folders to show: `tfm ~/Downloads ~/Docume
   easy to crack. File names stay visible either way.
 - **ZIP files don't keep Finder tags** and other extended attributes, so moving files into one loses them. Deleting
   inside a ZIP file is permanent.
+- **SFTP servers:** press F2 and then `0` for the list. It has the hosts of `~/.ssh/config`, which tfm never changes, and
+  those you add. Or type `cd sftp://name/folder`. tfm uses the `ssh` of your system; on Windows, you may have to
+  [install it first](docs/windows-sftp.md).
+- **On a server, deleting is permanent.** Editing files and running commands don't work there yet.
+- **Passwords** of servers are saved only if you ask for it, in the Keychain or Windows Credential Manager. After an
+  update of tfm, macOS may ask again for access to them: choose Always Allow.
 - **Settings** are in `~/.config/tfm/config.toml`, or `%APPDATA%\tfm\config.toml` on Windows.
 
 ## Licence

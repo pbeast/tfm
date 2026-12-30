@@ -8,10 +8,12 @@ mod packing;
 
 use crate::files::{FileKind, Files, Meta};
 use crate::pack::Protection;
+use crate::panel::Kind;
 use crate::platform::Platform;
+use crate::sftp::{address, disconnected_server, set_aside};
 use std::ffi::OsString;
 use std::fmt;
-use std::fs::{self, Metadata};
+use std::fs::Metadata;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -36,6 +38,8 @@ pub enum Destination {
     Into(PathBuf),
     /// Give the single source exactly this path.
     Exact(PathBuf),
+    /// Whichever of the two fits, for a place that takes time to look at.
+    Typed(PathBuf),
     /// Put the sources into a new ZIP file with exactly this path.
     Zip { path: PathBuf, protection: Option<Protection> },
 }
@@ -90,12 +94,7 @@ pub enum Question {
     },
     /// The new ZIP file exists. The answer is `Overwrite` or `Add`, if possible, `Rename` or
     /// `Cancel`.
-    ArchiveExists {
-        path: PathBuf,
-        info: FileInfo,
-        can_overwrite: bool,
-        can_add: bool,
-    },
+    ArchiveExists { path: PathBuf, info: FileInfo, can_overwrite: bool, can_add: bool },
     /// New files need the password of this archive. The answer is `Password` or `Cancel`.
     Password {
         path: PathBuf,
@@ -106,6 +105,8 @@ pub enum Question {
         path: PathBuf,
         message: String,
         choices: Choices,
+        /// The server to connect to before trying again, if that is the reason.
+        disconnected: Option<String>,
     },
 }
 
@@ -203,6 +204,9 @@ impl Job {
             overwrite_all: false,
             skip_conflicts: false,
             skip_errors: false,
+            skip_disconnected: false,
+            note: None,
+            left: Vec::new(),
             skipped: 0,
             nothing_packed: false,
             taken: Vec::new(),
@@ -247,6 +251,12 @@ impl Job {
     }
 }
 
+impl Job {
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+}
+
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancel();
@@ -278,6 +288,12 @@ struct Worker {
     overwrite_all: bool,
     skip_conflicts: bool,
     skip_errors: bool,
+    /// Asked about separately, because it is a problem of everything that follows.
+    skip_disconnected: bool,
+    /// What else to say about the next error.
+    note: Option<String>,
+    /// Unfinished copies that couldn't be removed.
+    left: Vec<PathBuf>,
     skipped: u64,
     nothing_packed: bool,
     /// What was moved out of archives, and still has to be removed there.
@@ -310,7 +326,18 @@ impl Talk {
 
 impl Worker {
     fn run(&mut self, request: Request) -> Result<(), Cancelled> {
-        let Request { kind, mut sources, destination } = request;
+        let Request { kind, mut sources, mut destination } = request;
+        if let Some(Destination::Typed(path)) = destination {
+            let looked = self.attempt(&path, |w| match w.files.metadata(&path, true) {
+                Ok(meta) => Ok(meta.is_dir()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            })?;
+            let Some(folder) = looked else { return Ok(()) };
+            let folder = folder || sources.len() > 1;
+            destination =
+                Some(if folder { Destination::Into(path) } else { Destination::Exact(path) });
+        }
         let leaving = match kind {
             OpKind::Move => self.open_sources(&sources, destination.as_ref())?,
             _ => Vec::new(),
@@ -324,6 +351,9 @@ impl Worker {
                 for path in &sources {
                     self.enter(path)?;
                     self.attempt(path, |w| {
+                        if address::is_remote(path) {
+                            return Err(io::Error::other("A server has no Trash."));
+                        }
                         if w.files.is_inside(path) {
                             return Err(io::Error::other("A ZIP file has no Trash."));
                         }
@@ -345,11 +375,24 @@ impl Worker {
                 let (inside, outside): (Vec<_>, Vec<_>) =
                     sources.into_iter().partition(|p| self.files.is_inside(p));
                 for path in &outside {
-                    self.attempt(path, |_| fs::create_dir_all(path))?;
+                    self.attempt(path, |w| {
+                        // On the disk, the user has been told already.
+                        if address::is_remote(path) && w.files.metadata(path, false).is_ok() {
+                            return Err(io::Error::other("This name already exists."));
+                        }
+                        w.files.create_dirs(path)
+                    })?;
                 }
                 self.make_dirs_inside(&inside)?;
             }
             (OpKind::Copy | OpKind::Move, None) => {}
+            (OpKind::Copy | OpKind::Move, Some(Destination::Zip { path, .. }))
+                if address::is_remote(&path) =>
+            {
+                let text = "A ZIP file can't be created on a server. Create it on this computer \
+                    and copy it.";
+                return Err(self.stop(&path, text.into()));
+            }
             (OpKind::Copy | OpKind::Move, Some(Destination::Zip { path, protection })) => {
                 self.pack(&sources, path, protection, kind == OpKind::Move)?;
             }
@@ -361,16 +404,20 @@ impl Worker {
             (OpKind::Copy | OpKind::Move, Some(destination)) => {
                 let folder = match &destination {
                     Destination::Into(dir) => Some(dir.as_path()),
-                    Destination::Exact(path) | Destination::Zip { path, .. } => path.parent(),
+                    Destination::Exact(path)
+                    | Destination::Typed(path)
+                    | Destination::Zip { path, .. } => path.parent(),
                 };
                 if let Some(dir) = folder
-                    && self.attempt(dir, |_| fs::create_dir_all(dir))?.is_none()
+                    && self.attempt(dir, |w| w.files.create_dirs(dir))?.is_none()
                 {
                     return Ok(());
                 }
                 let target = |src: &Path| match &destination {
                     Destination::Into(dir) => dir.join(src.file_name().unwrap_or_default()),
-                    Destination::Exact(path) | Destination::Zip { path, .. } => path.clone(),
+                    Destination::Exact(path)
+                    | Destination::Typed(path)
+                    | Destination::Zip { path, .. } => path.clone(),
                 };
                 let moving = kind == OpKind::Move;
                 if moving {
@@ -379,7 +426,7 @@ impl Worker {
                     for src in sources {
                         self.enter(&src)?;
                         if self.files.is_inside(&src)
-                            || self.platform.rename(&src, &target(&src), false).is_err()
+                            || self.files.rename(&src, &target(&src), false).is_err()
                         {
                             rest.push(src);
                         }
@@ -418,11 +465,30 @@ impl Worker {
 
     /// Reports an error. Returns true to retry, false to skip.
     fn failed(&mut self, path: &Path, message: String) -> Step {
+        self.failed_without(path, message, None)
+    }
+
+    fn failed_with(&mut self, path: &Path, e: &io::Error) -> Step {
+        let mut message = self.platform.explain_error(path, e);
+        if let Some(note) = self.note.take() {
+            message = format!("{message}\n{note}");
+        }
+        self.failed_without(path, message, disconnected_server(e).map(String::from))
+    }
+
+    fn failed_without(
+        &mut self,
+        path: &Path,
+        message: String,
+        disconnected: Option<String>,
+    ) -> Step {
         self.check()?;
-        if !self.skip_errors {
-            let choices = Choices::RetryOrSkip;
-            match self.ask(Question::Error { path: path.to_path_buf(), message, choices })? {
+        let lost = disconnected.is_some();
+        if !(if lost { self.skip_disconnected } else { self.skip_errors }) {
+            let (path, choices) = (path.to_path_buf(), Choices::RetryOrSkip);
+            match self.ask(Question::Error { path, message, choices, disconnected })? {
                 Answer::Retry => return Ok(true),
+                Answer::Skip { all } if lost => self.skip_disconnected = all,
                 Answer::Skip { all } => self.skip_errors = all,
                 _ => {}
             }
@@ -441,8 +507,7 @@ impl Worker {
             match f(self) {
                 Ok(value) => return Ok(Some(value)),
                 Err(e) => {
-                    let message = self.platform.explain_error(path, &e);
-                    if !self.failed(path, message)? {
+                    if !self.failed_with(path, &e)? {
                         return Ok(None);
                     }
                 }
@@ -465,13 +530,33 @@ impl Worker {
                     p.bytes_total += meta.size;
                 }
             });
-            if meta.is_dir()
-                && let Ok(children) = self.files.children(&path)
-            {
+            if !meta.is_dir() {
+                continue;
+            }
+            if address::is_remote(&path) {
+                self.count_remote(path)?;
+            } else if let Ok(children) = self.files.children(&path) {
                 stack.extend(children);
             }
         }
         self.update(|p| p.counting = false);
+        Ok(())
+    }
+
+    /// Counts what is in a folder on a server. Its list says everything, so that not every file
+    /// takes a request of its own.
+    fn count_remote(&self, folder: PathBuf) -> Result<(), Cancelled> {
+        let mut stack = vec![folder];
+        while let Some(folder) = stack.pop() {
+            self.check()?;
+            let Ok(listing) = self.files.list(&folder) else { continue };
+            self.update(|p| {
+                p.items_total += listing.entries.len() as u64;
+                p.bytes_total += listing.entries.iter().map(|e| e.size).sum::<u64>();
+            });
+            let folders = listing.entries.iter().filter(|e| e.kind == Kind::Dir);
+            stack.extend(folders.map(|e| folder.join(&e.name)));
+        }
         Ok(())
     }
 
@@ -500,9 +585,9 @@ impl Worker {
                 complete &= self.delete(&child)?;
             }
             // A folder with skipped items stays; that isn't another error.
-            complete && self.attempt(path, |_| fs::remove_dir(path))?.is_some()
+            complete && self.attempt(path, |w| w.files.remove_dir(path))?.is_some()
         } else {
-            self.attempt(path, |_| remove_file(path))?.is_some()
+            self.attempt(path, |w| w.files.remove_file(path))?.is_some()
         };
         self.item_done(&meta);
         Ok(done)
@@ -516,7 +601,7 @@ impl Worker {
             self.taken.push(path.to_path_buf());
             return Ok(());
         }
-        if is_dir { fs::remove_dir(path) } else { remove_file(path) }
+        if is_dir { self.files.remove_dir(path) } else { self.files.remove_file(path) }
     }
 
     fn transfer(&mut self, src: &Path, mut dst: PathBuf, moving: bool) -> Step {
@@ -524,18 +609,30 @@ impl Worker {
         let Some(meta) = self.attempt(src, |w| w.files.metadata(src, false))? else {
             return Ok(false);
         };
-        if meta.is_dir() && contains(src, &dst) {
+        let inside = match meta.is_dir() {
+            true => self.attempt(src, |w| w.files.contains(src, &dst))?,
+            false => Some(false),
+        };
+        let Some(inside) = inside else { return Ok(false) };
+        if inside {
             let message = "A folder can't be copied or moved into itself.".to_string();
             while self.failed(src, message.clone())? {}
             return Ok(false);
         }
         let mut replace = false;
+        let mut aside = None;
         loop {
-            if !replace && let Ok(existing) = dst.symlink_metadata() {
-                if self.platform.same_file(src, &dst) {
+            // First, because Windows would find another file or folder under such a name.
+            if let Err(e) = self.files.check_name(&dst) {
+                while self.failed(src, e.to_string())? {}
+                return Ok(false);
+            }
+            if !replace && let Ok(existing) = self.files.metadata(&dst, false) {
+                if self.files.same_file(src, &dst) {
                     // Changing only the case of a name finds the source itself on macOS and Windows.
-                    if moving && src != dst && differs_in_case_only(src, &dst) {
-                        let renamed = self.attempt(src, |_| fs::rename(src, &dst))?;
+                    let renamed = src != dst && self.files.same_place(src, &dst);
+                    if moving && renamed && differs_in_case_only(src, &dst) {
+                        let renamed = self.attempt(src, |w| w.files.rename(src, &dst, true))?;
                         self.item_done(&meta);
                         return Ok(renamed.is_some());
                     }
@@ -556,7 +653,11 @@ impl Worker {
             }
 
             if moving && !self.files.is_inside(src) {
-                match self.platform.rename(src, &dst, replace) {
+                let renamed = self
+                    .put_back(&mut aside, &dst)
+                    .and_then(|()| self.files.rename(src, &dst, replace));
+                self.after_replacing(&mut aside, &dst, renamed.as_ref().err());
+                match renamed {
                     Ok(()) => {
                         self.item_done(&meta);
                         return Ok(true);
@@ -564,8 +665,7 @@ impl Worker {
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists && !replace => continue,
                     Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
                     Err(e) => {
-                        let message = self.platform.explain_error(src, &e);
-                        if self.failed(src, message)? {
+                        if self.failed_with(src, &e)? {
                             continue;
                         }
                         return Ok(false);
@@ -582,12 +682,52 @@ impl Worker {
         }
     }
 
+    /// Gives a file that was to be replaced its name again, after replacing it failed halfway.
+    fn put_back(&mut self, aside: &mut Option<PathBuf>, dst: &Path) -> io::Result<()> {
+        let Some(old) = aside.as_deref() else { return Ok(()) };
+        match self.files.rename(old, dst, false) {
+            // Then it still has its name, or the new file is there already.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                self.note_aside(old);
+                return Err(e);
+            }
+            _ => {}
+        }
+        *aside = None;
+        Ok(())
+    }
+
+    /// Remembers where the old file is if replacing it has failed, or else removes it.
+    fn after_replacing(
+        &mut self,
+        aside: &mut Option<PathBuf>,
+        dst: &Path,
+        error: Option<&io::Error>,
+    ) {
+        let Some(e) = error else {
+            self.left.extend(aside.take().filter(|old| self.files.discard(old).is_err()));
+            return;
+        };
+        if let Some(name) = set_aside(e) {
+            *aside = Some(dst.with_file_name(name));
+        }
+        if let Some(old) = aside {
+            self.note_aside(old);
+        }
+    }
+
+    fn note_aside(&mut self, old: &Path) {
+        let name = old.file_name().unwrap_or_default().to_string_lossy();
+        self.note = Some(format!("The old file may now have the name {name}"));
+    }
+
     /// Whether something in an archive would replace that archive itself.
     fn reads_from(&self, src: &Path, dst: &Path) -> bool {
         self.files.is_inside(src)
             && self.files.archive_of(src).is_some_and(|(archive, _)| {
-                self.platform.same_file(&archive, dst)
-                    || archive.canonicalize().is_ok_and(|a| self.platform.same_file(&a, dst))
+                self.files.same_file(&archive, dst)
+                    || archive.canonicalize().is_ok_and(|a| self.files.same_file(&a, dst))
             })
     }
 
@@ -647,7 +787,23 @@ impl Worker {
         let Some(children) = self.attempt(src, |w| w.files.children(src))? else {
             return Ok(false);
         };
-        if !merge && self.attempt(dst, |_| create_private_dir(dst))?.is_none() {
+        // A server can have several names, or be this computer. Then everything would seem to be
+        // there already, and empty folders would be removed. What is below needs no check.
+        let top = src.parent() == Some(&self.root);
+        if moving && merge && top && !self.files.is_inside(src) && !self.files.same_place(src, dst)
+        {
+            let checked = self.attempt(src, |w| match w.files.same_folder(src, dst)? {
+                true => {
+                    let text = "The source and the destination are the same folder.";
+                    Err(io::Error::other(text))
+                }
+                false => Ok(()),
+            })?;
+            if checked.is_none() {
+                return Ok(false);
+            }
+        }
+        if !merge && self.attempt(dst, |w| w.files.create_private_dir(dst))?.is_none() {
             return Ok(false);
         }
         let mut complete = true;
@@ -680,7 +836,15 @@ impl Worker {
             return Ok(Some(false));
         }
         let before = lock_progress(&self.shared).bytes_done;
+        // Something elsewhere could be the same file, which only shows once there is a new one.
+        let elsewhere = !self.files.is_inside(src) && !self.files.same_place(src, dst);
+        let suspicious =
+            elsewhere && (src.file_name() == dst.file_name() || differs_in_case_only(src, dst));
+        let mut aside = None;
         let published = self.attempt(src, |w| {
+            // There may be a new connection now.
+            w.left.retain(|tmp| w.files.discard(tmp).is_err());
+            w.put_back(&mut aside, dst)?;
             let tmp = temporary_name(dst);
             let shared = w.shared.clone();
             let result = w
@@ -694,11 +858,25 @@ impl Worker {
                     if shared.cancel.load(Ordering::Relaxed) {
                         return Err(io::Error::other("cancelled"));
                     }
-                    w.platform.publish(&tmp, dst, replace)
+                    if suspicious
+                        && let Some(folder) = src.parent()
+                        && w.files.shows(folder, &tmp)?
+                    {
+                        let text = "The source and the destination are the same file.";
+                        return Err(io::Error::other(text));
+                    }
+                    w.files.publish(&tmp, dst, replace)
                 });
+            w.after_replacing(&mut aside, dst, result.as_ref().err());
             // After a successful rename there is nothing left at the temporary name.
-            if result.is_err() {
-                w.platform.discard(&tmp);
+            if result.is_err() && w.files.discard(&tmp).is_err() {
+                let name = tmp.file_name().unwrap_or_default().to_string_lossy();
+                let text = format!("An unfinished copy is left: {name}");
+                w.note = Some(match w.note.take() {
+                    Some(note) => format!("{note}\n{text}"),
+                    None => text,
+                });
+                w.left.push(tmp);
             }
             w.update(|p| p.bytes_done = before);
             match result {
@@ -721,27 +899,7 @@ impl Worker {
     }
 }
 
-fn remove_file(path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileTypeExt;
-        if path.symlink_metadata()?.file_type().is_symlink_dir() {
-            return fs::remove_dir(path);
-        }
-    }
-    fs::remove_file(path)
-}
-
-/// Creates a folder only the user can read, until the source's permissions are copied to it.
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    #[allow(unused_mut)]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(path)
-}
-
-fn temporary_name(dst: &Path) -> PathBuf {
+pub(crate) fn temporary_name(dst: &Path) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     dst.with_file_name(format!(".tfm-{}-{n}.partial", std::process::id()))
@@ -750,13 +908,4 @@ fn temporary_name(dst: &Path) -> PathBuf {
 fn differs_in_case_only(a: &Path, b: &Path) -> bool {
     let fold = |p: &Path| p.file_name().map(|n| crate::mask::fold(&n.to_string_lossy()));
     fold(a) == fold(b)
-}
-
-/// Whether `dst` is inside the folder `src`. `dst` itself needn't exist.
-fn contains(src: &Path, dst: &Path) -> bool {
-    let (Ok(src), Some(Ok(parent))) = (src.canonicalize(), dst.parent().map(Path::canonicalize))
-    else {
-        return false;
-    };
-    parent.starts_with(src)
 }

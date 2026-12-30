@@ -14,5 +14,8 @@ pub mod panel;
 pub mod platform;
 pub mod preview;
 pub mod render;
+pub mod secrets;
+pub mod sftp;
+pub mod store;
 pub mod theme;
 pub mod viewer;

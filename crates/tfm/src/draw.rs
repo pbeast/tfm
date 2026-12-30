@@ -3,13 +3,14 @@
 
 use crate::app::{App, PanelView, PreviewView, RunningJob};
 use crate::commands::key_name;
-use crate::dialog::{Choice, Dialog, InputDialog, Purpose, Settings, SettingsFocus};
+use crate::dialog::{Choice, Dialog, InputDialog, Purpose, SecretDialog, Settings, SettingsFocus};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::images::Images;
 use crate::input::TextInput;
 use crate::paint::{self, Part};
 use crate::palette::Palette;
-use crate::places::Places;
+use crate::places::{Places, click_key};
+use crate::servers::{Field, Group, ServerForm, Servers, TEXT_FIELDS};
 use crate::transfer::{TransferDialog, TransferFocus};
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -18,12 +19,15 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
 use std::path::Path;
+use tfm_core::files::FileKind;
 use tfm_core::highlight;
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::OpKind;
 use tfm_core::pack::Encryption;
 use tfm_core::panel::{Entry, Kind, SortKey, display};
 use tfm_core::preview::{Content, FolderInfo, MAX_BYTES, Piece, Preview};
+use tfm_core::secrets::STORE_NAME;
+use tfm_core::sftp::address;
 use tfm_core::theme::{TERMINAL, Theme};
 use tfm_core::viewer::Row;
 use unicode_width::UnicodeWidthStr;
@@ -75,6 +79,13 @@ Places
  +   Add the panel's folder to the favorites
  F6  Ctrl+X   Rename a favorite      F8  Ctrl+D   Remove a favorite
  Shift+↑↓     Move it; the first nine have the keys 1 to 9
+ 0   SFTP servers: Enter connects, + adds one, - disconnects,
+     F4 changes or saves one, F8 removes it
+
+Servers (SFTP)
+ cd sftp://name/folder   Open a folder on a server
+ cd ~                    Back to this computer
+ F8 deletes permanently there. F4 and commands don't work there
 
 Selection
  Ctrl+T  Ins  Shift+↑↓   Select
@@ -126,6 +137,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Dialog::Choice(c)) => app.buttons = draw_choice(f, c),
         Some(Dialog::Settings(s)) => app.buttons = draw_settings(f, s, app.theme.as_ref()),
         Some(Dialog::Places(p)) => app.buttons = draw_places(f, p),
+        Some(Dialog::Servers(s)) => app.buttons = draw_servers(f, s),
+        Some(Dialog::ServerForm(form)) => app.buttons = draw_server_form(f, form, show),
         Some(Dialog::Help { scroll }) => {
             draw_help(f, *scroll);
             // Any key closes the help, and so does a click anywhere.
@@ -136,6 +149,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 app.buttons = draw_opening(f, &opening.archive);
             }
         }
+        Some(Dialog::Connecting) => {
+            if let Some(server) = app.remote.waiting_for() {
+                let connected = app.files.remotes().is_connected(server);
+                app.buttons = draw_connecting(f, server, connected);
+            }
+        }
+        Some(Dialog::Secret(d)) => app.buttons = draw_secret(f, d, show),
         Some(Dialog::Progress(id)) => {
             let id = *id;
             if let Some(r) = app.job(id) {
@@ -176,7 +196,10 @@ fn draw_main(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
             }
             preview => {
                 let focused = i == app.active && !preview.as_ref().is_some_and(|v| v.focused);
-                draw_panel(f, &mut app.panels[i], i == app.active, focused, area);
+                let disconnected = address::split(app.panels[i].panel.path())
+                    .is_some_and(|(server, _)| !app.files.remotes().is_connected(&server));
+                let view = &mut app.panels[i];
+                draw_panel(f, view, i == app.active, focused, disconnected, area);
             }
         }
     }
@@ -303,11 +326,20 @@ fn percent(r: &RunningJob) -> Option<u16> {
     (!p.counting && total > 0).then(|| (done as f64 / total as f64 * 100.0).min(100.0) as u16)
 }
 
-fn draw_panel(f: &mut Frame, view: &mut PanelView, active: bool, focused: bool, area: Rect) {
+fn draw_panel(
+    f: &mut Frame,
+    view: &mut PanelView,
+    active: bool,
+    focused: bool,
+    disconnected: bool,
+    area: Rect,
+) {
     let panel = &view.panel;
     let border = if focused { Style::new().fg(ACCENT) } else { DIM };
     let inner_width = area.width.saturating_sub(2) as usize;
-    let path = shorten(&display(panel.path().as_os_str()), inner_width.saturating_sub(4));
+    let state = if disconnected { " (disconnected)" } else { "" };
+    let room = inner_width.saturating_sub(4 + state.len());
+    let path = shorten(&address::show(panel.path()), room) + state;
     let title_style = if focused { CURSOR.add_modifier(Modifier::BOLD) } else { Style::new() };
     let sort = match panel.sort {
         SortKey::Name => "name",
@@ -455,6 +487,28 @@ fn draw_preview(
                 lines.extend(text.lines().map(|l| Line::from(l).style(DIM)));
                 (lines, "file".into())
             }
+            Content::Remote(meta) => {
+                let what = match meta.kind {
+                    FileKind::Dir => "folder",
+                    FileKind::File => "file",
+                    FileKind::Link => "link",
+                    FileKind::Special => "special file",
+                };
+                let mut lines = Vec::new();
+                if meta.kind == FileKind::File {
+                    lines.push(detail("Size", bytes_text(meta.size)));
+                }
+                lines.push(detail("Modified", meta.modified.map(full_time).unwrap_or_default()));
+                if let Some(mode) = meta.mode {
+                    lines.push(detail("Permissions", permissions(mode)));
+                }
+                if meta.kind == FileKind::File {
+                    let text = "On a server, so there is no preview.\nF3 downloads and shows it.";
+                    lines.push(Line::default());
+                    lines.extend(text.lines().map(|l| Line::from(l).style(DIM)));
+                }
+                (lines, format!("{what} on a server"))
+            }
             Content::NotDownloaded => {
                 let text = "Only in the cloud. Open it to download it.";
                 let mut lines = file_lines(preview);
@@ -515,6 +569,14 @@ fn last_top(lines: &[Vec<Piece>], area: Rect) -> usize {
 
 fn detail(name: &str, value: String) -> Line<'static> {
     Line::from(vec![Span::from(format!("{name:<10}")).style(DIM), value.into()])
+}
+
+/// As `ls` shows them, and as `chmod` wants them.
+fn permissions(mode: u32) -> String {
+    let letters = "rwxrwxrwx".chars().enumerate();
+    let text: String =
+        letters.map(|(i, c)| if mode & (0o400 >> i) != 0 { c } else { '-' }).collect();
+    format!("{text} ({mode:03o})")
 }
 
 fn bytes_text(bytes: u64) -> String {
@@ -630,7 +692,7 @@ fn draw_text_input(f: &mut Frame, input: &TextInput, area: Rect, style: Style, s
 }
 
 fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
-    let path = display(app.panel().path().as_os_str());
+    let path = address::show(app.panel().path());
     let prompt = format!("{}> ", shorten(&path, area.width as usize / 3));
     let [left, right] =
         Layout::horizontal([Constraint::Length(prompt.width() as u16), Constraint::Min(1)])
@@ -638,7 +700,13 @@ fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Span::from(prompt).style(DIM), left);
     let cursor = match &app.dialog {
         // The dialog's field has the cursor.
-        Some(Dialog::Input(_) | Dialog::Transfer(_) | Dialog::Palette(_)) => Cursor::Hidden,
+        Some(
+            Dialog::Input(_)
+            | Dialog::Transfer(_)
+            | Dialog::Palette(_)
+            | Dialog::Secret(_)
+            | Dialog::ServerForm(_),
+        ) => Cursor::Hidden,
         _ => cursor(app),
     };
     draw_text_input(f, &app.command, right, Style::new(), cursor);
@@ -911,23 +979,158 @@ fn draw_places(f: &mut Frame, p: &Places) -> Vec<(Rect, KeyEvent)> {
             v.space.map(|(free, total)| format!("{:>6} free of {:>6}", size(free), size(total)));
         (&v.name, space.unwrap_or_default())
     });
-    // Headings are lines without a row.
-    let mut lines = Vec::new();
+    let mut lines: Vec<MenuLine> = Vec::new();
     for (row, (name, detail)) in favorites.chain(volumes).enumerate() {
         if row == p.favorites.len() {
-            lines.push((None, "Volumes".into(), String::new()));
+            lines.push(MenuLine::Rule("Volumes"));
         } else if row == 0 {
-            lines.push((None, "Favorites".into(), String::new()));
+            lines.push(MenuLine::Rule("Favorites"));
         }
-        lines.push((Some(row), fit(&display(name.as_ref()), NAME), detail));
+        let text = format!("{}  {detail}", fit(&display(name.as_ref()), NAME));
+        lines.push(MenuLine::Row(row, p.hotkey(row).unwrap_or(' '), text));
     }
+    lines.push(MenuLine::Rule(""));
+    lines.push(MenuLine::Row(p.servers_row(), '0', "SFTP servers…".into()));
     let side = ["left", "right"][p.panel];
     let title = format!("Places for the {side} panel");
+    let mut keys = vec![("+ Add this folder", KeyCode::Char('+'))];
+    if p.focus < p.favorites.len() {
+        keys.extend([("F6 Rename", KeyCode::F(6)), ("F8 Remove", KeyCode::F(8))]);
+    }
+    draw_menu(f, &title, &p.problems, lines, p.focus, &keys)
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_servers(f: &mut Frame, s: &Servers) -> Vec<(Rect, KeyEvent)> {
+    const NAME: usize = 24;
+    const DETAIL: usize = 32;
+    let mut lines: Vec<MenuLine> = Vec::new();
+    for (i, row) in s.rows.iter().enumerate() {
+        let heading = match row.group {
+            Group::SshConfig => "From ~/.ssh/config",
+            Group::Saved => "Saved in tfm",
+            Group::Connected => "Connected",
+        };
+        if i == 0 || s.rows[i - 1].group != row.group {
+            lines.push(MenuLine::Rule(heading));
+        }
+        let name = fit(&display(row.title().as_ref()), NAME);
+        let detail = fit(&display(row.detail.as_ref()), DETAIL);
+        let mark = if row.connected { '●' } else { ' ' };
+        let key = Servers::hotkey(i).unwrap_or(' ');
+        lines.push(MenuLine::Row(i, key, format!("{name}  {detail} {mark}")));
+    }
+    if lines.is_empty() {
+        lines.push(MenuLine::Note("There are no servers yet."));
+    }
+    let mut keys = vec![("+ New", KeyCode::Char('+'))];
+    if let Some(row) = s.rows.get(s.focus) {
+        let (edit, remove) = match row.group {
+            Group::Connected => ("F4 Save in tfm", "F8 Forget"),
+            _ => ("F4 Edit", "F8 Remove"),
+        };
+        keys.extend([(edit, KeyCode::F(4)), (remove, KeyCode::F(8))]);
+        if row.connected {
+            keys.push(("- Disconnect", KeyCode::Char('-')));
+        }
+    }
+    draw_menu(f, "SFTP servers", &s.problems, lines, s.focus, &keys)
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_server_form(f: &mut Frame, form: &ServerForm, cursor: Cursor) -> Vec<(Rect, KeyEvent)> {
+    const LABEL: u16 = 14;
+    let new = form.before.is_none();
+    let height = TEXT_FIELDS.len() as u16 + 3 + u16::from(!new);
+    let title = match form.unsaved {
+        true => "Save server",
+        false if new => "New server",
+        false => "Edit server",
+    };
+    let inner = frame(f, title, ACCENT, 70, height);
+    let mut lines = inner.rows();
+    let mut line = || lines.next().unwrap_or_default();
+    let mut places = Vec::new();
+    for field in TEXT_FIELDS {
+        let (label, empty) = match field {
+            Field::Name => ("Name", "the same as the host"),
+            Field::Host => ("Host", "name or address"),
+            Field::Port => ("Port", "from ~/.ssh/config, or 22"),
+            Field::User => ("User", "from ~/.ssh/config"),
+            Field::Key => ("Key file", "from ~/.ssh/config"),
+            _ => ("Start folder", "your home folder on the server"),
+        };
+        let row = line();
+        f.render_widget(label, row);
+        let value = part(row, LABEL, row.width);
+        let input = form.text(field);
+        if !form.fields().contains(&field) {
+            let text = format!("{}  (~/.ssh/config)", display(input.text().as_ref()));
+            f.render_widget(Span::from(text).style(DIM), value);
+            continue;
+        }
+        let focused = form.focus == field;
+        let cursor = if focused { cursor } else { Cursor::Hidden };
+        if input.is_empty() {
+            // After the cursor, so that it doesn't look like something typed.
+            f.render_widget(Span::from(empty).style(DIM), part(value, 2, value.width));
+            draw_text_input(f, input, part(value, 0, 1), Style::new().underlined(), cursor);
+        } else {
+            draw_text_input(f, input, value, Style::new().underlined(), cursor);
+        }
+        places.push((row, form.click_key(field).into()));
+    }
+    let style = |field| if form.focus == field { CURSOR } else { Style::new() };
+    if !new {
+        let mark = if form.forget { 'x' } else { ' ' };
+        let text = format!("[{mark}] Forget the saved password and passphrase");
+        let place = part(line(), 0, text.width() as u16);
+        f.render_widget(Span::styled(text, style(Field::Forget)), place);
+        places.push((place, form.click_key(Field::Forget).into()));
+    }
+    let gap = line();
+    if let Some(problem) = &form.problem {
+        f.render_widget(Span::from(problem.as_str()).fg(Color::Red).bold(), gap);
+    }
+    let _ = line();
+    let row = line();
+    let mut labels = vec![("[ Save ]", Field::Save), ("[ Cancel ]", Field::Cancel)];
+    if new {
+        labels.insert(0, ("[ Connect ]", Field::Connect));
+    }
+    let width: u16 = labels.iter().map(|l| l.0.width() as u16 + 2).sum();
+    let mut x = row.width.saturating_sub(width) / 2;
+    for (label, field) in labels {
+        let place = part(row, x, label.width() as u16);
+        f.render_widget(Span::styled(label, style(field)), place);
+        places.push((place, form.click_key(field).into()));
+        x += place.width + 2;
+    }
+    places
+}
+
+enum MenuLine {
+    /// Something to choose, with its number and key.
+    Row(usize, char, String),
+    /// A line across the menu before a group, with the group's title if it has one.
+    Rule(&'static str),
+    Note(&'static str),
+}
+
+/// Returns where the menu can be clicked.
+fn draw_menu(
+    f: &mut Frame,
+    title: &str,
+    problems: &[String],
+    lines: Vec<MenuLine>,
+    focus: usize,
+    keys: &[(&str, KeyCode)],
+) -> Vec<(Rect, KeyEvent)> {
     const WIDTH: u16 = 70;
-    let problems = Paragraph::new(p.problems.join("\n")).fg(Color::Red).wrap(Wrap { trim: false });
+    let text = Paragraph::new(problems.join("\n")).fg(Color::Red).wrap(Wrap { trim: false });
     let room = WIDTH.min(f.area().width).saturating_sub(4);
-    let problem_height = if p.problems.is_empty() { 0 } else { problems.line_count(room) as u16 };
-    let inner = frame(f, &title, ACCENT, WIDTH, problem_height + lines.len() as u16 + 2);
+    let problem_height = if problems.is_empty() { 0 } else { text.line_count(room) as u16 };
+    let inner = frame(f, title, ACCENT, WIDTH, problem_height + lines.len() as u16 + 2);
     let [problem_area, list, _, hint] = Layout::vertical([
         Constraint::Length(problem_height),
         Constraint::Fill(1),
@@ -935,27 +1138,38 @@ fn draw_places(f: &mut Frame, p: &Places) -> Vec<(Rect, KeyEvent)> {
         Constraint::Length(1),
     ])
     .areas(inner);
-    f.render_widget(problems, problem_area);
+    f.render_widget(text, problem_area);
     // A menu longer than the screen scrolls to its focus.
-    let focus = lines.iter().position(|(row, ..)| *row == Some(p.focus)).unwrap_or(0);
-    let skip = (focus + 1).saturating_sub(list.height as usize);
+    let is_focus = |line: &MenuLine| matches!(line, MenuLine::Row(row, ..) if *row == focus);
+    let skip =
+        (lines.iter().position(is_focus).unwrap_or(0) + 1).saturating_sub(list.height as usize);
     let mut places = Vec::new();
-    for ((row, name, detail), line) in lines.into_iter().skip(skip).zip(list.rows()) {
-        let Some(row) = row else {
-            f.render_widget(Span::from(name).bold(), line);
-            continue;
+    for (item, line) in lines.into_iter().skip(skip).zip(list.rows()) {
+        let (row, key, text) = match item {
+            MenuLine::Row(row, key, text) => (row, key, text),
+            MenuLine::Rule(title) => {
+                // Over the padding, to meet the border on both sides.
+                let whole = Rect { x: line.x.saturating_sub(2), width: line.width + 4, ..line };
+                let rule = format!("├{}┤", "─".repeat(line.width as usize + 2));
+                f.render_widget(Span::from(rule).fg(ACCENT), whole.intersection(f.area()));
+                if !title.is_empty() {
+                    let title = format!(" {title} ");
+                    let place = part(line, 0, title.width() as u16);
+                    f.render_widget(Span::from(title).bold(), place);
+                }
+                continue;
+            }
+            MenuLine::Note(text) => {
+                f.render_widget(text, line);
+                continue;
+            }
         };
-        let key = p.hotkey(row).unwrap_or(' ').to_ascii_uppercase();
-        let text = format!("  {key}  {name}  {detail}");
-        let style = if row == p.focus { CURSOR } else { Style::new() };
+        let text = format!("  {}  {text}", key.to_ascii_uppercase());
+        let style = if row == focus { CURSOR } else { Style::new() };
         f.render_widget(Span::styled(fit(&text, line.width as usize), style), line);
-        places.push((line, Places::click_key(row).into()));
+        places.push((line, click_key(row).into()));
     }
-    let mut keys = vec![("+ Add this folder", KeyCode::Char('+'))];
-    if p.focus < p.favorites.len() {
-        keys.extend([("F6 Rename", KeyCode::F(6)), ("F8 Remove", KeyCode::F(8))]);
-    }
-    places.extend(draw_hints(f, &keys, hint));
+    places.extend(draw_hints(f, keys, hint));
     places
 }
 
@@ -1011,9 +1225,51 @@ fn draw_opening(f: &mut Frame, archive: &Path) -> Vec<(Rect, KeyEvent)> {
     let inner = frame(f, "Opening", ACCENT, dialog_width(f), 4);
     let [name, text, _, hint] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
     let width = inner.width as usize;
-    f.render_widget(Line::from(shorten(&display(archive.as_os_str()), width)), name);
+    f.render_widget(Line::from(shorten(&address::show(archive), width)), name);
     f.render_widget(Line::from("Reading the list of files…"), text);
     draw_hints(f, &[("Esc cancel", KeyCode::Esc)], hint)
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_connecting(f: &mut Frame, server: &str, connected: bool) -> Vec<(Rect, KeyEvent)> {
+    let inner = frame(f, "Server", ACCENT, dialog_width(f), 4);
+    let [name, text, _, hint] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
+    f.render_widget(Line::from(shorten(&display(server.as_ref()), inner.width as usize)), name);
+    f.render_widget(
+        Line::from(if connected { "Reading the folder…" } else { "Connecting…" }),
+        text,
+    );
+    draw_hints(f, &[("Esc cancel", KeyCode::Esc)], hint)
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_secret(f: &mut Frame, d: &SecretDialog, cursor: Cursor) -> Vec<(Rect, KeyEvent)> {
+    let text = Paragraph::new(d.lines.join("\n")).wrap(Wrap { trim: false });
+    let width = dialog_width(f);
+    let lines = text.line_count(width.saturating_sub(4)) as u16;
+    let extra = u16::from(d.save.is_some());
+    let inner = frame(f, &d.title, ACCENT, width, lines + 3 + extra);
+    // On a tiny screen, the field matters more than the text.
+    let [label, field, option, _, hint] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(extra),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    f.render_widget(text, label);
+    draw_text_input(f, &d.input.masked(), field, Style::new().underlined(), cursor);
+    let keys = [("Enter OK", KeyCode::Enter), ("Esc cancel", KeyCode::Esc)];
+    let mut buttons = draw_hints(f, &keys, hint);
+    if let Some(save) = d.save {
+        let checkbox = format!("[{}] Save in {STORE_NAME}", if save { 'x' } else { ' ' });
+        let line = Line::from(vec![checkbox.into(), Span::from("  Ctrl+S").style(DIM)]);
+        let place = part(option, 0, line.width() as u16);
+        f.render_widget(line, place);
+        buttons.push((place, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
+    }
+    buttons
 }
 
 fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) -> Vec<(Rect, KeyEvent)> {
@@ -1023,7 +1279,7 @@ fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) -> Vec<(Rect, KeyEv
     let inner = frame(f, title, ACCENT, dialog_width(f), 5);
     let [name, gauge, numbers, _, hint] = Layout::vertical([Constraint::Length(1); 5]).areas(inner);
     let width = inner.width as usize;
-    f.render_widget(Line::from(shorten(&display(p.current.as_os_str()), width)), name);
+    f.render_widget(Line::from(shorten(&address::show(&p.current), width)), name);
     let percent = percent(r).unwrap_or(0);
     f.render_widget(
         Gauge::default().percent(percent).gauge_style(Style::new().fg(ACCENT).bg(Color::DarkGray)),
@@ -1115,7 +1371,7 @@ fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     let percent = (top * 100).checked_div(v.size()).unwrap_or(100);
     let right = format!(" {mode} · {} · {percent}% ", size(v.size()));
     let room = (header.width as usize).saturating_sub(right.width() + 1);
-    let left = fit(&display(state.path.as_os_str()), room);
+    let left = fit(&address::show(&state.path), room);
     f.render_widget(Line::from(format!(" {left}{right}")).style(CURSOR), header);
 
     let left = if v.wrap || v.hex || rendered { 0 } else { v.left };

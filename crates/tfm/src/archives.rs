@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tfm_core::files::{Entered, is_zip_name};
 use tfm_core::ops::{Destination, OpKind, Request};
+use tfm_core::sftp::address;
 
 /// An archive whose list is being read. Dropping it only forgets about the result.
 pub struct Opening {
@@ -106,11 +107,15 @@ impl App {
         self.files.close_unused(&[a.panel.path(), b.panel.path()]);
     }
 
-    /// Unpacks a file to a temporary folder, to view it or open it in its application.
+    /// Unpacks or downloads a file to a temporary folder, to view it or open it in its application.
     pub fn unpack(&mut self, path: PathBuf, view: bool) {
         let name = path.file_name().unwrap_or_default().to_os_string();
         if !view && is_zip_name(&path) {
-            let text = "Copy this ZIP file out first (F5) to look inside it";
+            let text = if address::is_remote(&path) {
+                "Copy this ZIP file to this computer first (F5) to look inside it"
+            } else {
+                "Copy this ZIP file out first (F5) to look inside it"
+            };
             self.notice = Some(text.into());
             return;
         }
@@ -132,7 +137,7 @@ impl App {
             let file = unpacked.file.clone();
             return self.view_file(&file, unpacked.path.clone(), Some(unpacked));
         }
-        // Changes wouldn't get back into the archive, so let the application know.
+        // Changes wouldn't get back into the archive or to the server, so let the application know.
         let locked = unpacked.file.metadata().and_then(|m| {
             let mut permissions = m.permissions();
             permissions.set_readonly(true);

@@ -5,6 +5,10 @@ use ratatui::backend::TestBackend;
 use std::fs;
 use tfm_core::pack::Encryption;
 
+#[cfg(unix)]
+#[path = "remote_tests.rs"]
+mod remote;
+
 struct Test {
     dir: tempfile::TempDir,
     app: App,
@@ -124,9 +128,13 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Help { .. } => "help".into(),
                 Dialog::Progress(_) => "progress".into(),
                 Dialog::Opening => "opening".into(),
+                Dialog::Connecting => "connecting".into(),
+                Dialog::Secret(d) => d.title.clone(),
                 Dialog::Palette(_) => "palette".into(),
                 Dialog::Settings(_) => "settings".into(),
                 Dialog::Places(_) => "places".into(),
+                Dialog::Servers(_) => "servers".into(),
+                Dialog::ServerForm(_) => "server".into(),
             });
             let viewer = t.app.viewer.is_some();
             assert!(effect.is_some() || dialog.is_some() || viewer, "F{n} does nothing");
@@ -692,6 +700,24 @@ fn places_start_with_home() {
     assert_eq!(t.app.panel().path(), home().unwrap());
     t.press(KeyCode::F(2));
     assert_eq!(t.focused(), "Home");
+}
+
+#[test]
+fn places_have_lines_between_their_parts() {
+    let mut t = Test::new();
+    t.press(KeyCode::F(2));
+    let screen = t.screen(80, 24);
+    let lines: Vec<_> = screen.lines().collect();
+    let at = |text: &str| {
+        lines.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{screen}"))
+    };
+    let rule = "─".repeat(20);
+    assert!(lines[at("Favorites")].contains(&format!("├─ Favorites {rule}")), "{screen}");
+    assert!(lines[at("Volumes")].contains(&format!("├─ Volumes {rule}")), "{screen}");
+    assert!(lines[at("Volumes")].contains("─┤"), "{screen}");
+    // The servers have a line without a title.
+    let above = lines[at("SFTP servers") - 1];
+    assert!(above.contains(&rule) && !above.contains(char::is_alphabetic), "{screen}");
 }
 
 #[test]

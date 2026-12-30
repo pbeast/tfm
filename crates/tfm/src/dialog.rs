@@ -3,10 +3,11 @@
 use crate::input::TextInput;
 use crate::palette::Palette;
 use crate::places::Places;
+use crate::servers::{ServerForm, Servers};
 use crate::transfer::TransferDialog;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
-use tfm_core::config::Favorite;
+use tfm_core::config::{Favorite, Server};
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::{Answer, OpKind};
 use tfm_core::panel::SortKey;
@@ -21,12 +22,17 @@ pub enum Dialog {
     Progress(JobId),
     /// The list of an archive is being read.
     Opening,
+    /// The user is waiting for a server.
+    Connecting,
+    Secret(SecretDialog),
     Help {
         scroll: u16,
     },
     Palette(Palette),
     Settings(Settings),
     Places(Places),
+    Servers(Servers),
+    ServerForm(Box<ServerForm>),
 }
 
 pub struct Settings {
@@ -104,6 +110,15 @@ pub struct InputDialog {
     pub purpose: Purpose,
 }
 
+/// A question of ssh whose answer nobody should see.
+pub struct SecretDialog {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub input: TextInput,
+    /// Whether to save the answer, if that is possible.
+    pub save: Option<bool>,
+}
+
 pub enum Purpose {
     /// A new name or place for one item.
     Rename(PathBuf),
@@ -151,7 +166,19 @@ pub enum Reply {
     Start(OpKind, Vec<PathBuf>),
     Answer(JobId, Answer),
     AskName(JobId),
+    /// Connect to a server, and then let the job try again.
+    Reconnect(JobId, String),
     Sort(SortKey),
+    /// Connect to a server with an unknown key.
+    TrustServer,
+    /// Remove tfm's settings and secrets for a server.
+    RemoveServer(Box<Server>),
+    /// Back to the list of servers, to the one with this name.
+    Servers {
+        panel: usize,
+        from_places: bool,
+        name: String,
+    },
     Quit,
 }
 
@@ -178,7 +205,11 @@ impl Choice {
             KeyCode::Left | KeyCode::Up | KeyCode::BackTab => self.focus = (self.focus + n - 1) % n,
             KeyCode::Right | KeyCode::Down | KeyCode::Tab => self.focus = (self.focus + 1) % n,
             KeyCode::Enter => return Some(self.buttons[self.focus].reply.clone()),
-            KeyCode::Esc => return Some(Reply::Close),
+            KeyCode::Esc => {
+                let mut replies = self.buttons.iter().map(|b| &b.reply);
+                let back = replies.find(|r| matches!(r, Reply::Servers { .. }));
+                return Some(back.cloned().unwrap_or(Reply::Close));
+            }
             // A shortcut pressed twice, such as Ctrl+C, must not press a button.
             KeyCode::Char(c)
                 if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
