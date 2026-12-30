@@ -120,7 +120,7 @@ impl Store for DiskStore {
     }
 
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
-        fs::remove_dir(path)
+        self.0.remove_dir(path)
     }
 
     fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
