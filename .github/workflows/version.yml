@@ -4,10 +4,11 @@ name: Version
 # failed, so nobody is mailed) while the bump label or the bump commit is missing, success when the version is right or
 # the pull request needs none. The "Require CI on master" ruleset requires the status, so pending blocks merging.
 #
-# pull_request_target gives pull requests from forks a token that can write the status. It runs master's copy of this
-# file and of the script; the pull request is only read through the API. Never check out or run its code here.
+# Not for pull requests from forks, whose token can't write the status: bring their commits into a branch here first.
+# pull_request_target could, but GitHub blocks it in public repositories. The script is master's copy; the pull request
+# is only read through the API.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, labeled, unlabeled, edited]  # edited: the base branch may have changed
     branches: [master]
 
@@ -22,6 +23,7 @@ concurrency:
 
 jobs:
   report:
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
