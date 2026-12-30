@@ -13,6 +13,8 @@ mod macos;
 mod other;
 #[cfg(windows)]
 mod recycle;
+#[cfg(windows)]
+mod win;
 #[cfg(any(windows, test))]
 mod windowed;
 
@@ -66,6 +68,11 @@ pub trait Platform: Send + Sync {
     /// Removes an unfinished temporary copy, ignoring errors.
     fn discard(&self, tmp: &Path) {
         let _ = std::fs::remove_file(tmp);
+    }
+
+    /// Removes an empty folder.
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_dir(path)
     }
 
     /// Moves an item to the Trash, or the Recycle Bin on Windows. Never deletes permanently.
