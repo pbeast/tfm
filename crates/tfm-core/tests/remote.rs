@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tfm_core::files::Files;
 use tfm_core::ops::*;
-use tfm_core::platform::native;
+use tfm_core::platform::{TRASH, native};
 use tfm_core::sftp::address;
 use tfm_core::sftp::client::Client;
 
@@ -404,7 +404,7 @@ fn a_server_has_no_trash() {
     let t = Setup::new();
     t.write("there/a", "a");
     let (_, asked) = t.run(OpKind::Trash, &[t.web("there/a")], None, &[SKIP]);
-    assert_eq!(message(&asked[0]), "A server has no Trash.");
+    assert_eq!(message(&asked[0]), format!("A server has no {TRASH}."));
     assert!(t.path("there/a").exists());
 }
 

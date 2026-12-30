@@ -65,10 +65,16 @@ impl Platform for Other {
         fs::rename(src, dst)
     }
 
+    #[cfg(windows)]
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        super::recycle::recycle(path).map(drop)
+    }
+
+    #[cfg(not(windows))]
     fn trash(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "The Recycle Bin isn't supported on this system yet. Use Shift+F8 (or Ctrl+W) to delete permanently.",
+            "The Trash isn't supported on this system yet. Use Shift+F8 (or Ctrl+W) to delete permanently.",
         ))
     }
 

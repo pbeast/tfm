@@ -23,7 +23,8 @@ so you can still run any command.
 - **Copy and move without typing paths.** The other panel is the destination. Select ten files, press F5, and check the
   destination before you start.
 - **Don't lose files by mistake.** Before replacing a file, TFM asks. If a copy is interrupted, the file that was already
-  there stays intact. On macOS, deleted files go to the Trash.
+  there stays intact. Deleted files go to the Trash, or to the
+  Recycle Bin on Windows.
 - **See what's in a file without opening it.** Press Ctrl+Q, and the other panel shows the file under the cursor: text,
   code in colour, formatted Markdown or a picture. For a folder, it shows the total size.
 - **Use ZIP files like folders.** Press Enter on one to look inside, and copy files in or out. You can also create ZIP
@@ -45,8 +46,7 @@ You can also save favorite folders, use the mouse, and choose from 18 colour the
 brew install pbeast/tap/tfm
 ```
 
-**Windows**, with [Scoop](https://scoop.sh). Support is early: there is no Recycle Bin yet, so TFM can only delete
-permanently there.
+**Windows**, with [Scoop](https://scoop.sh). Support is newer there than on macOS.
 
 ```sh
 scoop bucket add pbeast https://github.com/pbeast/scoop-bucket
@@ -75,7 +75,7 @@ keyboard has no easy F-keys, use the ones in the second column.
 | F5 | Ctrl+C | Copy |
 | F6 | Ctrl+X | Move or rename |
 | F7 | Ctrl+K | Make a folder |
-| F8 | Ctrl+D | Move to the Trash |
+| F8 | Ctrl+D | Move to the Trash (Windows: Recycle Bin) |
 | Ctrl+Q | | Preview in the other panel |
 | Shift+F9 | | Settings: the theme |
 | F10 | `exit` | Quit |

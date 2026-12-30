@@ -470,11 +470,11 @@ fn footer_keys_can_be_clicked() {
     let mut t = Test::new();
     t.on("one.txt");
     assert!(matches!(t.click_text("Edit"), Some(Effect::Edit(_))));
-    t.click_text("Trash");
-    assert_eq!(t.choice().title, "Trash");
+    t.click_text(if cfg!(windows) { "Recycle" } else { "Trash" });
+    assert_eq!(t.choice().title, TRASH);
     // The footer is still visible under the dialog, but doesn't react.
     assert!(t.click_text("Quit").is_none());
-    assert_eq!(t.choice().title, "Trash");
+    assert_eq!(t.choice().title, TRASH);
     t.press(KeyCode::Esc);
     t.click_text("View");
     assert!(t.app.viewer.is_some());
@@ -1398,7 +1398,10 @@ fn shift_changes_the_bottom_line() {
         for label in ["F6Rename", "F8Delete", "F9Settings", "F10"] {
             assert!(keys.contains(label), "{width}: {keys}");
         }
-        assert!(!keys.contains("Trash") && !keys.contains("Sort"), "{keys}");
+        assert!(
+            !keys.contains("Trash") && !keys.contains("Recycle") && !keys.contains("Sort"),
+            "{keys}"
+        );
     }
     // Copying has nothing to do with Shift, so it stays, but can't be clicked.
     t.click_text("Copy");
@@ -1724,7 +1727,7 @@ fn f8_in_a_zip_deletes_permanently() {
         }
         let screen = t.screen(100, 30);
         assert!(
-            screen.contains("Permanently delete") && screen.contains("has no Trash"),
+            screen.contains("Permanently delete") && screen.contains(&format!("has no {TRASH}")),
             "{screen}"
         );
         // Enter alone deletes nothing.
