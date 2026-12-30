@@ -25,6 +25,16 @@ impl TextInput {
         &self.text[..self.cursor]
     }
 
+    /// The same field with every character hidden, to draw a password.
+    pub fn masked(&self) -> TextInput {
+        let hide = |s: &str| "•".repeat(s.chars().count());
+        TextInput {
+            text: hide(&self.text),
+            cursor: hide(self.before_cursor()).len(),
+            fresh: self.fresh,
+        }
+    }
+
     pub fn is_fresh(&self) -> bool {
         self.fresh
     }
@@ -112,6 +122,14 @@ mod tests {
         i.key(KeyCode::End.into());
         i.key(KeyCode::Char('x').into());
         assert_eq!(i.text(), "/tmpx");
+    }
+
+    #[test]
+    fn a_masked_field_keeps_the_cursor() {
+        let mut i = TextInput::default();
+        i.insert("aé日");
+        i.key(KeyCode::Left.into());
+        assert_eq!((i.masked().text(), i.masked().before_cursor()), ("•••", "••"));
     }
 
     #[test]

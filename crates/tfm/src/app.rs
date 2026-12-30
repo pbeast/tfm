@@ -1,6 +1,7 @@
 //! Application state and what every key does. Knows nothing about drawing, and hands work that
 //! needs the real terminal back to `main` as an [`Effect`].
 
+use crate::archives::{Opening, Unpacked};
 use crate::dialog::{
     Choice, Dialog, InputDialog, JobId, Purpose, Reply, Settings, SettingsAction, SettingsFocus,
     button,
@@ -19,6 +20,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tfm_core::config::{self, Config, Favorite};
+use tfm_core::files::{Files, is_zip_name};
 use tfm_core::mask::{Mask, MaskMode};
 use tfm_core::ops::{self, Answer, Destination, Job, OpKind, Question, Request, Summary};
 use tfm_core::panel::{Kind, Panel, SortKey, display};
@@ -29,6 +31,7 @@ use tfm_core::theme::{self, Theme};
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+const CANT_CHANGE: &str = "tfm can't change ZIP files yet";
 const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// Something only the owner of the terminal can do.
@@ -84,6 +87,8 @@ pub struct RunningJob {
     pub job: Job,
     pub question: Option<Question>,
     pub cancelling: bool,
+    /// Set if the copy is only needed to show a file from an archive.
+    pub unpacked: Option<Unpacked>,
 }
 
 pub struct ViewerState {
@@ -94,6 +99,8 @@ pub struct ViewerState {
     pub path: PathBuf,
     pub last_search: String,
     pub notice: Option<String>,
+    /// The copy that is shown, for a file in an archive.
+    _unpacked: Option<Unpacked>,
 }
 
 impl PreviewView {
@@ -128,6 +135,10 @@ impl ViewerState {
 
 pub struct App {
     pub platform: Arc<dyn Platform>,
+    pub files: Files,
+    pub opening: Option<Opening>,
+    /// Files from archives that applications may be showing.
+    pub opened: Vec<Unpacked>,
     pub panels: [PanelView; 2],
     pub active: usize,
     pub command: TextInput,
@@ -249,8 +260,9 @@ fn ctrl_action(c: char) -> Option<Action> {
 
 impl App {
     pub fn new(platform: Arc<dyn Platform>, left: &Path, right: &Path) -> io::Result<App> {
+        let files = Files::from(platform.clone());
         let view = |p: &Path| {
-            let panel = Panel::new(platform.clone(), p)?;
+            let panel = Panel::new(files.clone(), p)?;
             Ok::<_, io::Error>(PanelView {
                 panel,
                 top: 0,
@@ -261,6 +273,9 @@ impl App {
         Ok(App {
             panels: [view(left)?, view(right)?],
             platform,
+            files,
+            opening: None,
+            opened: Vec::new(),
             active: 0,
             command: TextInput::default(),
             history: Vec::new(),
@@ -321,7 +336,7 @@ impl App {
         &mut self.panels[self.active].panel
     }
 
-    fn message(&mut self, title: &str, text: impl Into<String>) {
+    pub fn message(&mut self, title: &str, text: impl Into<String>) {
         self.dialog = Some(Dialog::Choice(Choice::message(title, text.into())));
     }
 
@@ -338,6 +353,7 @@ impl App {
                 self.notice = Some(self.platform.explain_error(&path, &e));
             }
         }
+        self.close_unused_archives();
     }
 
     // --- Time passing ---
@@ -345,6 +361,7 @@ impl App {
     /// Collects news from running jobs and rereads changed folders.
     pub fn tick(&mut self) {
         self.poll_jobs();
+        self.poll_opening();
         if self.last_check.elapsed() > self.check_interval {
             let start = Instant::now();
             if self.panels.iter().any(|v| v.panel.is_stale()) {
@@ -380,6 +397,7 @@ impl App {
         Duration::from_millis(match preview {
             Some(p) if !p.is_done() => 50,
             Some(_) if self.images.is_waiting() => 20,
+            _ if self.opening.is_some() => 50,
             _ if !self.jobs.is_empty() => 100,
             _ => 500,
         })
@@ -419,7 +437,7 @@ impl App {
                     view.page = Page::default();
                 }
                 let pictures = self.images.supported();
-                Some(Preview::start(self.platform.clone(), path, stamp, old.as_ref(), pictures))
+                Some(Preview::start(self.files.clone(), path, stamp, old.as_ref(), pictures))
             }
         };
     }
@@ -439,7 +457,7 @@ impl App {
         }
         for (i, summary) in finished.into_iter().rev() {
             let r = self.jobs.remove(i);
-            self.job_finished(&r, &summary);
+            self.job_finished(r, &summary);
         }
         // Only a dialog the user is already looking at may turn into a question.
         if let Some(Dialog::Progress(id)) = self.dialog {
@@ -447,9 +465,15 @@ impl App {
         }
     }
 
-    fn job_finished(&mut self, r: &RunningJob, s: &Summary) {
+    fn job_finished(&mut self, r: RunningJob, s: &Summary) {
         if matches!(self.dialog, Some(Dialog::Progress(id)) if id == r.id) {
             self.dialog = None;
+        }
+        if let Some(unpacked) = r.unpacked {
+            if !s.cancelled && s.skipped == 0 {
+                self.unpacked(unpacked);
+            }
+            return;
         }
         if !s.cancelled && s.skipped == 0 {
             for v in &mut self.panels {
@@ -474,11 +498,11 @@ impl App {
         self.jobs.iter().find(|r| r.id == id)
     }
 
-    fn start_job(&mut self, request: Request) {
+    pub fn start_job(&mut self, request: Request, unpacked: Option<Unpacked>) {
         let id = self.next_job;
         self.next_job += 1;
-        let job = Job::start(self.platform.clone(), request);
-        self.jobs.push(RunningJob { id, job, question: None, cancelling: false });
+        let job = Job::start(self.files.clone(), request);
+        self.jobs.push(RunningJob { id, job, question: None, cancelling: false, unpacked });
         self.follow(id);
     }
 
@@ -506,6 +530,12 @@ impl App {
             self.dialog = Some(Dialog::Progress(id));
             return;
         };
+        if let (Some(unpacked), Question::Error { message, .. }) = (&r.unpacked, q) {
+            // Without the file there is nothing to show, so there is nothing to decide either.
+            let text = format!("{}\n{message}", display(unpacked.path.as_os_str()));
+            self.cancel_job(id);
+            return self.message("Error", text);
+        }
         let answer = |a| Reply::Answer(id, a);
         let choice = match q {
             Question::Conflict {
@@ -932,7 +962,16 @@ impl App {
 
     // --- Opening things ---
 
-    fn open_dir(&mut self, path: &Path) {
+    pub fn open_dir(&mut self, path: &Path) {
+        match self.files.archive_of(path) {
+            Some((archive, _)) if !self.files.is_ready(&archive) => {
+                self.enter_archive(path.to_path_buf(), archive, None);
+            }
+            _ => self.show_dir(path),
+        }
+    }
+
+    pub fn show_dir(&mut self, path: &Path) {
         let old = self.panel().path().to_path_buf();
         match self.panel_mut().open(path) {
             Ok(()) => {
@@ -942,6 +981,7 @@ impl App {
             }
             Err(e) => self.error(path, &e),
         }
+        self.close_unused_archives();
     }
 
     fn go_up(&mut self) {
@@ -972,31 +1012,44 @@ impl App {
         let path = self.panel().current_path()?;
         match kind {
             Kind::Dir | Kind::LinkToDir => self.open_dir(&path),
+            Kind::File | Kind::LinkToFile if self.in_archive() => {
+                if self.panel().current().is_some_and(|e| e.executable) {
+                    self.notice = Some("Copy this program out first (F5) to run it".into());
+                } else {
+                    self.unpack(path, false);
+                }
+            }
+            Kind::File | Kind::LinkToFile if is_zip_name(&path) => self.open_dir(&path),
             Kind::File | Kind::LinkToFile if self.platform.is_program(&path) => {
                 let mut command = Command::new(&path);
                 command.current_dir(self.panel().path());
                 return Some(Effect::Run { title: display(path.as_os_str()), command });
             }
-            Kind::File | Kind::LinkToFile => {
-                match self.platform.open_command(&path).output() {
-                    Ok(out) if out.status.success() => {}
-                    // Explorer reports failure even when it worked.
-                    Ok(_) if cfg!(windows) => {}
-                    Ok(out) => {
-                        let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                        self.message("Can't open", text);
-                    }
-                    Err(e) => self.error(&path, &e),
-                }
-            }
+            Kind::File | Kind::LinkToFile => self.open_in_application(&path),
             Kind::BrokenLink => self.message("Error", "The link's target doesn't exist."),
             Kind::Special | Kind::Parent => {}
         }
         None
     }
 
+    pub fn open_in_application(&mut self, path: &Path) {
+        match self.platform.open_command(path).output() {
+            Ok(out) if out.status.success() => {}
+            // Explorer reports failure even when it worked.
+            Ok(_) if cfg!(windows) => {}
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                self.message("Can't open", text);
+            }
+            Err(e) => self.error(path, &e),
+        }
+    }
+
     /// On "..", shows the panel's own folder.
     fn show_properties(&mut self) {
+        if self.refuse_in_archive("Finder can't show properties of files inside a ZIP file") {
+            return;
+        }
         let current = self.panel().current_path();
         let path = current.unwrap_or_else(|| self.panel().path().to_path_buf());
         match self.platform.show_properties(&path) {
@@ -1008,6 +1061,11 @@ impl App {
 
     fn run_command_line(&mut self) -> Option<Effect> {
         let line = self.command.text().trim().to_string();
+        let own = line == "exit" || parse_cd(&line).is_some();
+        // The command stays, to run it elsewhere.
+        if !own && self.refuse_in_archive("Commands can't run inside a ZIP file, except cd") {
+            return None;
+        }
         self.command.set("");
         if line == "exit" {
             return self.act(Action::Quit);
@@ -1032,6 +1090,13 @@ impl App {
     // --- Actions ---
 
     fn act(&mut self, action: Action) -> Option<Effect> {
+        let changes = matches!(
+            action,
+            Action::Move | Action::Rename | Action::MakeDir | Action::Trash | Action::Delete
+        );
+        if changes && self.refuse_in_archive(CANT_CHANGE) {
+            return None;
+        }
         match action {
             Action::Help => self.dialog = Some(Dialog::Help { scroll: 0 }),
             Action::View => self.view(),
@@ -1081,7 +1146,7 @@ impl App {
         None
     }
 
-    fn ask(&mut self, title: &str, label: String, text: &str, purpose: Purpose) {
+    pub fn ask(&mut self, title: &str, label: String, text: &str, purpose: Purpose) {
         let input = TextInput::prefilled(text);
         self.dialog =
             Some(Dialog::Input(InputDialog { title: title.into(), label, input, purpose }));
@@ -1099,12 +1164,21 @@ impl App {
 
     fn view(&mut self) {
         let Some(path) = self.current_file() else { return };
-        match Viewer::open(&path) {
+        if self.in_archive() {
+            self.unpack(path, true);
+        } else {
+            self.view_file(&path, path.clone(), None);
+        }
+    }
+
+    /// Shows a file, under the name `path` if it is a copy of that one.
+    pub fn view_file(&mut self, file: &Path, path: PathBuf, unpacked: Option<Unpacked>) {
+        match Viewer::open(file) {
             Ok(viewer) => {
                 let small = viewer.size() <= render::MAX_BYTES;
                 let renderer = render::renderer(&path).filter(|_| !viewer.hex);
                 let rendering =
-                    renderer.filter(|_| small).map(|r| Rendering::start(path.clone(), r));
+                    renderer.filter(|_| small).map(|r| Rendering::start(file.to_path_buf(), r));
                 let refused = renderer.is_some() && !small && self.rendered;
                 let notice = refused.then(|| no_rendering(&path, viewer.size()));
                 // Usually it takes no time, so don't draw an empty screen before.
@@ -1123,6 +1197,7 @@ impl App {
                     path,
                     last_search: String::new(),
                     notice,
+                    _unpacked: unpacked,
                 });
             }
             Err(e) => self.error(&path, &e),
@@ -1130,6 +1205,9 @@ impl App {
     }
 
     fn edit(&mut self) -> Option<Effect> {
+        if self.refuse_in_archive("Copy the file out of the ZIP file first (F5) to edit it") {
+            return None;
+        }
         let path = self.current_file()?;
         let mut command = self.platform.editor_command(&path);
         command.current_dir(self.panel().path());
@@ -1363,9 +1441,18 @@ impl App {
                 KeyCode::PageDown => *scroll += 10,
                 _ => self.dialog = None,
             },
+            Dialog::Opening => {
+                if key.code == KeyCode::Esc {
+                    self.stop_opening();
+                }
+            }
             Dialog::Progress(id) => {
                 let id = *id;
+                let unpacking = self.job(id).is_some_and(|r| r.unpacked.is_some());
                 match key.code {
+                    // Showing a file later, while the user does something else, would disturb.
+                    KeyCode::Esc if unpacking => self.cancel_job(id),
+                    KeyCode::Enter | KeyCode::Char('b') if unpacking => {}
                     KeyCode::Char('c') => self.cancel_job(id),
                     KeyCode::Enter | KeyCode::Esc | KeyCode::Char('b') => self.dialog = None,
                     KeyCode::Tab => {
@@ -1405,11 +1492,14 @@ impl App {
             }
             Dialog::Input(d) => match key.code {
                 KeyCode::Esc => {
-                    if let Some(Dialog::Input(InputDialog {
-                        purpose: Purpose::FavoriteName { panel, favorite },
-                        ..
-                    })) = self.dialog.take()
-                    {
+                    let purpose = match self.dialog.take() {
+                        Some(Dialog::Input(d)) => Some(d.purpose),
+                        _ => None,
+                    };
+                    if let Some(Purpose::Password { .. }) = purpose {
+                        self.stop_opening();
+                    }
+                    if let Some(Purpose::FavoriteName { panel, favorite }) = purpose {
                         self.open_places(panel, None);
                         if let Some(Dialog::Places(p)) = &mut self.dialog {
                             let row = p.favorites.iter().position(|f| *f == favorite);
@@ -1449,7 +1539,7 @@ impl App {
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),
             Reply::Start(kind, sources) => {
-                self.start_job(Request { kind, sources, destination: None });
+                self.start_job(Request { kind, sources, destination: None }, None);
             }
             Reply::Answer(id, answer) => self.answer(id, answer),
             Reply::AskName(id) => {
@@ -1480,17 +1570,31 @@ impl App {
             Purpose::FavoriteName { panel, favorite } => {
                 return self.rename_favorite(panel, &favorite, text.trim().into());
             }
+            Purpose::Password { archive, path } => {
+                // Nothing typed: ask again.
+                let password = Some(text).filter(|t| !t.is_empty());
+                return self.enter_archive(path, archive, password);
+            }
             _ if text.is_empty() => return,
             _ => {}
         }
         let base = self.panel().path().to_path_buf();
         match d.purpose {
             Purpose::Transfer { kind, sources } => {
-                let destination = self.destination(&text, &base, &sources);
-                self.start_job(Request { kind, sources, destination: Some(destination) });
+                let path = base.join(expand_home(&text));
+                // Below a ZIP file only tfm knows what ".." means.
+                let path = if self.in_archive() { normalize(&path) } else { path };
+                if self.is_in_archive(&path, &text) {
+                    return self.message("Error", format!("{CANT_CHANGE}."));
+                }
+                let destination = self.destination(&text, path, &sources);
+                self.start_job(Request { kind, sources, destination: Some(destination) }, None);
             }
             Purpose::MakeDir => {
                 let path = base.join(expand_home(&text));
+                if self.is_in_archive(&path, &text) {
+                    return self.message("Error", format!("{CANT_CHANGE}."));
+                }
                 let result = if path.symlink_metadata().is_ok() {
                     Err(io::Error::new(io::ErrorKind::AlreadyExists, "This name already exists."))
                 } else {
@@ -1517,13 +1621,15 @@ impl App {
                     self.notice = Some(format!("{n} {what}"));
                 }
             }
-            Purpose::ViewerSearch | Purpose::ConflictName(_) | Purpose::FavoriteName { .. } => {}
+            Purpose::ViewerSearch
+            | Purpose::ConflictName(_)
+            | Purpose::FavoriteName { .. }
+            | Purpose::Password { .. } => {}
         }
     }
 
     /// Decides whether the typed destination is a folder to put things in or a new name.
-    fn destination(&self, text: &str, base: &Path, sources: &[PathBuf]) -> Destination {
-        let path = base.join(expand_home(text));
+    fn destination(&self, text: &str, path: PathBuf, sources: &[PathBuf]) -> Destination {
         let single = match sources {
             // "photos" to "Photos" finds the folder itself, but means its new name.
             [one] if self.platform.same_file(one, &path) => return Destination::Exact(path),

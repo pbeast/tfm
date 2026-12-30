@@ -1,6 +1,7 @@
 //! tfm: a two-panel terminal file manager in the spirit of FAR.
 
 mod app;
+mod archives;
 mod dialog;
 mod draw;
 mod format;

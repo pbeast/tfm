@@ -11,7 +11,7 @@ It targets macOS first; Windows support comes later.
 - Never lose data silently: nothing is overwritten or permanently deleted without an explicit answer.
 
 Not in v1: plugins, Windows Recycle Bin.
-After v1: extended Git support, file previews, fuzzy search, remote files.
+After v1: extended Git support, file previews, fuzzy search, remote files, changing archives.
 
 ## Structure
 
@@ -19,6 +19,7 @@ After v1: extended Git support, file previews, fuzzy search, remote files.
 |------|----------|
 | `crates/tfm-core` | Panels, masks, file operations, viewer model, themes, configuration file. No terminal code. |
 | `crates/tfm-core/src/platform` | The `Platform` trait and one implementation per system. All OS-specific file code is here. |
+| `crates/tfm-core/src/files.rs` | `Files`: reading files wherever they are. Finds the `Source` of a path: the disk or an archive. |
 | `crates/tfm` | The `tfm` program: ratatui + crossterm drawing, keys, dialogs, running commands. |
 
 Approaches considered: one crate with modules (simpler, but nothing stops UI code leaking into file operations);
@@ -159,6 +160,30 @@ line and never takes the keyboard, so a key typed for the command line can't ans
 - Moves use rename, and fall back to copy and delete between volumes. A source is deleted only after its copy
   is complete.
 - Copying a file onto itself or a folder into itself is refused.
+
+## Archives
+
+A place inside a ZIP file is an ordinary path (`photos.zip/2024/a.jpg`): nothing on a disk can be below a file, so it can't
+mean anything else, and favorites and `cd` work with it. Panels, the preview and copying read through `Files`, which
+asks the `Source` that has the path. A remote server would be another source. Sources only read so far; writing is
+added with the first one that needs it. Only names ending in `.zip` count, so documents that are ZIP files inside, such
+as `.docx`, open in their applications.
+
+- The list of an archive is read on a thread, and again when the file changes. Archives that no panel is in are closed,
+  so that their volume can be ejected.
+- F3 and Enter unpack one file to a temporary folder, with progress and cancel. A copy opened in an application is
+  read-only, because changes wouldn't get back into the archive, and is removed when tfm quits.
+- Nothing inside an archive is trusted. Names with `..` are left out, and the user is told how many. A link that would lead
+  out of what is being copied is an error to skip. A file that unpacks to more than the archive says is stopped.
+- What is copied out gets the archive's `com.apple.quarantine` mark, so that Gatekeeper checks it as usual. Enter
+  doesn't run programs inside an archive.
+- A password is checked by unpacking the smallest protected file, because the old ZIP encryption accepts one wrong
+  password in 256. Passwords stay in memory until tfm quits.
+- Dates are shown in the ZIP format's local time, to two seconds; copies get the exact time if the archive has it.
+- Not yet: creating and changing archives, archives in archives, and Finder tags, which macOS keeps in `__MACOSX`.
+
+Approaches considered: unpacking everything to a temporary folder (slow for large archives, and no help for remote
+files); mounting the archive as a volume (needs a system extension on macOS).
 
 ## macOS
 

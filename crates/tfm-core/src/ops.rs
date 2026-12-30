@@ -3,6 +3,7 @@
 //! The worker publishes a [`Progress`] snapshot and sends a [`Question`] when it needs a decision;
 //! it then waits for the [`Answer`].
 
+use crate::files::{FileKind, Files, Meta};
 use crate::platform::Platform;
 use std::ffi::OsString;
 use std::fs::{self, Metadata};
@@ -54,6 +55,12 @@ pub struct FileInfo {
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
+}
+
+impl From<&Meta> for FileInfo {
+    fn from(m: &Meta) -> Self {
+        FileInfo { is_dir: m.is_dir(), size: m.size, modified: m.modified }
+    }
 }
 
 impl From<&Metadata> for FileInfo {
@@ -121,7 +128,8 @@ pub enum Event {
 }
 
 impl Job {
-    pub fn start(platform: Arc<dyn Platform>, request: Request) -> Job {
+    pub fn start(files: impl Into<Files>, request: Request) -> Job {
+        let files = files.into();
         let shared = Arc::new(Shared {
             cancel: AtomicBool::new(false),
             progress: Mutex::new(Progress { counting: true, ..Progress::default() }),
@@ -130,7 +138,9 @@ impl Job {
         let (answers, answer_rx) = mpsc::channel();
         let (kind, sources) = (request.kind, request.sources.clone());
         let mut worker = Worker {
-            platform,
+            platform: files.platform().clone(),
+            files,
+            root: PathBuf::new(),
             shared: shared.clone(),
             questions: question_tx,
             answers: answer_rx,
@@ -192,6 +202,9 @@ type Step = Result<bool, Cancelled>;
 
 struct Worker {
     platform: Arc<dyn Platform>,
+    files: Files,
+    /// The folder of the source being copied; links inside an archive mustn't lead out of it.
+    root: PathBuf,
     shared: Arc<Shared>,
     questions: Sender<Question>,
     answers: Receiver<Answer>,
@@ -204,6 +217,13 @@ struct Worker {
 impl Worker {
     fn run(&mut self, request: Request) -> Result<(), Cancelled> {
         let Request { kind, mut sources, destination } = request;
+        if kind != OpKind::Copy
+            && let Some(path) = sources.iter().find(|p| self.files.is_inside(p))
+        {
+            let message = "tfm can't change ZIP files yet.".to_string();
+            while self.failed(path, message.clone())? {}
+            return Ok(());
+        }
         match (kind, destination) {
             (OpKind::Trash, _) => {
                 self.update(|p| {
@@ -251,6 +271,7 @@ impl Worker {
                 }
                 self.count(&sources)?;
                 for src in &sources {
+                    self.root = src.parent().unwrap_or(src).to_path_buf();
                     self.transfer(src, target(src), moving)?;
                 }
             }
@@ -324,15 +345,15 @@ impl Worker {
         while let Some(path) = stack.pop() {
             self.check()?;
             // Errors are reported when the item is processed.
-            let Ok(meta) = path.symlink_metadata() else { continue };
+            let Ok(meta) = self.files.metadata(&path, false) else { continue };
             self.update(|p| {
                 p.items_total += 1;
                 if !meta.is_dir() {
-                    p.bytes_total += meta.len();
+                    p.bytes_total += meta.size;
                 }
             });
             if meta.is_dir()
-                && let Ok(children) = children(&path)
+                && let Ok(children) = self.files.children(&path)
             {
                 stack.extend(children);
             }
@@ -341,11 +362,11 @@ impl Worker {
         Ok(())
     }
 
-    fn item_done(&self, meta: &Metadata) {
+    fn item_done(&self, meta: &Meta) {
         self.update(|p| {
             p.items_done += 1;
             if !meta.is_dir() {
-                p.bytes_done += meta.len();
+                p.bytes_done += meta.size;
             }
         });
     }
@@ -354,11 +375,11 @@ impl Worker {
 
     fn delete(&mut self, path: &Path) -> Step {
         self.enter(path)?;
-        let Some(meta) = self.attempt(path, |_| path.symlink_metadata())? else {
+        let Some(meta) = self.attempt(path, |w| w.files.metadata(path, false))? else {
             return Ok(false);
         };
         let done = if meta.is_dir() {
-            let Some(children) = self.attempt(path, |_| children(path))? else {
+            let Some(children) = self.attempt(path, |w| w.files.children(path))? else {
                 return Ok(false);
             };
             let mut complete = true;
@@ -368,7 +389,7 @@ impl Worker {
             // A folder with skipped items stays; that isn't another error.
             complete && self.attempt(path, |_| fs::remove_dir(path))?.is_some()
         } else {
-            self.attempt(path, |_| remove_file(path, &meta))?.is_some()
+            self.attempt(path, |_| remove_file(path))?.is_some()
         };
         self.item_done(&meta);
         Ok(done)
@@ -378,7 +399,7 @@ impl Worker {
 
     fn transfer(&mut self, src: &Path, mut dst: PathBuf, moving: bool) -> Step {
         self.enter(src)?;
-        let Some(meta) = self.attempt(src, |_| src.symlink_metadata())? else {
+        let Some(meta) = self.attempt(src, |w| w.files.metadata(src, false))? else {
             return Ok(false);
         };
         if meta.is_dir() && contains(src, &dst) {
@@ -461,7 +482,7 @@ impl Worker {
         }
     }
 
-    fn skip(&mut self, meta: &Metadata) -> bool {
+    fn skip(&mut self, meta: &Meta) -> bool {
         self.skipped += 1;
         self.item_done(meta);
         false
@@ -471,11 +492,11 @@ impl Worker {
         &mut self,
         src: &Path,
         dst: &Path,
-        meta: &Metadata,
+        meta: &Meta,
         moving: bool,
         merge: bool,
     ) -> Step {
-        let Some(children) = self.attempt(src, |_| children(src))? else {
+        let Some(children) = self.attempt(src, |w| w.files.children(src))? else {
             return Ok(false);
         };
         if !merge && self.attempt(dst, |_| create_private_dir(dst))?.is_none() {
@@ -488,7 +509,7 @@ impl Worker {
         }
         // Last, because the folder may be read-only and because adding files changes its date.
         if !merge {
-            complete &= self.attempt(dst, |w| w.platform.copy_dir_metadata(src, dst))?.is_some();
+            complete &= self.attempt(dst, |w| w.files.copy_dir_metadata(src, dst))?.is_some();
         }
         if moving && complete {
             complete = self.attempt(src, |_| fs::remove_dir(src))?.is_some();
@@ -501,11 +522,11 @@ impl Worker {
         &mut self,
         src: &Path,
         dst: &Path,
-        meta: &Metadata,
+        meta: &Meta,
         moving: bool,
         replace: bool,
     ) -> Result<Option<bool>, Cancelled> {
-        if !meta.is_file() && !meta.is_symlink() {
+        if meta.kind == FileKind::Special {
             let message = "Pipes, sockets and devices can't be copied.".to_string();
             while self.failed(src, message.clone())? {}
             return Ok(Some(false));
@@ -515,8 +536,8 @@ impl Worker {
             let tmp = temporary_name(dst);
             let shared = w.shared.clone();
             let result = w
-                .platform
-                .copy_file(src, &tmp, &mut |copied| {
+                .files
+                .copy_file(src, &w.root, &tmp, &mut |copied| {
                     let mut p = shared.progress.lock().unwrap_or_else(|e| e.into_inner());
                     p.bytes_done = before + copied;
                     !shared.cancel.load(Ordering::Relaxed)
@@ -546,21 +567,17 @@ impl Worker {
             }
             Some(true) => {}
         }
-        let done = !moving || self.attempt(src, |_| remove_file(src, meta))?.is_some();
+        let done = !moving || self.attempt(src, |_| remove_file(src))?.is_some();
         self.item_done(meta);
         Ok(Some(done))
     }
 }
 
-fn children(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    fs::read_dir(dir)?.map(|e| e.map(|e| e.path())).collect()
-}
-
-fn remove_file(path: &Path, _meta: &Metadata) -> io::Result<()> {
+fn remove_file(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::FileTypeExt;
-        if _meta.file_type().is_symlink_dir() {
+        if path.symlink_metadata()?.file_type().is_symlink_dir() {
             return fs::remove_dir(path);
         }
     }

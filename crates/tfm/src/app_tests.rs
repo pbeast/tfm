@@ -120,6 +120,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Choice(c) => c.title.clone(),
                 Dialog::Help { .. } => "help".into(),
                 Dialog::Progress(_) => "progress".into(),
+                Dialog::Opening => "opening".into(),
                 Dialog::Settings(_) => "settings".into(),
                 Dialog::Places(_) => "places".into(),
             });
@@ -1325,4 +1326,203 @@ fn shift_changes_the_bottom_line() {
     assert!(t.app.watches_shift());
     t.app.focused = false;
     assert!(!t.app.watches_shift());
+}
+
+// --- Archives ---
+
+impl Test {
+    /// Adds left/a.zip with {in.txt, doc.md, sub/deep.txt}, and moves to it.
+    fn with_zip(password: Option<&str>) -> Test {
+        use std::io::Write;
+        let mut t = Test::new();
+        let mut w = zip::ZipWriter::new(fs::File::create(t.path("left/a.zip")).unwrap());
+        for (name, body) in [("in.txt", "inside"), ("doc.md", "# Title"), ("sub/deep.txt", "deep")]
+        {
+            let mut options = zip::write::SimpleFileOptions::default();
+            if let Some(password) = password {
+                options = options.with_aes_encryption(zip::AesMode::Aes256, password);
+            }
+            w.start_file(name, options).unwrap();
+            w.write_all(body.as_bytes()).unwrap();
+        }
+        w.finish().unwrap();
+        t.app.reload();
+        t.on("a.zip");
+        t
+    }
+
+    fn wait(&mut self) {
+        let start = Instant::now();
+        while self.app.opening.is_some() || !self.app.jobs.is_empty() {
+            assert!(start.elapsed() < Duration::from_secs(20), "hangs");
+            self.app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn here(&self) -> PathBuf {
+        self.app.panel().path().to_path_buf()
+    }
+}
+
+#[test]
+fn enter_goes_into_a_zip_and_back() {
+    let mut t = Test::with_zip(None);
+    t.press(KeyCode::Enter);
+    t.wait();
+    assert_eq!(t.here(), t.path("left/a.zip"));
+    t.on("sub");
+    t.press(KeyCode::Enter);
+    assert_eq!(t.here(), t.path("left/a.zip/sub"));
+    t.app.panel_mut().move_to(0);
+    t.press(KeyCode::Enter);
+    assert_eq!(t.app.panel().current().unwrap().name, "sub");
+    t.app.panel_mut().move_to(0);
+    t.press(KeyCode::Enter);
+    assert_eq!(t.here(), t.path("left"));
+    assert_eq!(t.app.panel().current().unwrap().name, "a.zip");
+    // Also from the command line, and out again.
+    t.text("cd a.zip/sub");
+    t.press(KeyCode::Enter);
+    t.wait();
+    assert_eq!(t.here(), t.path("left/a.zip/sub"));
+    t.text("cd ../..");
+    t.press(KeyCode::Enter);
+    assert_eq!(t.here(), t.path("left"));
+}
+
+#[test]
+fn copies_out_of_a_zip() {
+    let mut t = Test::with_zip(None);
+    t.press(KeyCode::Enter);
+    t.wait();
+    t.on("sub");
+    t.press(KeyCode::F(5));
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(fs::read(t.path("right/sub/deep.txt")).unwrap(), b"deep");
+}
+
+#[test]
+fn views_and_previews_inside_a_zip() {
+    let mut t = Test::with_zip(None);
+    t.press(KeyCode::Enter);
+    t.wait();
+    t.on("in.txt");
+    t.press(KeyCode::F(3));
+    t.wait();
+    let screen = t.screen(120, 20);
+    assert!(screen.contains("inside") && screen.contains("a.zip/in.txt"), "{screen}");
+    t.press(KeyCode::Esc);
+    assert!(t.app.viewer.is_none());
+    // The rendered view reads the file again.
+    t.on("doc.md");
+    t.press(KeyCode::F(3));
+    t.wait();
+    let screen = t.screen(120, 20);
+    assert!(screen.contains("Title") && !screen.contains("# Title"), "{screen}");
+    t.press(KeyCode::Esc);
+    t.on("in.txt");
+    t.ctrl('q');
+    let start = Instant::now();
+    while !t.screen(120, 20).contains("inside") {
+        assert!(start.elapsed() < Duration::from_secs(20), "no preview");
+        t.app.tick();
+    }
+}
+
+#[test]
+fn asks_for_the_password_before_entering() {
+    let mut t = Test::with_zip(Some("right"));
+    t.press(KeyCode::Enter);
+    t.wait();
+    assert_eq!(t.here(), t.path("left"));
+    t.text("wrong");
+    let screen = t.screen(100, 24);
+    assert!(screen.contains("Password for \"a.zip\"") && screen.contains("•••••"), "{screen}");
+    assert!(!screen.contains("wrong"));
+    t.press(KeyCode::Enter);
+    t.wait();
+    assert!(t.screen(100, 24).contains("Wrong password"));
+    assert_eq!(t.here(), t.path("left"));
+    t.text("right");
+    t.press(KeyCode::Enter);
+    t.wait();
+    assert_eq!(t.here(), t.path("left/a.zip"));
+    t.on("in.txt");
+    t.press(KeyCode::F(3));
+    t.wait();
+    assert!(t.screen(100, 24).contains("inside"));
+    t.press(KeyCode::Esc);
+    // It is remembered.
+    t.text("cd ..");
+    t.press(KeyCode::Enter);
+    t.press(KeyCode::Enter);
+    t.wait();
+    assert_eq!(t.here(), t.path("left/a.zip"));
+}
+
+#[test]
+fn giving_up_on_the_password_stays_outside() {
+    let mut t = Test::with_zip(Some("right"));
+    t.press(KeyCode::Enter);
+    t.wait();
+    t.press(KeyCode::Esc);
+    assert!(t.app.dialog.is_none() && t.app.opening.is_none());
+    assert_eq!(t.here(), t.path("left"));
+}
+
+#[test]
+fn a_damaged_zip_is_reported() {
+    let mut t = Test::with_zip(None);
+    fs::write(t.path("left/a.zip"), "nothing").unwrap();
+    t.press(KeyCode::Enter);
+    t.wait();
+    assert!(t.choice().lines[0].contains("damaged"));
+    assert_eq!(t.here(), t.path("left"));
+}
+
+#[test]
+fn nothing_changes_inside_a_zip() {
+    let mut t = Test::with_zip(None);
+    let before = fs::read(t.path("left/a.zip")).unwrap();
+    t.press(KeyCode::Enter);
+    t.wait();
+    t.on("in.txt");
+    let shift = |n| KeyEvent::new(KeyCode::F(n), KeyModifiers::SHIFT);
+    let keys = [4, 6, 7, 8].map(|n| KeyCode::F(n).into()).into_iter();
+    let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+    for key in keys.chain([shift(6), shift(8), alt_enter]) {
+        assert!(t.app.key(key).is_none());
+        assert!(t.app.dialog.is_none() && t.app.notice.is_some(), "{key:?}");
+    }
+    // A command would run in another folder than the one shown.
+    t.text("rm -rf *");
+    assert!(t.press(KeyCode::Enter).is_none());
+    assert_eq!(t.app.command.text(), "rm -rf *");
+    t.press(KeyCode::Esc);
+    // Copying into it, from the other panel.
+    t.press(KeyCode::Tab);
+    fs::write(t.path("right/new"), "new").unwrap();
+    t.app.reload();
+    t.on("new");
+    t.press(KeyCode::F(5));
+    t.press(KeyCode::Enter);
+    assert!(t.choice().lines[0].contains("can't change ZIP files"));
+    assert_eq!(fs::read(t.path("left/a.zip")).unwrap(), before);
+}
+
+#[test]
+fn a_zip_file_itself_can_still_be_copied_and_renamed() {
+    let mut t = Test::with_zip(None);
+    t.press(KeyCode::F(5));
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert!(t.path("right/a.zip").is_file());
+    t.on("a.zip");
+    t.ctrl('r');
+    t.text("b.zip");
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert!(t.path("left/b.zip").is_file() && !t.path("left/a.zip").exists());
 }

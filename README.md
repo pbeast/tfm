@@ -24,6 +24,10 @@ favorites, F6 renames a favorite, F8 removes it from the list and Shift+↑/↓ 
 
 **Space** selects the current file or folder and moves to the next one, as long as the command line is empty.
 
+**ZIP files:** Enter goes inside, where viewing (F3), the preview, selecting and copying out (F5) work as in a folder. A
+protected archive asks for its password first. ZIP files can't be created or changed yet. To open one in its application
+instead, type `open name.zip`.
+
 **Shift+F9** (or **Ctrl+L**, then T) opens the settings, to choose a colour theme. Light: Catppuccin Latte,
 Solarized Light. Dark: Ayu Dark, Catppuccin Macchiato and Mocha, Dracula, Everforest Dark, GitHub Dark, Gruvbox Dark,
 Kanagawa, Monokai, Night Owl, Nord, One Dark, Rose Pine, Solarized Dark, Tokyo Night. And blue: Norton Commander.

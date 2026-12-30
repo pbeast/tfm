@@ -1,0 +1,369 @@
+//! Reading files wherever they are: on a disk or inside an archive.
+//!
+//! A place inside an archive is an ordinary path, such as `/x/photos.zip/2024/a.jpg`. Nothing on a
+//! disk can be below a file, so such a path can't mean anything else. [`Files`] finds the
+//! [`Source`] that a path belongs to; panels, previews and copying don't know the difference.
+
+use crate::archive::{Archive, Unlock};
+use crate::panel::{Entry, Kind};
+use crate::platform::{CopyProgress, Platform};
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::SystemTime;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Dir,
+    File,
+    Link,
+    /// Sockets, pipes, devices.
+    Special,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Meta {
+    pub kind: FileKind,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    /// Whether reading the content would download it.
+    pub offline: bool,
+}
+
+impl Meta {
+    pub fn is_dir(&self) -> bool {
+        self.kind == FileKind::Dir
+    }
+}
+
+/// Changes when a folder does: a size and a date.
+pub type Stamp = (u64, Option<SystemTime>);
+
+/// The contents of a folder.
+#[derive(Default)]
+pub struct Listing {
+    pub entries: Vec<Entry>,
+    pub stamp: Stamp,
+    /// Whether the executable permission means anything here.
+    pub marks_executables: bool,
+}
+
+/// Something that has files. Every method may be slow and may fail.
+pub trait Source: Send + Sync {
+    /// The entries of a folder, without "..".
+    fn list(&self, dir: &Path) -> io::Result<Listing>;
+
+    /// Only the names in a folder.
+    fn names(&self, dir: &Path) -> io::Result<Vec<OsString>>;
+
+    fn stamp(&self, dir: &Path) -> Stamp;
+
+    /// Whether the folder or anything in it changed since it was listed.
+    fn is_stale(&self, dir: &Path, listing: &Listing) -> bool;
+
+    fn metadata(&self, path: &Path, follow: bool) -> io::Result<Meta>;
+
+    /// Lets `f` read a file from its start.
+    fn read(&self, path: &Path, f: &mut ReadWith) -> io::Result<()>;
+
+    /// Copies a file or a link (as a link) to a new file on the disk, with its metadata. `root` is
+    /// the folder that the whole copy starts from.
+    fn copy_file(
+        &self,
+        path: &Path,
+        root: &Path,
+        dst: &Path,
+        progress: &mut CopyProgress,
+    ) -> io::Result<()>;
+
+    /// Gives a folder on the disk the metadata of this one.
+    fn copy_dir_metadata(&self, path: &Path, dst: &Path) -> io::Result<()>;
+}
+
+pub type ReadWith<'a> = dyn FnMut(&mut dyn Read) -> io::Result<()> + 'a;
+
+struct Disk(Arc<dyn Platform>);
+
+impl Disk {
+    fn meta(&self, m: &Metadata) -> Meta {
+        let kind = if m.is_symlink() {
+            FileKind::Link
+        } else if m.is_dir() {
+            FileKind::Dir
+        } else if m.is_file() {
+            FileKind::File
+        } else {
+            FileKind::Special
+        };
+        let offline = self.0.is_offline(m);
+        Meta { kind, size: m.len(), modified: m.modified().ok(), offline }
+    }
+}
+
+impl Source for Disk {
+    fn list(&self, dir: &Path) -> io::Result<Listing> {
+        let stamp = self.stamp(dir);
+        let marks_executables = self.0.marks_executables(dir);
+        let mut entries = Vec::new();
+        for item in fs::read_dir(dir)? {
+            let item = item?;
+            // An entry can disappear between listing and reading it.
+            let Ok(meta) = item.metadata() else { continue };
+            let kind = match self.meta(&meta).kind {
+                FileKind::Link => match fs::metadata(item.path()) {
+                    Ok(m) if m.is_dir() => Kind::LinkToDir,
+                    Ok(_) => Kind::LinkToFile,
+                    Err(_) => Kind::BrokenLink,
+                },
+                FileKind::Dir => Kind::Dir,
+                FileKind::File => Kind::File,
+                FileKind::Special => Kind::Special,
+            };
+            let name = item.file_name();
+            entries.push(Entry {
+                hidden: self.0.is_hidden(&name, &meta),
+                executable: marks_executables && self.0.is_executable(&name, &meta),
+                size: if kind == Kind::Dir { 0 } else { meta.len() },
+                modified: meta.modified().ok(),
+                name,
+                kind,
+            });
+        }
+        Ok(Listing { entries, stamp, marks_executables })
+    }
+
+    fn names(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        fs::read_dir(dir)?.map(|e| e.map(|e| e.file_name())).collect()
+    }
+
+    fn stamp(&self, dir: &Path) -> Stamp {
+        (0, dir.metadata().and_then(|m| m.modified()).ok())
+    }
+
+    fn is_stale(&self, dir: &Path, listing: &Listing) -> bool {
+        self.stamp(dir) != listing.stamp
+            || listing.entries.iter().filter(|e| e.kind != Kind::Parent).any(|e| {
+                dir.join(&e.name).symlink_metadata().is_ok_and(|m| {
+                    let executable = listing.marks_executables && self.0.is_executable(&e.name, &m);
+                    m.modified().ok() != e.modified
+                        || (!m.is_dir() && m.len() != e.size)
+                        || executable != e.executable
+                })
+            })
+    }
+
+    fn metadata(&self, path: &Path, follow: bool) -> io::Result<Meta> {
+        let meta = if follow { path.metadata() } else { path.symlink_metadata() };
+        meta.map(|m| self.meta(&m))
+    }
+
+    fn read(&self, path: &Path, f: &mut ReadWith) -> io::Result<()> {
+        f(&mut File::open(path)?)
+    }
+
+    fn copy_file(
+        &self,
+        path: &Path,
+        _root: &Path,
+        dst: &Path,
+        progress: &mut CopyProgress,
+    ) -> io::Result<()> {
+        self.0.copy_file(path, dst, progress)
+    }
+
+    fn copy_dir_metadata(&self, path: &Path, dst: &Path) -> io::Result<()> {
+        self.0.copy_dir_metadata(path, dst)
+    }
+}
+
+/// What happened when entering an archive.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Entered {
+    /// It can be read. Some entries are left out because their names are unsafe.
+    Ready { refused: usize },
+    NeedsPassword {
+        /// Whether one was given, but didn't fit.
+        wrong: bool,
+    },
+}
+
+/// Everything tfm can read. Cloning is cheap, and the clones share the open archives.
+#[derive(Clone)]
+pub struct Files {
+    platform: Arc<dyn Platform>,
+    disk: Arc<Disk>,
+    archives: Arc<Mutex<HashMap<PathBuf, Arc<Archive>>>>,
+    /// Kept only in memory, for as long as tfm runs.
+    passwords: Arc<Mutex<HashMap<PathBuf, String>>>,
+}
+
+impl From<Arc<dyn Platform>> for Files {
+    fn from(platform: Arc<dyn Platform>) -> Files {
+        let disk = Arc::new(Disk(platform.clone()));
+        Files { platform, disk, archives: Arc::default(), passwords: Arc::default() }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn is_zip_name(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+impl Files {
+    pub fn platform(&self) -> &Arc<dyn Platform> {
+        &self.platform
+    }
+
+    /// Splits a path into an archive and the place inside, which is empty for the archive itself.
+    pub fn archive_of(&self, path: &Path) -> Option<(PathBuf, PathBuf)> {
+        let mut archive = PathBuf::new();
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            archive.push(part);
+            // Only looks at the disk for names that could be one.
+            if is_zip_name(&archive) && archive.metadata().is_ok_and(|m| m.is_file()) {
+                return Some((archive, parts.as_path().to_path_buf()));
+            }
+        }
+        None
+    }
+
+    /// Whether a path is a place inside an archive. The archive itself is an ordinary file.
+    pub fn is_inside(&self, path: &Path) -> bool {
+        self.archive_of(path).is_some_and(|(_, inner)| !inner.as_os_str().is_empty())
+    }
+
+    /// The archive that is open, if it is still the same file.
+    fn opened(&self, path: &Path) -> Option<Arc<Archive>> {
+        let archive = lock(&self.archives).get(path).cloned()?;
+        (archive.stamp() == Archive::stamp_of(path)).then_some(archive)
+    }
+
+    /// Opens an archive without keeping it open.
+    pub fn peek(&self, path: &Path) -> io::Result<Arc<Archive>> {
+        if let Some(archive) = self.opened(path) {
+            return Ok(archive);
+        }
+        let password = lock(&self.passwords).get(path).cloned();
+        Archive::open(path, self.platform.clone(), password).map(Arc::new)
+    }
+
+    fn archive(&self, path: &Path) -> io::Result<Arc<Archive>> {
+        let archive = self.peek(path)?;
+        lock(&self.archives).insert(path.to_path_buf(), archive.clone());
+        Ok(archive)
+    }
+
+    /// Whether an archive can be entered without waiting and without asking for a password.
+    pub fn is_ready(&self, archive: &Path) -> bool {
+        self.opened(archive).is_some_and(|a| a.is_unlocked())
+    }
+
+    /// Reads the list of an archive and checks the password, which can take a while.
+    pub fn enter(&self, path: &Path, password: Option<String>) -> io::Result<Entered> {
+        let archive = self.archive(path)?;
+        let ready = Ok(Entered::Ready { refused: archive.refused });
+        if archive.is_unlocked() {
+            return ready;
+        }
+        let known = lock(&self.passwords).get(path).cloned();
+        let wrong = password.is_some();
+        let Some(password) = password.or(known) else {
+            return Ok(Entered::NeedsPassword { wrong });
+        };
+        match archive.unlock(&password)? {
+            Unlock::Done => {
+                lock(&self.passwords).insert(path.to_path_buf(), password);
+                ready
+            }
+            Unlock::WrongPassword => Ok(Entered::NeedsPassword { wrong }),
+        }
+    }
+
+    /// Closes the archives that none of these folders is in, so that their volumes can be ejected.
+    pub fn close_unused(&self, folders: &[&Path]) {
+        lock(&self.archives).retain(|path, _| folders.iter().any(|f| f.starts_with(path)));
+    }
+
+    /// The source of an item, and its path there. An archive itself is a file on the disk.
+    fn item(&self, path: &Path) -> io::Result<(Arc<dyn Source>, PathBuf)> {
+        match self.archive_of(path) {
+            Some((archive, inner)) if !inner.as_os_str().is_empty() => {
+                Ok((self.archive(&archive)?, inner))
+            }
+            _ => Ok((self.disk.clone(), path.to_path_buf())),
+        }
+    }
+
+    /// The source of a folder, and its path there. An archive itself is the folder at its top.
+    fn folder(&self, path: &Path) -> io::Result<(Arc<dyn Source>, PathBuf)> {
+        match self.archive_of(path) {
+            Some((archive, inner)) => Ok((self.archive(&archive)?, inner)),
+            None => Ok((self.disk.clone(), path.to_path_buf())),
+        }
+    }
+
+    // --- The same as in `Source`, for any path ---
+
+    pub fn list(&self, dir: &Path) -> io::Result<Listing> {
+        let (source, path) = self.folder(dir)?;
+        source.list(&path)
+    }
+
+    /// The full paths of everything in a folder.
+    pub fn children(&self, dir: &Path) -> io::Result<Vec<PathBuf>> {
+        let (source, path) = self.folder(dir)?;
+        Ok(source.names(&path)?.into_iter().map(|n| dir.join(n)).collect())
+    }
+
+    pub fn stamp(&self, dir: &Path) -> Stamp {
+        match self.archive_of(dir) {
+            // Without opening it, because that may be what failed.
+            Some((archive, _)) => Archive::stamp_of(&archive),
+            None => self.disk.stamp(dir),
+        }
+    }
+
+    pub fn is_stale(&self, dir: &Path, listing: &Listing) -> bool {
+        match self.archive_of(dir) {
+            Some((archive, _)) => Archive::stamp_of(&archive) != listing.stamp,
+            None => self.disk.is_stale(dir, listing),
+        }
+    }
+
+    pub fn metadata(&self, path: &Path, follow: bool) -> io::Result<Meta> {
+        let (source, path) = self.item(path)?;
+        source.metadata(&path, follow)
+    }
+
+    pub fn read(&self, path: &Path, f: &mut ReadWith) -> io::Result<()> {
+        let (source, path) = self.item(path)?;
+        source.read(&path, f)
+    }
+
+    pub fn copy_file(
+        &self,
+        path: &Path,
+        root: &Path,
+        dst: &Path,
+        progress: &mut CopyProgress,
+    ) -> io::Result<()> {
+        let (source, inner) = self.item(path)?;
+        let root = match self.archive_of(root) {
+            Some((_, root)) => root,
+            None => root.to_path_buf(),
+        };
+        source.copy_file(&inner, &root, dst, progress)
+    }
+
+    pub fn copy_dir_metadata(&self, path: &Path, dst: &Path) -> io::Result<()> {
+        let (source, path) = self.item(path)?;
+        source.copy_dir_metadata(&path, dst)
+    }
+}

@@ -1,14 +1,12 @@
 //! One panel: a folder's entries, the cursor, sorting and selection.
 
+use crate::files::{Files, Listing};
 use crate::mask::{Mask, MaskMode, fold, quick_match};
-use crate::platform::Platform;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,35 +58,30 @@ pub enum SortKey {
 }
 
 pub struct Panel {
-    platform: Arc<dyn Platform>,
+    files: Files,
     path: PathBuf,
-    all: Vec<Entry>,
-    /// Indexes into `all`, after hiding and sorting.
+    listing: Listing,
+    /// Indexes into the listing, after hiding and sorting.
     visible: Vec<usize>,
     selected: HashSet<OsString>,
     cursor: usize,
     pub sort: SortKey,
     pub reverse: bool,
     show_hidden: bool,
-    dir_modified: Option<SystemTime>,
-    /// Whether the executable permission means anything here.
-    marks_executables: bool,
 }
 
 impl Panel {
-    pub fn new(platform: Arc<dyn Platform>, path: &Path) -> io::Result<Panel> {
+    pub fn new(files: impl Into<Files>, path: &Path) -> io::Result<Panel> {
         let mut panel = Panel {
-            platform,
+            files: files.into(),
             path: path.to_path_buf(),
-            all: Vec::new(),
+            listing: Listing::default(),
             visible: Vec::new(),
             selected: HashSet::new(),
             cursor: 0,
             sort: SortKey::Name,
             reverse: false,
             show_hidden: false,
-            dir_modified: None,
-            marks_executables: true,
         };
         panel.open(path)?;
         Ok(panel)
@@ -111,11 +104,11 @@ impl Panel {
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
-        self.visible.iter().map(|&i| &self.all[i])
+        self.visible.iter().map(|&i| &self.listing.entries[i])
     }
 
     pub fn current(&self) -> Option<&Entry> {
-        self.visible.get(self.cursor).map(|&i| &self.all[i])
+        self.visible.get(self.cursor).map(|&i| &self.listing.entries[i])
     }
 
     /// Full path of the entry under the cursor; `None` on "..".
@@ -142,61 +135,30 @@ impl Panel {
 
     // --- Reading folders ---
 
-    /// Returns the entries, and whether the executable permission means anything there.
-    fn read(&self, path: &Path) -> io::Result<(Vec<Entry>, bool)> {
-        let mut all = Vec::new();
+    fn read(&self, path: &Path) -> io::Result<Listing> {
+        let mut listing = self.files.list(path)?;
         if path.parent().is_some() {
-            all.push(Entry {
+            let parent = Entry {
                 name: "..".into(),
                 kind: Kind::Parent,
                 size: 0,
                 modified: None,
                 hidden: false,
                 executable: false,
-            });
-        }
-        let marks_executables = self.platform.marks_executables(path);
-        for item in fs::read_dir(path)? {
-            let item = item?;
-            // An entry can disappear between listing and reading it.
-            let Ok(meta) = item.metadata() else { continue };
-            let kind = if meta.is_symlink() {
-                match fs::metadata(item.path()) {
-                    Ok(m) if m.is_dir() => Kind::LinkToDir,
-                    Ok(_) => Kind::LinkToFile,
-                    Err(_) => Kind::BrokenLink,
-                }
-            } else if meta.is_dir() {
-                Kind::Dir
-            } else if meta.is_file() {
-                Kind::File
-            } else {
-                Kind::Special
             };
-            let name = item.file_name();
-            all.push(Entry {
-                hidden: self.platform.is_hidden(&name, &meta),
-                executable: marks_executables && self.platform.is_executable(&name, &meta),
-                size: if kind == Kind::Dir { 0 } else { meta.len() },
-                modified: meta.modified().ok(),
-                name,
-                kind,
-            });
+            listing.entries.insert(0, parent);
         }
-        Ok((all, marks_executables))
+        Ok(listing)
     }
 
     /// Opens a folder. On failure the panel stays as it was.
     pub fn open(&mut self, path: &Path) -> io::Result<()> {
-        let dir_modified = path.metadata().and_then(|m| m.modified()).ok();
-        let (all, marks_executables) = self.read(path)?;
+        let listing = self.read(path)?;
         let came_from = (self.path.parent() == Some(path))
             .then(|| self.path.file_name().map(OsStr::to_os_string))
             .flatten();
-        self.dir_modified = dir_modified;
         self.path = path.to_path_buf();
-        self.all = all;
-        self.marks_executables = marks_executables;
+        self.listing = listing;
         self.selected.clear();
         self.cursor = 0;
         self.arrange();
@@ -209,13 +171,11 @@ impl Panel {
     /// Rereads the folder, keeping the cursor and selection. If the folder is gone, opens the
     /// nearest one that still exists.
     pub fn reload(&mut self) -> io::Result<()> {
-        let dir_modified = self.path.metadata().and_then(|m| m.modified()).ok();
+        let stamp = self.files.stamp(&self.path);
         match self.read(&self.path) {
-            Ok((all, marks_executables)) => {
+            Ok(listing) => {
                 let name = self.current().map(|e| e.name.clone());
-                self.dir_modified = dir_modified;
-                self.all = all;
-                self.marks_executables = marks_executables;
+                self.listing = listing;
                 self.arrange();
                 if let Some(name) = name {
                     self.move_to_name(&name);
@@ -234,7 +194,7 @@ impl Panel {
             }
             Err(e) => {
                 // Don't retry on every check when the folder can't be read.
-                self.dir_modified = dir_modified;
+                self.listing.stamp = stamp;
                 Err(e)
             }
         }
@@ -242,16 +202,7 @@ impl Panel {
 
     /// Whether the folder or anything in it changed since it was read.
     pub fn is_stale(&self) -> bool {
-        self.path.metadata().and_then(|m| m.modified()).ok() != self.dir_modified
-            || self.all.iter().filter(|e| e.kind != Kind::Parent).any(|e| {
-                self.path.join(&e.name).symlink_metadata().is_ok_and(|m| {
-                    let executable =
-                        self.marks_executables && self.platform.is_executable(&e.name, &m);
-                    m.modified().ok() != e.modified
-                        || (!m.is_dir() && m.len() != e.size)
-                        || executable != e.executable
-                })
-            })
+        self.files.is_stale(&self.path, &self.listing)
     }
 
     // --- Sorting and hiding ---
@@ -282,7 +233,8 @@ impl Panel {
 
     fn arrange(&mut self) {
         let mut order: Vec<(usize, String, String)> = self
-            .all
+            .listing
+            .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| self.show_hidden || !e.hidden)
@@ -296,7 +248,7 @@ impl Panel {
                 (i, fold(&e.name.to_string_lossy()), ext)
             })
             .collect();
-        let (all, sort, reverse) = (&self.all, self.sort, self.reverse);
+        let (all, sort, reverse) = (&self.listing.entries, self.sort, self.reverse);
         order.sort_by(|(ai, an, ax), (bi, bn, bx)| {
             let (a, b) = (&all[*ai], &all[*bi]);
             let group = |e: &Entry| match e.kind {
@@ -344,7 +296,7 @@ impl Panel {
     pub fn set_selected(&mut self, rows: std::ops::RangeInclusive<usize>, select: bool) {
         for row in rows {
             let Some(&i) = self.visible.get(row) else { break };
-            let e = &self.all[i];
+            let e = &self.listing.entries[i];
             if e.kind == Kind::Parent {
                 continue;
             }
@@ -410,7 +362,7 @@ impl Panel {
         let found = (0..len)
             .map(|i| if backwards { (from + len - i) % len } else { (from + i) % len })
             .find(|&i| {
-                let e = &self.all[self.visible[i]];
+                let e = &self.listing.entries[self.visible[i]];
                 e.kind != Kind::Parent && quick_match(typed, &e.name.to_string_lossy())
             });
         if let Some(i) = found {
@@ -424,6 +376,7 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::platform::native;
+    use std::fs;
 
     fn setup() -> (tempfile::TempDir, Panel) {
         let dir = tempfile::tempdir().unwrap();

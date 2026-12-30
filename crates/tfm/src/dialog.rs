@@ -16,7 +16,11 @@ pub enum Dialog {
     Input(InputDialog),
     Choice(Choice),
     Progress(JobId),
-    Help { scroll: u16 },
+    /// The list of an archive is being read.
+    Opening,
+    Help {
+        scroll: u16,
+    },
     Settings(Settings),
     Places(Places),
 }
@@ -114,6 +118,11 @@ pub enum Purpose {
         favorite: Favorite,
     },
     ViewerSearch,
+    /// For an archive, to show a folder in it.
+    Password {
+        archive: PathBuf,
+        path: PathBuf,
+    },
 }
 
 /// A message with buttons, or a menu when `vertical`.

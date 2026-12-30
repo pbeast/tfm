@@ -35,6 +35,12 @@ pub trait Platform: Send + Sync {
     /// Copies permissions, dates and extended attributes of a folder.
     fn copy_dir_metadata(&self, src: &Path, dst: &Path) -> io::Result<()>;
 
+    /// Marks something copied out of an archive the way the archive itself is marked, so that the
+    /// system is as careful with it as with other files from the internet.
+    fn mark_origin(&self, _archive: &Path, _copy: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Renames within a volume. Without `replace`, fails with `AlreadyExists` if `dst` exists.
     fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()>;
 

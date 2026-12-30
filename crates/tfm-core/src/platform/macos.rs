@@ -171,6 +171,36 @@ impl Platform for MacOs {
         })
     }
 
+    fn mark_origin(&self, archive: &Path, copy: &Path) -> io::Result<()> {
+        const NAME: &CStr = c"com.apple.quarantine";
+        let (archive, copy) = (cstr(archive)?, cstr(copy)?);
+        let mut value = [0u8; 1024];
+        // SAFETY: the paths and the name are valid C strings, and the buffer has the given size.
+        let len = unsafe {
+            libc::getxattr(
+                archive.as_ptr(),
+                NAME.as_ptr(),
+                value.as_mut_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        // Usually there is no such mark.
+        let Ok(len) = usize::try_from(len) else { return Ok(()) };
+        // SAFETY: as above, and `len` bytes of the buffer are filled in.
+        check(unsafe {
+            libc::setxattr(
+                copy.as_ptr(),
+                NAME.as_ptr(),
+                value.as_ptr().cast(),
+                len,
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        })
+    }
+
     fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
         if replace {
             return std::fs::rename(src, dst);

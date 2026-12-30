@@ -2,13 +2,15 @@
 //! huge folder never holds up the user.
 
 use crate::certificate;
+use crate::files::{FileKind, Files, Source};
 use crate::highlight::{Highlighter, Style};
+use crate::panel::Kind;
 use crate::platform::Platform;
 use crate::render::{self, Document};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::fs::{self, File, Metadata};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -23,6 +25,8 @@ const TAB: usize = 4;
 const DELAY: Duration = Duration::from_millis(40);
 const REPORT_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Pictures in archives are read into memory as a whole.
+const MAX_ARCHIVED_IMAGE: u64 = 64 * 1024 * 1024;
 /// Larger pictures are scaled down, to keep little in memory.
 const MAX_PIXELS: u32 = 1600;
 /// Decoding a photo can take hundreds of megabytes for a moment, so do one at a time.
@@ -117,7 +121,7 @@ impl Preview {
     /// until the new one is complete. `pictures` asks for the picture of an image, not just its
     /// description.
     pub fn start(
-        platform: Arc<dyn Platform>,
+        files: impl Into<Files>,
         path: PathBuf,
         stamp: (u64, Option<SystemTime>),
         old: Option<&Preview>,
@@ -127,7 +131,9 @@ impl Preview {
         let refresh = !matches!(content, Content::Loading);
         let state = Mutex::new(State { content, done: false });
         let shared = Arc::new(Shared { state, cancelled: AtomicBool::new(false) });
-        let worker = Worker { platform, shared: shared.clone(), refresh, pictures };
+        let files = files.into();
+        let platform = files.platform().clone();
+        let worker = Worker { platform, files, shared: shared.clone(), refresh, pictures };
         let item = path.clone();
         thread::spawn(move || {
             thread::sleep(DELAY);
@@ -163,6 +169,7 @@ impl Preview {
 
 struct Worker {
     platform: Arc<dyn Platform>,
+    files: Files,
     shared: Arc<Shared>,
     refresh: bool,
     pictures: bool,
@@ -176,7 +183,27 @@ impl Worker {
     }
 
     fn read(&self, path: &Path) -> Content {
-        let result = path.metadata().and_then(|meta| {
+        let result = match self.files.archive_of(path) {
+            // Whatever only has the name of a ZIP file is previewed like any other file.
+            Some((archive, inner)) if inner.as_os_str().is_empty() => self
+                .files
+                .peek(&archive)
+                .and_then(|a| self.archived_folder(&*a, &inner))
+                .or_else(|_| self.on_disk(path)),
+            Some((archive, inner)) => {
+                self.files.peek(&archive).and_then(|a| match a.metadata(&inner, true)?.kind {
+                    FileKind::Dir => self.archived_folder(&*a, &inner),
+                    FileKind::File => self.file(path),
+                    _ => Ok(Content::Binary),
+                })
+            }
+            None => self.on_disk(path),
+        };
+        result.unwrap_or_else(|e| Content::Error(self.platform.explain_error(path, &e)))
+    }
+
+    fn on_disk(&self, path: &Path) -> io::Result<Content> {
+        path.metadata().and_then(|meta| {
             if self.platform.is_offline(&meta) {
                 Ok(Content::NotDownloaded)
             } else if meta.is_dir() {
@@ -187,8 +214,27 @@ impl Worker {
                 // Opening a pipe would wait forever.
                 Ok(Content::Binary)
             }
-        });
-        result.unwrap_or_else(|e| Content::Error(self.platform.explain_error(path, &e)))
+        })
+    }
+
+    fn archived_folder(&self, source: &dyn Source, path: &Path) -> io::Result<Content> {
+        let mut info = FolderInfo::default();
+        let mut folders = vec![path.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            if self.shared.cancelled() {
+                return Ok(Content::Loading);
+            }
+            for entry in source.list(&folder)?.entries {
+                if entry.kind == Kind::Dir {
+                    info.folders += 1;
+                    folders.push(folder.join(&entry.name));
+                } else {
+                    info.files += 1;
+                    info.bytes += entry.size;
+                }
+            }
+        }
+        Ok(Content::Folder(info))
     }
 
     fn folder(&self, path: &Path, meta: &Metadata) -> io::Result<Content> {
@@ -235,7 +281,7 @@ impl Worker {
 
     fn file(&self, path: &Path) -> io::Result<Content> {
         let mut bytes = Vec::new();
-        File::open(path)?.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
+        self.files.read(path, &mut |r| r.take(MAX_BYTES + 1).read_to_end(&mut bytes).map(drop))?;
         let cut = bytes.len() as u64 > MAX_BYTES;
         if cut {
             // Drop the last line, which is probably incomplete.
@@ -287,7 +333,18 @@ impl Worker {
 impl Worker {
     /// `None` if it isn't an image in a known format.
     fn image(&self, path: &Path) -> Option<Content> {
-        let reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+        if !self.files.is_inside(path) {
+            return self.decode(BufReader::new(File::open(path).ok()?));
+        }
+        // Decoding jumps back and forth, which compressed files don't allow.
+        let mut bytes = Vec::new();
+        let limit = MAX_ARCHIVED_IMAGE;
+        self.files.read(path, &mut |r| r.take(limit).read_to_end(&mut bytes).map(drop)).ok()?;
+        self.decode(Cursor::new(bytes))
+    }
+
+    fn decode(&self, file: impl BufRead + Seek) -> Option<Content> {
+        let reader = ImageReader::new(file).with_guessed_format().ok()?;
         let format = match reader.format()? {
             image::ImageFormat::Bmp => "BMP",
             image::ImageFormat::Gif => "GIF",

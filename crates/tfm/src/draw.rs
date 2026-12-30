@@ -14,6 +14,7 @@ use ratatui::layout::{Constraint, Layout, Position, Rect, Size};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Gauge, Padding, Paragraph, Wrap};
+use std::path::Path;
 use tfm_core::highlight;
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::OpKind;
@@ -53,6 +54,8 @@ const HELP: &str = "\
 Panels
  Tab         Other panel          Ctrl+U   Swap panels
  Enter       Open, run            Ctrl+\\   Root folder
+             On a ZIP file: go inside, to view files (F3) or copy
+             them out (F5). The command open name.zip uses its application
  Ctrl+PgUp   Parent folder        Ctrl+H   Hidden files on/off
  Ctrl+Q      Preview in the other panel; Tab there and back to scroll it
  Ctrl+]      Source or rendered view of Markdown, in the preview and viewer
@@ -113,6 +116,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_help(f, *scroll);
             // Any key closes the help, and so does a click anywhere.
             app.buttons.push((f.area(), KeyCode::Esc.into()));
+        }
+        Some(Dialog::Opening) => {
+            if let Some(opening) = &app.opening {
+                app.buttons = draw_opening(f, &opening.archive);
+            }
         }
         Some(Dialog::Progress(id)) => {
             if let Some(r) = app.job(*id) {
@@ -689,7 +697,10 @@ fn draw_input(f: &mut Frame, d: &InputDialog, cursor: Cursor) -> Vec<(Rect, KeyE
         Layout::vertical([1, 1, extra, 1, 1].map(Constraint::Length)).areas(inner);
     f.render_widget(Line::from(shorten(&d.label, label.width as usize)), label);
     let style = if d.input.is_fresh() { CURSOR } else { Style::new().underlined() };
-    draw_text_input(f, &d.input, field, style, cursor);
+    match d.purpose {
+        Purpose::Password { .. } => draw_text_input(f, &d.input.masked(), field, style, cursor),
+        _ => draw_text_input(f, &d.input, field, style, cursor),
+    }
     let mut keys = vec![("Enter OK", KeyCode::Enter), ("Esc cancel", KeyCode::Esc)];
     if checkbox.is_some() {
         keys.insert(1, ("Tab select/deselect/invert", KeyCode::Tab));
@@ -862,9 +873,20 @@ fn draw_help(f: &mut Frame, scroll: u16) {
 }
 
 /// Returns where the dialog can be clicked.
+fn draw_opening(f: &mut Frame, archive: &Path) -> Vec<(Rect, KeyEvent)> {
+    let inner = frame(f, "Opening", ACCENT, dialog_width(f), 4);
+    let [name, text, _, hint] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
+    let width = inner.width as usize;
+    f.render_widget(Line::from(shorten(&display(archive.as_os_str()), width)), name);
+    f.render_widget(Line::from("Reading the list of files…"), text);
+    draw_hints(f, &[("Esc cancel", KeyCode::Esc)], hint)
+}
+
 fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) -> Vec<(Rect, KeyEvent)> {
     let p = r.job.progress();
-    let inner = frame(f, title(r.job.kind), ACCENT, dialog_width(f), 5);
+    let unpacking = r.unpacked.is_some();
+    let title = if unpacking { "Unpacking" } else { title(r.job.kind) };
+    let inner = frame(f, title, ACCENT, dialog_width(f), 5);
     let [name, gauge, numbers, _, hint] = Layout::vertical([Constraint::Length(1); 5]).areas(inner);
     let width = inner.width as usize;
     f.render_widget(Line::from(shorten(&display(p.current.as_os_str()), width)), name);
@@ -896,6 +918,9 @@ fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) -> Vec<(Rect, KeyEv
     ];
     if jobs < 2 {
         keys.pop();
+    }
+    if unpacking {
+        keys = vec![("Esc cancel", KeyCode::Esc)];
     }
     draw_hints(f, &keys, hint)
 }
