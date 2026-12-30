@@ -1119,6 +1119,24 @@ fn huge_markdown_opens_as_source() {
     assert!(screen.contains("# Title") && screen.contains("over 4 MB"), "{screen}");
 }
 
+/// Rundll32 is a windowed program that ends at once when it isn't told what to do.
+#[cfg(windows)]
+#[test]
+fn windowed_programs_are_not_waited_for() {
+    let mut t = Test::new();
+    let system = std::env::var("SystemRoot").unwrap();
+    fs::copy(format!(r"{system}\System32\rundll32.exe"), t.path("left/app.exe")).unwrap();
+    fs::copy(format!(r"{system}\System32\where.exe"), t.path("left/tool.exe")).unwrap();
+    t.app.reload();
+    for (name, windowed) in [("app.exe", true), ("tool.exe", false)] {
+        t.on(name);
+        assert_eq!(t.press(KeyCode::Enter).is_none(), windowed, "{name}");
+        t.text(name);
+        assert_eq!(t.press(KeyCode::Enter).is_none(), windowed, "{name} as a command");
+        assert!(t.app.dialog.is_none());
+    }
+}
+
 /// With a missing file, so that the test opens no window.
 #[test]
 fn properties_have_two_keys_and_tab_is_not_one() {
@@ -1181,9 +1199,8 @@ fn settings_show_a_theme_at_once_and_save_it() {
     t.press(KeyCode::Esc);
     assert!(t.app.dialog.is_none() && t.app.theme.is_none() && !config.exists());
 
-    // Where F-keys don't work. Going back from the first theme leads to the last.
-    t.ctrl('l');
-    t.press(KeyCode::Char('t'));
+    // Going back from the first theme leads to the last.
+    t.app.key(shift_f9);
     t.press(KeyCode::Left);
     assert_eq!(theme_name(&t), Some("Tokyo Night"));
     // A shortcut pressed by mistake neither saves nor cancels.
@@ -1227,11 +1244,21 @@ fn unusable_settings_are_explained_and_kept() {
 }
 
 #[test]
+fn the_sort_menu_only_sorts() {
+    let mut t = Test::new();
+    t.ctrl('l');
+    let labels: Vec<_> = t.choice().buttons.iter().map(|b| b.label.as_str()).collect();
+    assert_eq!(labels, ["Name", "Extension", "Modified", "Size", "Unsorted"]);
+    t.press(KeyCode::Char('t'));
+    assert!(!matches!(t.app.dialog, Some(Dialog::Settings(_))));
+}
+
+#[test]
 fn settings_with_the_mouse() {
     let mut t = Test::new();
     t.app.configure(Some(t.path("config.toml")));
-    t.ctrl('l');
-    t.click_text("Settings…");
+    t.app.shift = true;
+    t.click_text("Settings");
     t.click_text("›");
     // Quickly again, which isn't a double click on a button.
     t.click_text("›");
@@ -1241,8 +1268,8 @@ fn settings_with_the_mouse() {
     assert!(t.app.dialog.is_none() && t.path("config.toml").exists());
 
     // The second half of a double click doesn't press what appears under the mouse.
-    t.ctrl('l');
-    t.click_text("Settings…");
+    t.app.shift = true;
+    t.click_text("Settings");
     let at = t.app.last_press.unwrap().1;
     t.app.buttons = vec![(Rect::new(at.x, at.y, 1, 1), KeyCode::Char('s').into())];
     t.app.mouse(MouseEvent {

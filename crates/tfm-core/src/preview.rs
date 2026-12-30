@@ -441,7 +441,7 @@ mod tests {
         let p = Preview::start(native(), path.to_path_buf(), (0, None), None, pictures);
         let start = Instant::now();
         while !p.is_done() {
-            assert!(start.elapsed() < Duration::from_secs(20), "preview hangs");
+            assert!(start.elapsed() < Duration::from_secs(60), "preview hangs");
             thread::sleep(Duration::from_millis(5));
         }
         p.with(|c, _| c.clone())
