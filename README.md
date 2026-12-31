@@ -91,8 +91,11 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **Panels:** Enter on a ZIP file goes inside; the command `open name.zip` opens it in its application instead. With the
   preview open, Tab goes there and back, to scroll it.
 - **Selecting:** Shift+↑/↓ also selects. Space does it only while the command line is empty.
-- **Selecting by mask** (Ctrl+A): masks look like `*.jpg,*.png|draft*`, where exclusions come after the `|`. Tab switches
-  to deselecting and inverting, and Ctrl+F includes folders.
+- **Dialogs:** Tab and Shift+Tab go through the fields, options and buttons, and ←/→ from button to button. Enter or
+  Space presses a button. Enter in a field means OK, and Esc cancels. While TFM waits, for example for a server, only
+  Esc and Space cancel.
+- **Selecting by mask** (Ctrl+A): masks look like `*.jpg,*.png|draft*`, where exclusions come after the `|`. "Mode"
+  switches to deselecting and inverting with ←/→, and Ctrl+F includes folders.
 - **Git panel** (Shift+F2): Tab goes to the file panel and back. ← and → go between the buttons, and from one list to the
   next. Space stages or unstages a file or folder. Enter shows the changes of a file or commit, folds a folder, or opens a
   pull request in the browser. F9 switches between a tree and a list of the files, and Ctrl+R refreshes everything. If Git

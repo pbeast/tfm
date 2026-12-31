@@ -158,7 +158,7 @@ fn hex(text: &str) -> Option<Rgb> {
     Some((part(0)?, part(2)?, part(4)?))
 }
 
-fn mix(a: Rgb, b: Rgb, share: f64) -> Rgb {
+pub fn mix(a: Rgb, b: Rgb, share: f64) -> Rgb {
     let part = |a: u8, b: u8| (f64::from(a) + (f64::from(b) - f64::from(a)) * share).round() as u8;
     (part(a.0, b.0), part(a.1, b.1), part(a.2, b.2))
 }

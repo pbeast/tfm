@@ -129,7 +129,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Input(d) => d.title.clone(),
                 Dialog::Transfer(d) => d.title().into(),
                 Dialog::Choice(c) => c.title.clone(),
-                Dialog::Progress(_) => "progress".into(),
+                Dialog::Progress(..) => "progress".into(),
                 Dialog::Opening => "opening".into(),
                 Dialog::Connecting => "connecting".into(),
                 Dialog::CheckingUpdates => "checking".into(),
@@ -254,8 +254,10 @@ fn selects_by_mask() {
 
     t.ctrl('a');
     t.press(KeyCode::Tab);
-    t.press(KeyCode::Tab);
-    assert!(t.screen(100, 30).contains("Invert selection"));
+    assert!(t.screen(100, 30).contains("Mode: < Select >"));
+    t.press(KeyCode::Left);
+    let screen = t.screen(100, 30);
+    assert!(screen.contains("Mode: < Invert >") && screen.contains("Invert selection"), "{screen}");
     t.press(KeyCode::Enter);
     assert_eq!(t.app.panel().targets(), [t.path("left/one.txt")]);
 }
@@ -523,15 +525,17 @@ fn mask_dialog_can_include_folders() {
     t.press(KeyCode::Enter);
     assert_eq!(count(&t), 2);
     t.ctrl('a');
-    t.click_text("[ ] Select folders");
-    assert!(t.screen(100, 20).contains("[x] Select folders"));
+    t.click_text("[ ] Include folders");
+    assert!(t.screen(100, 20).contains("[x] Include folders"));
     t.press(KeyCode::Enter);
     assert_eq!(count(&t), 3);
     // The same from the keyboard, deselecting.
     t.ctrl('a');
+    t.click_text("< Select >");
     t.press(KeyCode::Tab);
-    t.ctrl('f');
-    assert!(t.screen(100, 20).contains("[x] Deselect folders"));
+    t.press(KeyCode::Char(' '));
+    let screen = t.screen(100, 20);
+    assert!(screen.contains("< Deselect >") && screen.contains("[x] Include folders"), "{screen}");
     t.press(KeyCode::Enter);
     assert_eq!(count(&t), 0);
 }
@@ -594,12 +598,98 @@ fn dialog_buttons_can_be_clicked() {
     assert_eq!(t.app.panel().sort, SortKey::Size);
     // The keys named in a text dialog.
     t.ctrl('k');
-    t.click_text("Esc cancel");
+    t.click_text("Cancel [Esc]");
     assert!(t.app.dialog.is_none());
     t.ctrl('k');
     t.text("new");
-    t.click_text("Enter OK");
+    // Wherever the focus is.
+    t.press(KeyCode::BackTab);
+    t.click_text("OK [Enter]");
     assert!(t.path("left/new").is_dir());
+}
+
+#[test]
+fn tab_goes_to_the_buttons_of_text_dialogs() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    for open in ['k', 'c', 'a', 'r'] {
+        // Back from the field, and with the arrows between the buttons.
+        for keys in [&[KeyCode::BackTab][..], &[KeyCode::BackTab, KeyCode::Left, KeyCode::Right]] {
+            for press in [KeyCode::Enter, KeyCode::Char(' ')] {
+                t.ctrl(open);
+                for key in keys {
+                    t.press(*key);
+                }
+                // Only the field takes text.
+                t.text("x");
+                t.app.paste("y");
+                t.press(press);
+                assert!(t.app.dialog.is_none() && t.app.jobs.is_empty(), "{open} {press:?}");
+            }
+        }
+    }
+    assert!(!t.path("left/x").exists() && t.path("left/one.txt").exists());
+    // Forwards to OK.
+    t.ctrl('k');
+    t.text("new");
+    t.press(KeyCode::Tab);
+    t.press(KeyCode::Char(' '));
+    assert!(t.path("left/new").is_dir());
+}
+
+#[test]
+fn buttons_look_like_buttons() {
+    use ratatui::style::Color;
+    let mut t = Test::new();
+    let colours = |t: &mut Test, text: &str| {
+        let buffer = t.buffer(100, 20);
+        let screen = t.screen(100, 20);
+        let (y, line) = screen.lines().enumerate().find(|(_, l)| l.contains(text)).expect(text);
+        let x = line.split(text).next().unwrap().chars().count() - 1;
+        let cell = &buffer[(x as u16, y as u16)];
+        (cell.fg, cell.bg)
+    };
+    let (normal, focused) = ((Color::White, Color::DarkGray), (Color::Black, Color::Cyan));
+    t.ctrl('k');
+    assert_eq!(colours(&mut t, "OK [Enter]"), normal);
+    t.press(KeyCode::Tab);
+    assert_eq!(colours(&mut t, "OK [Enter]"), focused);
+    assert_eq!(colours(&mut t, "Cancel [Esc]"), normal);
+    t.press(KeyCode::Esc);
+    t.on("one.txt");
+    t.ctrl('w');
+    assert_eq!(colours(&mut t, "Delete permanently [D]"), normal);
+    assert_eq!(colours(&mut t, "Cancel [C]"), (Color::White, Color::Red));
+    // Without room for the shortcuts, only the labels.
+    t.press(KeyCode::Esc);
+    t.ctrl('k');
+    let screen = t.screen(30, 20);
+    assert!(screen.contains(" OK    Cancel ") && !screen.contains("Esc"), "{screen}");
+}
+
+#[test]
+fn progress_buttons() {
+    use ProgressFocus::{Background, Cancel, Next};
+    let press = |focus: &mut ProgressFocus, buttons, key: KeyCode| focus.key(buttons, key.into());
+    let one = ProgressFocus::buttons(false, 1);
+    let two = ProgressFocus::buttons(false, 2);
+    let unpacking = ProgressFocus::buttons(true, 2);
+    let mut focus = Background;
+    assert_eq!(press(&mut focus, two, KeyCode::Tab), None);
+    assert_eq!(press(&mut focus, two, KeyCode::Enter), Some(Next));
+    assert_eq!(press(&mut focus, two, KeyCode::Tab), None);
+    assert_eq!(press(&mut focus, two, KeyCode::Char(' ')), Some(Cancel));
+    assert_eq!(press(&mut focus, two, KeyCode::Esc), Some(Background));
+    assert_eq!(press(&mut focus, two, KeyCode::Char('n')), Some(Next));
+    // The other operation has finished.
+    focus = Next;
+    assert_eq!(press(&mut focus, one, KeyCode::Char('n')), None);
+    assert_eq!(press(&mut focus, one, KeyCode::Enter), Some(Background));
+    // Unpacking can only be cancelled.
+    assert_eq!(press(&mut focus, unpacking, KeyCode::Char('b')), None);
+    assert_eq!(press(&mut focus, unpacking, KeyCode::Enter), None);
+    assert_eq!(press(&mut focus, unpacking, KeyCode::Char(' ')), Some(Cancel));
+    assert_eq!(press(&mut focus, unpacking, KeyCode::Esc), Some(Cancel));
 }
 
 #[test]
@@ -2185,13 +2275,79 @@ fn the_box_is_off_and_plain_copying_is_unchanged() {
     assert!(!t.transfer().zip);
     let screen = t.screen(100, 30);
     assert!(screen.contains("[ ] Create a ZIP file") && !screen.contains("Password"), "{screen}");
-    // Tab goes around the two fields. A space is a character in a name.
-    t.press(KeyCode::Tab);
-    t.press(KeyCode::Tab);
+    // Tab goes around the two fields and the buttons. A space is a character in a name.
+    for _ in 0..4 {
+        t.press(KeyCode::Tab);
+    }
     t.text("a b");
     t.press(KeyCode::Enter);
     t.finish_jobs();
     assert_eq!(fs::read(t.path("left/a b")).unwrap(), b"one");
+}
+
+#[test]
+fn the_password_dialog_adapts_to_the_screen() {
+    let mut t = Test::new();
+    t.app.dialog = Some(Dialog::Secret(crate::dialog::SecretDialog {
+        title: "Password".into(),
+        lines: vec!["Password for web:".into()],
+        input: TextInput::prefilled("secret"),
+        save: Some(false),
+        focus: InputFocus::Field,
+    }));
+    let mut rows = |height| {
+        let screen = t.screen(100, height);
+        assert!(!screen.contains("secret"), "{screen}");
+        let row = |text: &str| screen.lines().position(|l| l.contains(text)).expect(text);
+        ["Password for web:", "••••••", "[ ] Save in", "OK [Enter]"].map(row)
+    };
+    let (roomy, tight) = (rows(24), rows(8));
+    assert_eq!(roomy.map(|r| r - roomy[0]), [0, 1, 3, 5]);
+    assert_eq!(tight.map(|r| r - tight[0]), [0, 1, 2, 4]);
+}
+
+#[test]
+fn only_the_suggested_text_looks_selected() {
+    use ratatui::style::Color;
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    let Some(Dialog::Transfer(d)) = &mut t.app.dialog else { panic!("no dialog") };
+    d.target = TextInput::prefilled("/some/folder/");
+    let backgrounds = |t: &mut Test| {
+        let screen = t.screen(100, 24);
+        let (y, line) =
+            screen.lines().enumerate().find(|(_, l)| l.contains("/some/folder/")).unwrap();
+        let x = line.split("/some/folder/").next().unwrap().chars().count() - 1;
+        let buffer = t.buffer(100, 24);
+        // Before the text, its first and last character, and after it.
+        [x - 1, x, x + 12, x + 13].map(|x| buffer[(x as u16, y as u16)].bg)
+    };
+    let (field, selected) = (Color::Indexed(8), Color::Cyan);
+    assert_eq!(backgrounds(&mut t), [field, selected, selected, field]);
+    t.press(KeyCode::End);
+    assert_eq!(backgrounds(&mut t), [field; 4]);
+}
+
+#[test]
+fn the_copy_dialog_has_space_if_there_is_room() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.ctrl('t');
+    t.passwords("secret", "other");
+    t.press(KeyCode::Enter);
+    // Lines of the dialog, without the borders beside it.
+    let texts =
+        ["Copy \"one.txt\"", "Create a ZIP", "Password", "Repeat", "Encryption", "different", "OK"];
+    let mut rows = |height| {
+        let screen = t.screen(100, height);
+        let row = |text: &str| screen.lines().position(|l| l.contains(text)).expect(text);
+        texts.map(row)
+    };
+    let (roomy, tight) = (rows(24), rows(13));
+    assert!(roomy.windows(2).all(|w| w[1] - w[0] > 1), "{roomy:?}");
+    assert_eq!(tight[6] - tight[0], 9, "{tight:?}");
 }
 
 #[test]
@@ -2262,7 +2418,7 @@ fn everything_fits_on_small_screens() {
     t.press(KeyCode::Enter);
     for (w, h) in [(80, 24), (40, 12)] {
         let screen = t.screen(w, h);
-        for text in ["[x] Create", "Password", "Repeat", "AES-256", "different", "Enter OK"] {
+        for text in ["[x] Create", "Password", "Repeat", "AES-256", "different", "OK [Enter]"] {
             assert!(screen.contains(text), "{text}\n{screen}");
         }
         assert!(!screen.contains("secret"));
