@@ -4,8 +4,8 @@
 use crate::archives::{Opening, Unpacked};
 use crate::commands::{self, Action};
 use crate::dialog::{
-    Choice, Dialog, InputDialog, JobId, Purpose, Reply, Settings, SettingsAction, SettingsFocus,
-    button,
+    Choice, Dialog, InputDialog, InputFocus, JobId, Pressed, ProgressFocus, Purpose, Reply,
+    Settings, SettingsAction, SettingsFocus, button,
 };
 use crate::git::{Git, GitButton, GitView};
 use crate::images::Images;
@@ -477,13 +477,13 @@ impl App {
             self.job_finished(r, &summary);
         }
         // Only a dialog the user is already looking at may turn into a question.
-        if let Some(Dialog::Progress(id)) = self.dialog {
+        if let Some(Dialog::Progress(id, _)) = self.dialog {
             self.show_job(id);
         }
     }
 
     fn job_finished(&mut self, r: RunningJob, s: &Summary) {
-        if matches!(self.dialog, Some(Dialog::Progress(id)) if id == r.id) {
+        if matches!(self.dialog, Some(Dialog::Progress(id, _)) if id == r.id) {
             self.dialog = None;
         }
         if let Some(unpacked) = r.unpacked {
@@ -552,7 +552,11 @@ impl App {
             return;
         };
         let Some(q) = &r.question else {
-            self.dialog = Some(Dialog::Progress(id));
+            let focus = match self.dialog {
+                Some(Dialog::Progress(_, focus)) => focus,
+                _ => ProgressFocus::default(),
+            };
+            self.dialog = Some(Dialog::Progress(id, focus));
             return;
         };
         if let (Some(unpacked), Question::Error { message, disconnected: None, .. }) =
@@ -712,9 +716,9 @@ impl App {
             return self.git.message().insert(text);
         }
         match &mut self.dialog {
-            Some(Dialog::Input(d)) => d.input.insert(text),
+            Some(Dialog::Input(d)) if d.focus == InputFocus::Field => d.input.insert(text),
             Some(Dialog::Palette(p)) => p.insert(text),
-            Some(Dialog::Secret(d)) => d.input.insert(text),
+            Some(Dialog::Secret(d)) if d.focus == InputFocus::Field => d.input.insert(text),
             Some(Dialog::ServerForm(d)) => {
                 if let Some(input) = d.input() {
                     input.insert(text);
@@ -1357,8 +1361,8 @@ impl App {
 
     pub fn ask(&mut self, title: &str, label: String, text: &str, purpose: Purpose) {
         let input = TextInput::prefilled(text);
-        self.dialog =
-            Some(Dialog::Input(InputDialog { title: title.into(), label, input, purpose }));
+        let (title, focus) = (title.into(), InputFocus::Field);
+        self.dialog = Some(Dialog::Input(InputDialog { title, label, input, purpose, focus }));
     }
 
     fn current_file(&mut self) -> Option<PathBuf> {
@@ -1672,52 +1676,48 @@ impl App {
     // --- Dialogs ---
 
     fn dialog_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        // Where Cancel is the only button.
+        let cancels = matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' '));
         match self.dialog.as_mut()? {
             Dialog::Opening => {
-                if key.code == KeyCode::Esc {
+                if cancels {
                     self.stop_opening();
                 }
             }
             Dialog::Connecting => {
-                if key.code == KeyCode::Esc {
+                if cancels {
                     self.stop_trip();
                 }
             }
             Dialog::CheckingUpdates => {
-                if key.code == KeyCode::Esc {
+                if cancels {
                     self.dialog = None;
                 }
             }
-            Dialog::Secret(d) => match key.code {
-                KeyCode::Esc => self.stop_trip(),
-                KeyCode::Enter => {
+            Dialog::Secret(d) => match d.key(key) {
+                None => {}
+                Some(Pressed::Cancel) => self.stop_trip(),
+                Some(Pressed::Ok) => {
                     let (secret, save) = (Secret(d.input.text().into()), d.save);
                     self.answer_server(secret, save);
                 }
-                KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
-                    d.save = d.save.map(|save| !save);
-                }
-                _ => {
-                    d.input.key(key);
-                }
             },
-            Dialog::Progress(id) => {
+            Dialog::Progress(id, focus) => {
                 let id = *id;
-                let unpacking = self.job(id).is_some_and(|r| r.unpacked.is_some());
-                match key.code {
-                    // Showing a file later, while the user does something else, would disturb.
-                    KeyCode::Esc if unpacking => self.cancel_job(id),
-                    KeyCode::Enter | KeyCode::Char('b') if unpacking => {}
-                    KeyCode::Char('c') => self.cancel_job(id),
-                    KeyCode::Enter | KeyCode::Esc | KeyCode::Char('b') => self.dialog = None,
-                    KeyCode::Tab => {
+                let jobs = self.jobs.len();
+                let job = self.jobs.iter().find(|r| r.id == id);
+                let unpacking = job.is_some_and(|r| r.unpacked.is_some());
+                match focus.key(ProgressFocus::buttons(unpacking, jobs), key) {
+                    None => {}
+                    Some(ProgressFocus::Background) => self.dialog = None,
+                    Some(ProgressFocus::Cancel) => self.cancel_job(id),
+                    Some(ProgressFocus::Next) => {
                         let i = self.jobs.iter().position(|r| r.id == id).unwrap_or(0);
-                        let next = self.jobs.get((i + 1) % self.jobs.len().max(1)).map(|r| r.id);
+                        let next = self.jobs.get((i + 1) % jobs.max(1)).map(|r| r.id);
                         if let Some(next) = next {
                             self.show_job(next);
                         }
                     }
-                    _ => {}
                 }
             }
             Dialog::Settings(settings) => match settings.key(key) {
@@ -1797,8 +1797,9 @@ impl App {
                     }
                 }
             },
-            Dialog::Input(d) => match key.code {
-                KeyCode::Esc => {
+            Dialog::Input(d) => match d.key(key) {
+                None => {}
+                Some(Pressed::Cancel) => {
                     let purpose = match self.dialog.take() {
                         Some(Dialog::Input(d)) => Some(d.purpose),
                         _ => None,
@@ -1817,24 +1818,10 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Enter => {
+                Some(Pressed::Ok) => {
                     if let Some(Dialog::Input(d)) = self.dialog.take() {
                         self.submit(d);
                     }
-                }
-                KeyCode::Tab => {
-                    if let Purpose::Mask { mode, .. } = &mut d.purpose {
-                        *mode = mode.next();
-                        d.title = mode.title().into();
-                    }
-                }
-                KeyCode::Char('f') if key.modifiers == KeyModifiers::CONTROL => {
-                    if let Purpose::Mask { folders, .. } = &mut d.purpose {
-                        *folders = !*folders;
-                    }
-                }
-                _ => {
-                    d.input.key(key);
                 }
             },
         }

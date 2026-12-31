@@ -2,7 +2,7 @@
 
 use crate::input::TextInput;
 use crate::palette::Palette;
-use crate::places::Places;
+use crate::places::{Places, click_key, clicked_row};
 use crate::servers::{ServerForm, Servers};
 use crate::transfer::TransferDialog;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -21,7 +21,7 @@ pub enum Dialog {
     Input(InputDialog),
     Transfer(TransferDialog),
     Choice(Choice),
-    Progress(JobId),
+    Progress(JobId, ProgressFocus),
     /// The list of an archive is being read.
     Opening,
     /// The user is waiting for a server.
@@ -119,7 +119,10 @@ impl Settings {
                 self.focus = Theme;
                 return Some(SettingsAction::Theme { back: c == '<' });
             }
-            KeyCode::Enter if self.focus == Cancel => return Some(SettingsAction::Cancel),
+            KeyCode::Enter | KeyCode::Char(' ') if self.focus == Cancel => {
+                return Some(SettingsAction::Cancel);
+            }
+            KeyCode::Char(' ') if self.focus == Save => return Some(SettingsAction::Save),
             KeyCode::Enter | KeyCode::Char('s' | 'S') => return Some(SettingsAction::Save),
             KeyCode::Esc | KeyCode::Char('c' | 'C') => return Some(SettingsAction::Cancel),
             _ => {}
@@ -128,11 +131,131 @@ impl Settings {
     }
 }
 
+/// The button of a dialog that was pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pressed {
+    Ok,
+    Cancel,
+}
+
+impl Pressed {
+    /// What clicking the button sends, wherever the focus is.
+    pub fn click_key(self) -> KeyCode {
+        click_key(self as usize)
+    }
+}
+
+/// What a key did in a dialog with OK and Cancel.
+pub enum Navigation {
+    Pressed(Pressed),
+    Moved,
+    /// It is for what has the focus.
+    Other,
+}
+
+/// Handles the keys that work the same in every dialog with OK and Cancel. These are the last two
+/// of the `stops`, which can have the focus.
+pub fn navigate<T: Copy + PartialEq>(stops: &[T], focus: &mut T, key: KeyEvent) -> Navigation {
+    let &[.., ok, cancel] = stops else { return Navigation::Other };
+    let on_button = *focus == ok || *focus == cancel;
+    let press =
+        |focus: T| Navigation::Pressed(if focus == cancel { Pressed::Cancel } else { Pressed::Ok });
+    let n = stops.len();
+    let at = stops.iter().position(|s| s == focus).unwrap_or(0);
+    *focus = match key.code {
+        KeyCode::Esc => return Navigation::Pressed(Pressed::Cancel),
+        KeyCode::Enter => return press(*focus),
+        KeyCode::Char(' ') if on_button => return press(*focus),
+        KeyCode::Char(c) if c == click_char(Pressed::Ok) => return press(ok),
+        KeyCode::Char(c) if c == click_char(Pressed::Cancel) => return press(cancel),
+        KeyCode::Left | KeyCode::Right if on_button => {
+            if *focus == ok {
+                cancel
+            } else {
+                ok
+            }
+        }
+        // The buttons are side by side, so the arrows leave them.
+        KeyCode::Up if on_button => stops[n.saturating_sub(3)],
+        KeyCode::Down if on_button => stops[0],
+        KeyCode::Tab | KeyCode::Down => stops[(at + 1) % n],
+        KeyCode::BackTab | KeyCode::Up => stops[(at + n - 1) % n],
+        _ => return Navigation::Other,
+    };
+    Navigation::Moved
+}
+
+fn click_char(button: Pressed) -> char {
+    match button.click_key() {
+        KeyCode::Char(c) => c,
+        _ => '\0',
+    }
+}
+
+/// What can have the focus in a dialog with one text field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputFocus {
+    Field,
+    /// Whether to select, deselect or invert.
+    Mode,
+    Folders,
+    /// Whether to save a password.
+    Save,
+    Ok,
+    Cancel,
+}
+
 pub struct InputDialog {
     pub title: String,
     pub label: String,
     pub input: TextInput,
     pub purpose: Purpose,
+    pub focus: InputFocus,
+}
+
+impl InputDialog {
+    /// What clicking the mode sends.
+    pub fn mode_key() -> KeyCode {
+        click_key(2)
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Option<Pressed> {
+        use InputFocus::{Cancel, Field, Folders, Mode, Ok};
+        let mut stops = vec![Field, Ok, Cancel];
+        if let Purpose::Mask { .. } = self.purpose {
+            stops.splice(1..1, [Mode, Folders]);
+        }
+        match navigate(&stops, &mut self.focus, key) {
+            Navigation::Pressed(button) => return Some(button),
+            Navigation::Moved => return None,
+            Navigation::Other => {}
+        }
+        if let Purpose::Mask { mode, folders } = &mut self.purpose {
+            let clicked = matches!(key.code, KeyCode::Char(c) if clicked_row(c) == Some(2));
+            if clicked {
+                self.focus = Mode;
+            }
+            if key.code == KeyCode::Char('f') && key.modifiers == KeyModifiers::CONTROL
+                || self.focus == Folders && key.code == KeyCode::Char(' ')
+            {
+                *folders = !*folders;
+                return None;
+            }
+            if self.focus == Mode {
+                *mode = match key.code {
+                    KeyCode::Left => mode.next().next(),
+                    KeyCode::Right | KeyCode::Char(' ') => mode.next(),
+                    _ if clicked => mode.next(),
+                    _ => *mode,
+                };
+                self.title = mode.title().into();
+            }
+        }
+        if self.focus == Field {
+            self.input.key(key);
+        }
+        None
+    }
 }
 
 /// A question of ssh whose answer nobody should see.
@@ -142,6 +265,85 @@ pub struct SecretDialog {
     pub input: TextInput,
     /// Whether to save the answer, if that is possible.
     pub save: Option<bool>,
+    pub focus: InputFocus,
+}
+
+impl SecretDialog {
+    pub fn key(&mut self, key: KeyEvent) -> Option<Pressed> {
+        use InputFocus::{Cancel, Field, Ok, Save};
+        let mut stops = vec![Field, Ok, Cancel];
+        if self.save.is_some() {
+            stops.insert(1, Save);
+        }
+        match navigate(&stops, &mut self.focus, key) {
+            Navigation::Pressed(button) => return Some(button),
+            Navigation::Moved => return None,
+            Navigation::Other => {}
+        }
+        if key.code == KeyCode::Char('s') && key.modifiers == KeyModifiers::CONTROL
+            || self.focus == Save && key.code == KeyCode::Char(' ')
+        {
+            self.save = self.save.map(|save| !save);
+        } else if self.focus == Field {
+            self.input.key(key);
+        }
+        None
+    }
+}
+
+/// The buttons that show how far an operation is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgressFocus {
+    #[default]
+    Background,
+    Next,
+    Cancel,
+}
+
+impl ProgressFocus {
+    /// The buttons that are shown. Showing a file later, while the user does something else, would
+    /// disturb, so unpacking it can't go to the background.
+    pub fn buttons(unpacking: bool, jobs: usize) -> &'static [ProgressFocus] {
+        use ProgressFocus::{Background, Cancel, Next};
+        match (unpacking, jobs) {
+            (true, _) => &[Cancel],
+            (false, 0 | 1) => &[Background, Cancel],
+            (false, _) => &[Background, Next, Cancel],
+        }
+    }
+
+    /// This one if it is shown, or else the first.
+    pub fn among(self, buttons: &[ProgressFocus]) -> ProgressFocus {
+        if buttons.contains(&self) { self } else { buttons[0] }
+    }
+
+    /// Moves the focus, or returns the button that was pressed.
+    pub fn key(&mut self, buttons: &[ProgressFocus], key: KeyEvent) -> Option<ProgressFocus> {
+        *self = self.among(buttons);
+        let n = buttons.len();
+        let at = buttons.iter().position(|b| b == self).unwrap_or(0);
+        let pressed = match key.code {
+            KeyCode::Left | KeyCode::Up | KeyCode::BackTab => {
+                *self = buttons[(at + n - 1) % n];
+                return None;
+            }
+            KeyCode::Right | KeyCode::Down | KeyCode::Tab => {
+                *self = buttons[(at + 1) % n];
+                return None;
+            }
+            // A shortcut such as Ctrl+C must not press a button.
+            _ if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                return None;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => *self,
+            KeyCode::Esc => buttons[0],
+            KeyCode::Char('b' | 'B') => ProgressFocus::Background,
+            KeyCode::Char('n' | 'N') => ProgressFocus::Next,
+            KeyCode::Char('c' | 'C') => ProgressFocus::Cancel,
+            _ => return None,
+        };
+        buttons.contains(&pressed).then_some(pressed)
+    }
 }
 
 pub enum Purpose {
@@ -241,7 +443,9 @@ impl Choice {
         match key.code {
             KeyCode::Left | KeyCode::Up | KeyCode::BackTab => self.focus = (self.focus + n - 1) % n,
             KeyCode::Right | KeyCode::Down | KeyCode::Tab => self.focus = (self.focus + 1) % n,
-            KeyCode::Enter => return Some(self.buttons[self.focus].reply.clone()),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                return Some(self.buttons[self.focus].reply.clone());
+            }
             KeyCode::Esc => {
                 let mut replies = self.buttons.iter().map(|b| &b.reply);
                 let back = replies.find(|r| matches!(r, Reply::Servers { .. }));

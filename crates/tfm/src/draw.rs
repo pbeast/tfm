@@ -3,7 +3,10 @@
 
 use crate::app::{App, PanelView, PreviewView, RunningJob};
 use crate::commands::key_name;
-use crate::dialog::{Choice, Dialog, InputDialog, Purpose, SecretDialog, Settings, SettingsFocus};
+use crate::dialog::{
+    Choice, Dialog, InputDialog, InputFocus, Pressed, ProgressFocus, Purpose, SecretDialog,
+    Settings, SettingsFocus,
+};
 use crate::draw_git::{draw_git_panel, prompt_line};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::images::Images;
@@ -79,10 +82,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
         }
         Some(Dialog::Secret(d)) => app.buttons = draw_secret(f, d, show),
-        Some(Dialog::Progress(id)) => {
-            let id = *id;
+        Some(Dialog::Progress(id, focus)) => {
+            let (id, focus) = (*id, *focus);
             if let Some(r) = app.job(id) {
-                app.buttons = draw_progress(f, r, app.jobs.len());
+                app.buttons = draw_progress(f, r, app.jobs.len(), focus);
             }
         }
     }
@@ -717,22 +720,100 @@ fn dialog_width(f: &Frame) -> u16 {
     (f.area().width * 3 / 4).clamp(40, 90)
 }
 
-/// Draws a dialog's keys, and returns where each one can be clicked.
+/// Draws the keys of a list in a dialog, like the F-keys in the bottom line. Returns where each one
+/// can be clicked.
 fn draw_hints(f: &mut Frame, hints: &[(&str, KeyCode)], area: Rect) -> Vec<(Rect, KeyEvent)> {
     let mut x = 0;
     let mut buttons = Vec::new();
-    for (i, (text, key)) in hints.iter().enumerate() {
-        if i > 0 {
-            f.render_widget(Span::from(" · ").style(DIM), part(area, x, 3));
-            x += 3;
-        }
-        let width = text.width() as u16;
-        let place = part(area, x, width);
-        f.render_widget(Span::from(*text).style(DIM), place);
+    for (text, key) in hints {
+        let (name, label) = text.split_once(' ').unwrap_or((text, ""));
+        let line = Line::from(vec![Span::from(name).fg(ACCENT).bold(), format!(" {label}").into()]);
+        let place = part(area, x, line.width() as u16);
+        x += line.width() as u16 + 2;
+        f.render_widget(line, place);
         buttons.push((place, (*key).into()));
-        x += width;
     }
     buttons
+}
+
+/// A button of a dialog.
+struct ButtonView {
+    label: String,
+    /// The key that presses it from anywhere in the dialog, or nothing.
+    shortcut: String,
+    focused: bool,
+    /// What clicking it sends.
+    click: KeyEvent,
+}
+
+const BUTTON: Style = Style::new().fg(Color::White).bg(Color::DarkGray);
+const BUTTON_GAP: u16 = 2;
+
+impl ButtonView {
+    fn new(label: &str, shortcut: &str, focused: bool, click: KeyCode) -> ButtonView {
+        let (label, shortcut) = (label.into(), shortcut.into());
+        ButtonView { label, shortcut, focused, click: click.into() }
+    }
+
+    fn text(&self, shortcut: bool) -> String {
+        match shortcut && !self.shortcut.is_empty() {
+            true => format!(" {} [{}] ", self.label, self.shortcut),
+            false => format!(" {} ", self.label),
+        }
+    }
+}
+
+/// The width of buttons beside each other.
+fn buttons_width(buttons: &[ButtonView], shortcuts: bool) -> u16 {
+    let width = |b: &ButtonView| b.text(shortcuts).width() as u16 + BUTTON_GAP;
+    buttons.iter().map(width).sum::<u16>().saturating_sub(BUTTON_GAP)
+}
+
+/// Draws a row of buttons in the middle of a line. Returns where each one can be clicked.
+fn draw_buttons(
+    f: &mut Frame,
+    buttons: &[ButtonView],
+    danger: bool,
+    line: Rect,
+) -> Vec<(Rect, KeyEvent)> {
+    let shortcuts = buttons_width(buttons, true) <= line.width;
+    let mut x = line.width.saturating_sub(buttons_width(buttons, shortcuts)) / 2;
+    let mut places = Vec::new();
+    for button in buttons {
+        let style = match (button.focused, danger) {
+            (true, true) => Style::new().fg(Color::White).bg(Color::Red).bold(),
+            (true, false) => CURSOR,
+            (false, _) => BUTTON,
+        };
+        let text = button.text(shortcuts);
+        let place = part(line, x, text.width() as u16);
+        x += text.width() as u16 + BUTTON_GAP;
+        f.render_widget(Span::styled(text, style), place);
+        places.push((place, button.click));
+    }
+    places
+}
+
+/// Draws OK and Cancel. `focused` is the one with the focus.
+fn draw_ok_cancel(f: &mut Frame, focused: Option<Pressed>, line: Rect) -> Vec<(Rect, KeyEvent)> {
+    let button = |label, shortcut, button: Pressed| {
+        ButtonView::new(label, shortcut, focused == Some(button), button.click_key())
+    };
+    let buttons = [button("OK", "Enter", Pressed::Ok), button("Cancel", "Esc", Pressed::Cancel)];
+    draw_buttons(f, &buttons, false, line)
+}
+
+/// Draws the only button of a dialog that waits for something.
+fn draw_cancel(f: &mut Frame, line: Rect) -> Vec<(Rect, KeyEvent)> {
+    draw_buttons(f, &[ButtonView::new("Cancel", "Esc", true, KeyCode::Esc)], false, line)
+}
+
+fn pressed(focus: InputFocus) -> Option<Pressed> {
+    match focus {
+        InputFocus::Ok => Some(Pressed::Ok),
+        InputFocus::Cancel => Some(Pressed::Cancel),
+        _ => None,
+    }
 }
 
 /// The part of a line that starts at `x` and is `width` wide, as far as it fits.
@@ -743,42 +824,51 @@ pub fn part(line: Rect, x: u16, width: u16) -> Rect {
 
 /// Returns where the dialog can be clicked.
 fn draw_input(f: &mut Frame, d: &InputDialog, cursor: Cursor) -> Vec<(Rect, KeyEvent)> {
-    let checkbox = match d.purpose {
-        Purpose::Mask { mode, folders } => {
-            let mark = if folders { 'x' } else { ' ' };
-            let verb = match mode {
-                MaskMode::Select => "Select",
-                MaskMode::Deselect => "Deselect",
-                MaskMode::Invert => "Invert",
-            };
-            Some(format!("[{mark}] {verb} folders"))
-        }
+    let mask = match d.purpose {
+        Purpose::Mask { mode, folders } => Some((mode, folders)),
         _ => None,
     };
-    let extra = u16::from(checkbox.is_some());
-    let inner = frame(f, &d.title, ACCENT, dialog_width(f), 4 + extra);
-    let [label, field, option, _, hint] =
-        Layout::vertical([1, 1, extra, 1, 1].map(Constraint::Length)).areas(inner);
+    let extra = if mask.is_some() { 1 } else { 0 };
+    let inner = frame(f, &d.title, ACCENT, dialog_width(f), 4 + 2 * extra);
+    let [label, field, mode_line, folder_line, _, button_line] =
+        Layout::vertical([1, 1, extra, extra, 1, 1].map(Constraint::Length)).areas(inner);
     f.render_widget(Line::from(shorten(&d.label, label.width as usize)), label);
-    let style = if d.input.is_fresh() { CURSOR } else { Style::new().underlined() };
+    let focused = d.focus == InputFocus::Field;
+    let cursor = if focused { cursor } else { Cursor::Hidden };
+    let style = if focused && d.input.is_fresh() { CURSOR } else { Style::new().underlined() };
     match d.purpose {
         Purpose::Password { .. } | Purpose::JobPassword(_) => {
             draw_text_input(f, &d.input.masked(), field, style, cursor)
         }
         _ => draw_text_input(f, &d.input, field, style, cursor),
     }
-    let mut keys = vec![("Enter OK", KeyCode::Enter), ("Esc cancel", KeyCode::Esc)];
-    if checkbox.is_some() {
-        keys.insert(1, ("Tab select/deselect/invert", KeyCode::Tab));
-    }
-    let mut buttons = draw_hints(f, &keys, hint);
-    if let Some(checkbox) = checkbox {
-        let line = Line::from(vec![checkbox.into(), Span::from("  Ctrl+F").style(DIM)]);
-        let place = part(option, 0, line.width() as u16);
+    let mut buttons = draw_ok_cancel(f, pressed(d.focus), button_line);
+    if let Some((mode, folders)) = mask {
+        let name = match mode {
+            MaskMode::Select => "Select",
+            MaskMode::Deselect => "Deselect",
+            MaskMode::Invert => "Invert",
+        };
+        let style = |focus| if d.focus == focus { CURSOR } else { Style::new() };
+        let value = Span::styled(format!("< {name} >"), style(InputFocus::Mode));
+        let line = Line::from(vec!["Mode: ".into(), value]);
+        let place = part(mode_line, 0, line.width() as u16);
         f.render_widget(line, place);
+        buttons.push((place, InputDialog::mode_key().into()));
+        let text = format!("[{}] Include folders", if folders { 'x' } else { ' ' });
+        let place = draw_option(f, text, style(InputFocus::Folders), "Ctrl+F", folder_line);
         buttons.push((place, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
     }
     buttons
+}
+
+/// Draws a checkbox and the key that changes it from anywhere in the dialog. Returns its place.
+fn draw_option(f: &mut Frame, text: String, style: Style, key: &str, line: Rect) -> Rect {
+    let text =
+        Line::from(vec![Span::styled(text, style), Span::from(format!("  {key}")).style(DIM)]);
+    let place = part(line, 0, text.width() as u16);
+    f.render_widget(text, place);
+    place
 }
 
 /// Returns where the dialog can be clicked.
@@ -851,9 +941,12 @@ fn draw_transfer(f: &mut Frame, d: &TransferDialog, cursor: Cursor) -> Vec<(Rect
     if let Some(problem) = &d.problem {
         f.render_widget(Span::from(problem.as_str()).fg(Color::Red).bold(), gap);
     }
-    let keys =
-        [("Enter OK", KeyCode::Enter), ("Tab next", KeyCode::Tab), ("Esc cancel", KeyCode::Esc)];
-    buttons.extend(draw_hints(f, &keys, line()));
+    let focused = match d.focus {
+        TransferFocus::Ok => Some(Pressed::Ok),
+        TransferFocus::Cancel => Some(Pressed::Cancel),
+        _ => None,
+    };
+    buttons.extend(draw_ok_cancel(f, focused, line()));
     buttons
 }
 
@@ -862,26 +955,16 @@ fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
     let longest = c.buttons.iter().map(|b| b.label.width() as u16 + 10).max().unwrap_or(0);
     let width = if c.vertical { longest.max(50) } else { dialog_width(f) };
     let text = Paragraph::new(c.lines.join("\n")).wrap(Wrap { trim: false });
-    let buttons: Vec<(Span, KeyEvent)> = c
-        .buttons
-        .iter()
-        .enumerate()
-        .map(|(i, b)| {
-            let label = format!(" {} [{}] ", b.label, b.hotkey.to_ascii_uppercase());
-            let style = match (i == c.focus, c.danger) {
-                (true, true) => Style::new().fg(Color::White).bg(Color::Red).bold(),
-                (true, false) => CURSOR,
-                (false, _) => Style::new(),
-            };
-            (Span::styled(label, style), KeyCode::Char(b.hotkey).into())
-        })
-        .collect();
+    let buttons = c.buttons.iter().enumerate().map(|(i, b)| {
+        let shortcut = b.hotkey.to_ascii_uppercase().to_string();
+        ButtonView::new(&b.label, &shortcut, i == c.focus, KeyCode::Char(b.hotkey))
+    });
     // Buttons that don't fit on one row continue on the next.
-    let mut rows: Vec<Vec<(Span, KeyEvent)>> = vec![Vec::new()];
-    let row_width = |row: &[(Span, KeyEvent)]| row.iter().map(|(b, _)| b.width()).sum::<usize>();
+    let mut rows: Vec<Vec<ButtonView>> = vec![Vec::new()];
     let room = width.min(f.area().width).saturating_sub(4) as usize;
-    for (i, b) in buttons.into_iter().enumerate() {
-        let full = rows.last().is_some_and(|r| row_width(r) + b.0.width() > room);
+    for (i, b) in buttons.enumerate() {
+        let width = b.text(true).width() + BUTTON_GAP as usize;
+        let full = rows.last().is_some_and(|r| buttons_width(r, true) as usize + width > room);
         if i > 0 && (c.vertical || full) {
             rows.push(Vec::new());
         }
@@ -907,13 +990,17 @@ fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
     let focus = if c.vertical { c.focus + 1 } else { 0 };
     let skip = focus.saturating_sub(button_area.height as usize);
     for (row, line) in rows.into_iter().skip(skip).zip(button_area.rows()) {
-        let spare = line.width.saturating_sub(row_width(&row) as u16);
-        let mut x = if c.vertical { 0 } else { spare / 2 };
-        for (button, key) in row {
-            let place = part(line, x, button.width() as u16);
-            x += place.width;
-            f.render_widget(button, place);
-            places.push((place, key));
+        if !c.vertical {
+            places.extend(draw_buttons(f, &row, c.danger, line));
+            continue;
+        }
+        // A menu, not buttons.
+        for item in row {
+            let style = if item.focused { CURSOR } else { Style::new() };
+            let text = item.text(true);
+            let place = part(line, 0, text.width() as u16);
+            f.render_widget(Span::styled(text, style), place);
+            places.push((place, item.click));
         }
     }
     places
@@ -942,14 +1029,11 @@ fn draw_settings(f: &mut Frame, s: &Settings, theme: Option<&Theme>) -> Vec<(Rec
     f.render_widget(Span::styled(text, style(SettingsFocus::Updates)), place);
     places.push((place, KeyCode::Char('n').into()));
     let labels =
-        [(" Save [S] ", SettingsFocus::Save, 's'), (" Cancel [C] ", SettingsFocus::Cancel, 'c')];
-    let mut x = buttons.width.saturating_sub(labels.iter().map(|l| l.0.width() as u16).sum()) / 2;
-    for (label, focus, key) in labels {
-        let place = part(buttons, x, label.width() as u16);
-        f.render_widget(Span::styled(label, style(focus)), place);
-        places.push((place, KeyCode::Char(key).into()));
-        x += place.width;
-    }
+        [("Save", "S", SettingsFocus::Save, 's'), ("Cancel", "C", SettingsFocus::Cancel, 'c')];
+    let views = labels.map(|(label, shortcut, focus, key)| {
+        ButtonView::new(label, shortcut, s.focus == focus, KeyCode::Char(key))
+    });
+    places.extend(draw_buttons(f, &views, false, buttons));
     places
 }
 
@@ -1077,18 +1161,15 @@ fn draw_server_form(f: &mut Frame, form: &ServerForm, cursor: Cursor) -> Vec<(Re
     }
     let _ = line();
     let row = line();
-    let mut labels = vec![("[ Save ]", Field::Save), ("[ Cancel ]", Field::Cancel)];
+    let button = |label, shortcut, field| {
+        ButtonView::new(label, shortcut, form.focus == field, form.click_key(field))
+    };
+    let mut buttons =
+        vec![button("Save", "Enter", Field::Save), button("Cancel", "Esc", Field::Cancel)];
     if new {
-        labels.insert(0, ("[ Connect ]", Field::Connect));
+        buttons.insert(0, button("Connect", "", Field::Connect));
     }
-    let width: u16 = labels.iter().map(|l| l.0.width() as u16 + 2).sum();
-    let mut x = row.width.saturating_sub(width) / 2;
-    for (label, field) in labels {
-        let place = part(row, x, label.width() as u16);
-        f.render_widget(Span::styled(label, style(field)), place);
-        places.push((place, form.click_key(field).into()));
-        x += place.width + 2;
-    }
+    places.extend(draw_buttons(f, &buttons, false, row));
     places
 }
 
@@ -1206,7 +1287,7 @@ fn draw_opening(f: &mut Frame, archive: &Path) -> Vec<(Rect, KeyEvent)> {
     let width = inner.width as usize;
     f.render_widget(Line::from(shorten(&address::show(archive), width)), name);
     f.render_widget(Line::from("Reading the list of files…"), text);
-    draw_hints(f, &[("Esc cancel", KeyCode::Esc)], hint)
+    draw_cancel(f, hint)
 }
 
 /// Returns where the dialog can be clicked.
@@ -1214,7 +1295,7 @@ fn draw_checking(f: &mut Frame) -> Vec<(Rect, KeyEvent)> {
     let inner = frame(f, "Update TFM", ACCENT, dialog_width(f), 3);
     let [text, _, hint] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
     f.render_widget(Line::from("Checking for a new version…"), text);
-    draw_hints(f, &[("Esc cancel", KeyCode::Esc)], hint)
+    draw_cancel(f, hint)
 }
 
 /// Returns where the dialog can be clicked.
@@ -1226,7 +1307,7 @@ fn draw_connecting(f: &mut Frame, server: &str, connected: bool) -> Vec<(Rect, K
         Line::from(if connected { "Reading the folder…" } else { "Connecting…" }),
         text,
     );
-    draw_hints(f, &[("Esc cancel", KeyCode::Esc)], hint)
+    draw_cancel(f, hint)
 }
 
 /// Returns where the dialog can be clicked.
@@ -1246,20 +1327,24 @@ fn draw_secret(f: &mut Frame, d: &SecretDialog, cursor: Cursor) -> Vec<(Rect, Ke
     ])
     .areas(inner);
     f.render_widget(text, label);
+    let cursor = if d.focus == InputFocus::Field { cursor } else { Cursor::Hidden };
     draw_text_input(f, &d.input.masked(), field, Style::new().underlined(), cursor);
-    let keys = [("Enter OK", KeyCode::Enter), ("Esc cancel", KeyCode::Esc)];
-    let mut buttons = draw_hints(f, &keys, hint);
+    let mut buttons = draw_ok_cancel(f, pressed(d.focus), hint);
     if let Some(save) = d.save {
         let checkbox = format!("[{}] Save in {STORE_NAME}", if save { 'x' } else { ' ' });
-        let line = Line::from(vec![checkbox.into(), Span::from("  Ctrl+S").style(DIM)]);
-        let place = part(option, 0, line.width() as u16);
-        f.render_widget(line, place);
+        let style = if d.focus == InputFocus::Save { CURSOR } else { Style::new() };
+        let place = draw_option(f, checkbox, style, "Ctrl+S", option);
         buttons.push((place, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
     }
     buttons
 }
 
-fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) -> Vec<(Rect, KeyEvent)> {
+fn draw_progress(
+    f: &mut Frame,
+    r: &RunningJob,
+    jobs: usize,
+    focus: ProgressFocus,
+) -> Vec<(Rect, KeyEvent)> {
     let p = r.job.progress();
     let unpacking = r.unpacked.is_some();
     let title = if unpacking { "Unpacking" } else { title(r.job.kind) };
@@ -1288,18 +1373,20 @@ fn draw_progress(f: &mut Frame, r: &RunningJob, jobs: usize) -> Vec<(Rect, KeyEv
         format!("{} of {} items", group(p.items_done), group(p.items_total))
     };
     f.render_widget(Line::from(text), numbers);
-    let mut keys = vec![
-        ("Enter continue in background", KeyCode::Enter),
-        ("C cancel", KeyCode::Char('c')),
-        ("Tab next operation", KeyCode::Tab),
-    ];
-    if jobs < 2 {
-        keys.pop();
-    }
-    if unpacking {
-        keys = vec![("Esc cancel", KeyCode::Esc)];
-    }
-    draw_hints(f, &keys, hint)
+    let shown = ProgressFocus::buttons(unpacking, jobs);
+    let focus = focus.among(shown);
+    let buttons: Vec<ButtonView> = shown
+        .iter()
+        .map(|&button| {
+            let (label, shortcut, key) = match button {
+                ProgressFocus::Background => ("Background", "B", 'b'),
+                ProgressFocus::Next => ("Next operation", "N", 'n'),
+                ProgressFocus::Cancel => ("Cancel", "C", 'c'),
+            };
+            ButtonView::new(label, shortcut, button == focus, KeyCode::Char(key))
+        })
+        .collect();
+    draw_buttons(f, &buttons, false, hint)
 }
 
 // --- Viewer ---

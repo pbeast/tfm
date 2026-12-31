@@ -200,7 +200,7 @@ fn a_slow_server_does_not_block_keys() {
     assert!(start.elapsed() < Duration::from_millis(600), "{:?}", start.elapsed());
     assert!(matches!(t.app.dialog, Some(Dialog::Connecting)));
     std::thread::sleep(Duration::from_millis(500));
-    assert!(t.screen(80, 20).contains("Esc cancel"));
+    assert!(t.screen(80, 20).contains("Cancel [Esc]"));
     t.press(KeyCode::Esc);
     assert!(t.app.dialog.is_none() && !t.app.remote.is_busy());
     assert_eq!(t.app.panel().path(), t.path("left"));
