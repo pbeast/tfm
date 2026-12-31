@@ -716,6 +716,25 @@ fn frame(f: &mut Frame, title: &str, colour: Color, width: u16, height: u16) -> 
     inner
 }
 
+/// Whether the screen has room for a dialog of this height with `spaces` empty lines added.
+fn has_room(f: &Frame, height: u16, spaces: u16) -> bool {
+    height + spaces + 2 <= f.area().height
+}
+
+/// Draws a text field of a dialog, on a background of its own.
+fn draw_field(f: &mut Frame, input: &TextInput, place: Rect, focused: bool, cursor: Cursor) {
+    f.render_widget(Block::new().style(FIELD), place);
+    // With a margin on both sides.
+    let text = part(place, 1, place.width.saturating_sub(2));
+    let cursor = if focused { cursor } else { Cursor::Hidden };
+    draw_text_input(f, input, text, FIELD, cursor);
+    if focused && input.is_fresh() {
+        // Only the text, so that it looks selected. The cursor is after it.
+        let width = (input.text().width() as u16).min(text.width.saturating_sub(1));
+        f.buffer_mut().set_style(part(text, 0, width), CURSOR);
+    }
+}
+
 fn dialog_width(f: &Frame) -> u16 {
     (f.area().width * 3 / 4).clamp(40, 90)
 }
@@ -748,6 +767,11 @@ struct ButtonView {
 
 const BUTTON: Style = Style::new().fg(Color::White).bg(Color::DarkGray);
 const BUTTON_GAP: u16 = 2;
+/// Behind a text field. The same grey as [`BUTTON`] in the terminal's own colours, but `paint`
+/// tells them apart, so that with a theme a field is less prominent than a button.
+const FIELD: Style = Style::new().fg(Color::White).bg(Color::Indexed(8));
+/// What an empty field means. `paint` keeps it readable.
+const PLACEHOLDER: Style = Style::new().fg(Color::Gray).bg(Color::Indexed(8));
 
 impl ButtonView {
     fn new(label: &str, shortcut: &str, focused: bool, click: KeyCode) -> ButtonView {
@@ -829,18 +853,19 @@ fn draw_input(f: &mut Frame, d: &InputDialog, cursor: Cursor) -> Vec<(Rect, KeyE
         _ => None,
     };
     let extra = if mask.is_some() { 1 } else { 0 };
-    let inner = frame(f, &d.title, ACCENT, dialog_width(f), 4 + 2 * extra);
-    let [label, field, mode_line, folder_line, _, button_line] =
-        Layout::vertical([1, 1, extra, extra, 1, 1].map(Constraint::Length)).areas(inner);
+    let (height, spaces) = (4 + 2 * extra, 2 + extra);
+    let space = u16::from(has_room(f, height, spaces));
+    let inner = frame(f, &d.title, ACCENT, dialog_width(f), height + space * spaces);
+    let [_, label, field, _, mode_line, folder_line, _, button_line] =
+        Layout::vertical([space, 1, 1, space * extra, extra, extra, 1, 1].map(Constraint::Length))
+            .areas(inner);
     f.render_widget(Line::from(shorten(&d.label, label.width as usize)), label);
     let focused = d.focus == InputFocus::Field;
-    let cursor = if focused { cursor } else { Cursor::Hidden };
-    let style = if focused && d.input.is_fresh() { CURSOR } else { Style::new().underlined() };
     match d.purpose {
         Purpose::Password { .. } | Purpose::JobPassword(_) => {
-            draw_text_input(f, &d.input.masked(), field, style, cursor)
+            draw_field(f, &d.input.masked(), field, focused, cursor)
         }
-        _ => draw_text_input(f, &d.input, field, style, cursor),
+        _ => draw_field(f, &d.input, field, focused, cursor),
     }
     let mut buttons = draw_ok_cancel(f, pressed(d.focus), button_line);
     if let Some((mode, folders)) = mask {
@@ -873,27 +898,37 @@ fn draw_option(f: &mut Frame, text: String, style: Style, key: &str, line: Rect)
 
 /// Returns where the dialog can be clicked.
 fn draw_transfer(f: &mut Frame, d: &TransferDialog, cursor: Cursor) -> Vec<(Rect, KeyEvent)> {
-    let mut height = 5;
+    // Lines, and empty ones between the groups if the screen has room for them.
+    let (mut height, mut spaces) = (5, 3);
     if d.zip {
         height += 2;
+        spaces += 2;
     }
     if d.encrypts() {
         height += 3;
+        spaces += 1;
     }
+    if d.problem.is_some() {
+        spaces += 2;
+    }
+    let spaced = has_room(f, height, spaces);
+    let height = if spaced { height + spaces } else { height };
     let inner = frame(f, d.title(), ACCENT, dialog_width(f), height);
     let mut lines = inner.rows();
-    let mut line = || lines.next().unwrap_or_default();
-    let place = line();
+    let mut line = |space: bool| {
+        if space && spaced {
+            lines.next();
+        }
+        lines.next().unwrap_or_default()
+    };
+    let place = line(true);
     f.render_widget(Line::from(shorten(&d.label, place.width as usize)), place);
     let field = |f: &mut Frame, label: &str, input: &TextInput, focus, line: Rect| {
         let width = label.width() as u16;
         f.render_widget(label, line);
-        let focused = d.focus == focus;
-        let style = if focused && input.is_fresh() { CURSOR } else { Style::new().underlined() };
-        let cursor = if focused { cursor } else { Cursor::Hidden };
-        draw_text_input(f, input, part(line, width, line.width), style, cursor);
+        draw_field(f, input, part(line, width, line.width), d.focus == focus, cursor);
     };
-    field(f, "", &d.target, TransferFocus::Target, line());
+    field(f, "", &d.target, TransferFocus::Target, line(false));
 
     let mut buttons = Vec::new();
     // A choice, and the key that changes it from anywhere in the dialog.
@@ -910,10 +945,16 @@ fn draw_transfer(f: &mut Frame, d: &TransferDialog, cursor: Cursor) -> Vec<(Rect
         buttons.push((place, KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)));
     };
     let mark = if d.zip { 'x' } else { ' ' };
-    option(f, "", format!("[{mark}] Create a ZIP file"), TransferFocus::Zip, 't', line());
+    option(f, "", format!("[{mark}] Create a ZIP file"), TransferFocus::Zip, 't', line(true));
     if d.zip {
-        field(f, "Password (optional): ", &d.password.masked(), TransferFocus::Password, line());
-        field(f, "Repeat password:     ", &d.repeat.masked(), TransferFocus::Repeat, line());
+        field(
+            f,
+            "Password (optional): ",
+            &d.password.masked(),
+            TransferFocus::Password,
+            line(true),
+        );
+        field(f, "Repeat password:     ", &d.repeat.masked(), TransferFocus::Repeat, line(true));
     }
     if d.encrypts() {
         let (name, notes) = match d.encryption {
@@ -932,13 +973,23 @@ fn draw_transfer(f: &mut Frame, d: &TransferDialog, cursor: Cursor) -> Vec<(Rect
                 ],
             ),
         };
-        option(f, "Encryption: ", format!("< {name} >"), TransferFocus::Encryption, 'e', line());
+        option(
+            f,
+            "Encryption: ",
+            format!("< {name} >"),
+            TransferFocus::Encryption,
+            'e',
+            line(true),
+        );
         for note in notes {
-            f.render_widget(Span::from(note).style(DIM), line());
+            f.render_widget(Span::from(note).style(DIM), line(false));
         }
     }
-    let gap = line();
+    let mut gap = line(false);
     if let Some(problem) = &d.problem {
+        if spaced {
+            (gap, _) = (line(false), line(false));
+        }
         f.render_widget(Span::from(problem.as_str()).fg(Color::Red).bold(), gap);
     }
     let focused = match d.focus {
@@ -946,7 +997,7 @@ fn draw_transfer(f: &mut Frame, d: &TransferDialog, cursor: Cursor) -> Vec<(Rect
         TransferFocus::Cancel => Some(Pressed::Cancel),
         _ => None,
     };
-    buttons.extend(draw_ok_cancel(f, focused, line()));
+    buttons.extend(draw_ok_cancel(f, focused, line(false)));
     buttons
 }
 
@@ -974,14 +1025,21 @@ fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
     }
     let text_height = if c.lines.is_empty() { 0 } else { text.line_count(room as u16) as u16 };
     let gap = text_height.min(1);
-    let height = text_height + gap + rows.len() as u16;
+    let mut height = text_height + gap + rows.len() as u16;
+    // Around the text and between rows of buttons. A menu stays compact.
+    let spaces = 1 + rows.len() as u16;
+    let space = u16::from(!c.vertical && has_room(f, height, spaces));
+    height += space * spaces;
+    let button_height = rows.len() as u16 + space * (rows.len() as u16).saturating_sub(1);
     let colour = if c.danger { Color::Red } else { ACCENT };
     let inner = frame(f, &c.title, colour, width, height);
     // On a tiny screen, the buttons matter more than the text.
-    let [text_area, _, button_area] = Layout::vertical([
+    let [_, text_area, _, button_area, _] = Layout::vertical([
+        Constraint::Length(space),
         Constraint::Fill(1),
         Constraint::Length(gap),
-        Constraint::Length(rows.len() as u16),
+        Constraint::Length(button_height),
+        Constraint::Length(space),
     ])
     .areas(inner);
     f.render_widget(text, text_area);
@@ -989,7 +1047,9 @@ fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
     // A menu longer than the screen scrolls to its focus.
     let focus = if c.vertical { c.focus + 1 } else { 0 };
     let skip = focus.saturating_sub(button_area.height as usize);
-    for (row, line) in rows.into_iter().skip(skip).zip(button_area.rows()) {
+    for (row, line) in
+        rows.into_iter().skip(skip).zip(button_area.rows().step_by(1 + space as usize))
+    {
         if !c.vertical {
             places.extend(draw_buttons(f, &row, c.danger, line));
             continue;
@@ -1009,8 +1069,10 @@ fn draw_choice(f: &mut Frame, c: &Choice) -> Vec<(Rect, KeyEvent)> {
 /// Returns where the dialog can be clicked.
 fn draw_settings(f: &mut Frame, s: &Settings, theme: Option<&Theme>) -> Vec<(Rect, KeyEvent)> {
     const NAME: usize = 24;
-    let inner = frame(f, "Settings", ACCENT, 50, 4);
-    let [setting, updates, _, buttons] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
+    let space = u16::from(has_room(f, 4, 3));
+    let inner = frame(f, "Settings", ACCENT, 50, 4 + 3 * space);
+    let [_, setting, _, updates, _, buttons] =
+        Layout::vertical([space, 1, space, 1, 1, 1].map(Constraint::Length)).areas(inner);
     let style = |focus| if s.focus == focus { CURSOR } else { Style::new() };
     f.render_widget("Theme", setting);
     let name = theme.map_or(TERMINAL, |t| &t.name);
@@ -1109,6 +1171,10 @@ fn draw_server_form(f: &mut Frame, form: &ServerForm, cursor: Cursor) -> Vec<(Re
     const LABEL: u16 = 14;
     let new = form.before.is_none();
     let height = TEXT_FIELDS.len() as u16 + 3 + u16::from(!new);
+    // Before each field and the checkbox, and at the end.
+    let spaces = TEXT_FIELDS.len() as u16 + 1 + u16::from(!new);
+    let spaced = has_room(f, height, spaces);
+    let height = if spaced { height + spaces } else { height };
     let title = match form.unsaved {
         true => "Save server",
         false if new => "New server",
@@ -1116,7 +1182,12 @@ fn draw_server_form(f: &mut Frame, form: &ServerForm, cursor: Cursor) -> Vec<(Re
     };
     let inner = frame(f, title, ACCENT, 70, height);
     let mut lines = inner.rows();
-    let mut line = || lines.next().unwrap_or_default();
+    let mut line = |space: bool| {
+        if space && spaced {
+            lines.next();
+        }
+        lines.next().unwrap_or_default()
+    };
     let mut places = Vec::new();
     for field in TEXT_FIELDS {
         let (label, empty) = match field {
@@ -1127,23 +1198,21 @@ fn draw_server_form(f: &mut Frame, form: &ServerForm, cursor: Cursor) -> Vec<(Re
             Field::Key => ("Key file", "from ~/.ssh/config"),
             _ => ("Start folder", "your home folder on the server"),
         };
-        let row = line();
+        let row = line(true);
         f.render_widget(label, row);
         let value = part(row, LABEL, row.width);
         let input = form.text(field);
         if !form.fields().contains(&field) {
             let text = format!("{}  (~/.ssh/config)", display(input.text().as_ref()));
-            f.render_widget(Span::from(text).style(DIM), value);
+            f.render_widget(Span::from(text).style(DIM), part(value, 1, value.width));
             continue;
         }
         let focused = form.focus == field;
-        let cursor = if focused { cursor } else { Cursor::Hidden };
+        draw_field(f, input, value, focused, cursor);
         if input.is_empty() {
             // After the cursor, so that it doesn't look like something typed.
-            f.render_widget(Span::from(empty).style(DIM), part(value, 2, value.width));
-            draw_text_input(f, input, part(value, 0, 1), Style::new().underlined(), cursor);
-        } else {
-            draw_text_input(f, input, value, Style::new().underlined(), cursor);
+            let place = part(value, 3, value.width.saturating_sub(4));
+            f.render_widget(Span::from(empty).style(PLACEHOLDER), place);
         }
         places.push((row, form.click_key(field).into()));
     }
@@ -1151,16 +1220,16 @@ fn draw_server_form(f: &mut Frame, form: &ServerForm, cursor: Cursor) -> Vec<(Re
     if !new {
         let mark = if form.forget { 'x' } else { ' ' };
         let text = format!("[{mark}] Forget the saved password and passphrase");
-        let place = part(line(), 0, text.width() as u16);
+        let place = part(line(true), 0, text.width() as u16);
         f.render_widget(Span::styled(text, style(Field::Forget)), place);
         places.push((place, form.click_key(Field::Forget).into()));
     }
-    let gap = line();
+    let gap = line(false);
     if let Some(problem) = &form.problem {
         f.render_widget(Span::from(problem.as_str()).fg(Color::Red).bold(), gap);
     }
-    let _ = line();
-    let row = line();
+    let _ = line(false);
+    let row = line(false);
     let button = |label, shortcut, field| {
         ButtonView::new(label, shortcut, form.focus == field, form.click_key(field))
     };
@@ -1257,8 +1326,7 @@ fn draw_palette(f: &mut Frame, p: &mut Palette, cursor: Cursor) -> Vec<(Rect, Ke
     ])
     .areas(inner);
     f.render_widget(Span::from("> ").fg(ACCENT).bold(), field);
-    let style = Style::new().underlined();
-    draw_text_input(f, p.input(), part(field, 2, field.width), style, cursor);
+    draw_field(f, p.input(), part(field, 2, field.width), true, cursor);
     p.page = list.height as usize;
     let matches = p.matches();
     if matches.is_empty() {
@@ -1282,8 +1350,10 @@ fn draw_palette(f: &mut Frame, p: &mut Palette, cursor: Cursor) -> Vec<(Rect, Ke
 
 /// Returns where the dialog can be clicked.
 fn draw_opening(f: &mut Frame, archive: &Path) -> Vec<(Rect, KeyEvent)> {
-    let inner = frame(f, "Opening", ACCENT, dialog_width(f), 4);
-    let [name, text, _, hint] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
+    let space = u16::from(has_room(f, 4, 2));
+    let inner = frame(f, "Opening", ACCENT, dialog_width(f), 4 + 2 * space);
+    let [_, name, text, _, hint] =
+        Layout::vertical([space, 1, 1, 1, 1].map(Constraint::Length)).areas(inner);
     let width = inner.width as usize;
     f.render_widget(Line::from(shorten(&address::show(archive), width)), name);
     f.render_widget(Line::from("Reading the list of files…"), text);
@@ -1292,16 +1362,20 @@ fn draw_opening(f: &mut Frame, archive: &Path) -> Vec<(Rect, KeyEvent)> {
 
 /// Returns where the dialog can be clicked.
 fn draw_checking(f: &mut Frame) -> Vec<(Rect, KeyEvent)> {
-    let inner = frame(f, "Update TFM", ACCENT, dialog_width(f), 3);
-    let [text, _, hint] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+    let space = u16::from(has_room(f, 3, 2));
+    let inner = frame(f, "Update TFM", ACCENT, dialog_width(f), 3 + 2 * space);
+    let [_, text, _, hint] =
+        Layout::vertical([space, 1, 1, 1].map(Constraint::Length)).areas(inner);
     f.render_widget(Line::from("Checking for a new version…"), text);
     draw_cancel(f, hint)
 }
 
 /// Returns where the dialog can be clicked.
 fn draw_connecting(f: &mut Frame, server: &str, connected: bool) -> Vec<(Rect, KeyEvent)> {
-    let inner = frame(f, "Server", ACCENT, dialog_width(f), 4);
-    let [name, text, _, hint] = Layout::vertical([Constraint::Length(1); 4]).areas(inner);
+    let space = u16::from(has_room(f, 4, 2));
+    let inner = frame(f, "Server", ACCENT, dialog_width(f), 4 + 2 * space);
+    let [_, name, text, _, hint] =
+        Layout::vertical([space, 1, 1, 1, 1].map(Constraint::Length)).areas(inner);
     f.render_widget(Line::from(shorten(&display(server.as_ref()), inner.width as usize)), name);
     f.render_widget(
         Line::from(if connected { "Reading the folder…" } else { "Connecting…" }),
@@ -1316,19 +1390,23 @@ fn draw_secret(f: &mut Frame, d: &SecretDialog, cursor: Cursor) -> Vec<(Rect, Ke
     let width = dialog_width(f);
     let lines = text.line_count(width.saturating_sub(4)) as u16;
     let extra = u16::from(d.save.is_some());
-    let inner = frame(f, &d.title, ACCENT, width, lines + 3 + extra);
+    let (height, spaces) = (lines + 3 + extra, 2 + extra);
+    let space = u16::from(has_room(f, height, spaces));
+    let inner = frame(f, &d.title, ACCENT, width, height + space * spaces);
     // On a tiny screen, the field matters more than the text.
-    let [label, field, option, _, hint] = Layout::vertical([
+    let [_, label, field, _, option, _, hint, _] = Layout::vertical([
+        Constraint::Length(space),
         Constraint::Fill(1),
         Constraint::Length(1),
+        Constraint::Length(space * extra),
         Constraint::Length(extra),
         Constraint::Length(1),
         Constraint::Length(1),
+        Constraint::Length(space),
     ])
     .areas(inner);
     f.render_widget(text, label);
-    let cursor = if d.focus == InputFocus::Field { cursor } else { Cursor::Hidden };
-    draw_text_input(f, &d.input.masked(), field, Style::new().underlined(), cursor);
+    draw_field(f, &d.input.masked(), field, d.focus == InputFocus::Field, cursor);
     let mut buttons = draw_ok_cancel(f, pressed(d.focus), hint);
     if let Some(save) = d.save {
         let checkbox = format!("[{}] Save in {STORE_NAME}", if save { 'x' } else { ' ' });
@@ -1348,8 +1426,10 @@ fn draw_progress(
     let p = r.job.progress();
     let unpacking = r.unpacked.is_some();
     let title = if unpacking { "Unpacking" } else { title(r.job.kind) };
-    let inner = frame(f, title, ACCENT, dialog_width(f), 5);
-    let [name, gauge, numbers, _, hint] = Layout::vertical([Constraint::Length(1); 5]).areas(inner);
+    let space = u16::from(has_room(f, 5, 2));
+    let inner = frame(f, title, ACCENT, dialog_width(f), 5 + 2 * space);
+    let [_, name, gauge, numbers, _, hint] =
+        Layout::vertical([space, 1, 1, 1, 1, 1].map(Constraint::Length)).areas(inner);
     let width = inner.width as usize;
     f.render_widget(Line::from(shorten(&address::show(&p.current), width)), name);
     let percent = percent(r).unwrap_or(0);

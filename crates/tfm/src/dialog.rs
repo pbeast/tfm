@@ -335,6 +335,8 @@ impl ProgressFocus {
             _ if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
                 return None;
             }
+            // Enter often started it, and pressed once too often must not cancel it.
+            KeyCode::Enter if buttons.len() == 1 => return None,
             KeyCode::Enter | KeyCode::Char(' ') => *self,
             KeyCode::Esc => buttons[0],
             KeyCode::Char('b' | 'B') => ProgressFocus::Background,

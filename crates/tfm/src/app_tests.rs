@@ -687,6 +687,8 @@ fn progress_buttons() {
     assert_eq!(press(&mut focus, one, KeyCode::Enter), Some(Background));
     // Unpacking can only be cancelled.
     assert_eq!(press(&mut focus, unpacking, KeyCode::Char('b')), None);
+    assert_eq!(press(&mut focus, unpacking, KeyCode::Enter), None);
+    assert_eq!(press(&mut focus, unpacking, KeyCode::Char(' ')), Some(Cancel));
     assert_eq!(press(&mut focus, unpacking, KeyCode::Esc), Some(Cancel));
 }
 
@@ -2281,6 +2283,71 @@ fn the_box_is_off_and_plain_copying_is_unchanged() {
     t.press(KeyCode::Enter);
     t.finish_jobs();
     assert_eq!(fs::read(t.path("left/a b")).unwrap(), b"one");
+}
+
+#[test]
+fn the_password_dialog_adapts_to_the_screen() {
+    let mut t = Test::new();
+    t.app.dialog = Some(Dialog::Secret(crate::dialog::SecretDialog {
+        title: "Password".into(),
+        lines: vec!["Password for web:".into()],
+        input: TextInput::prefilled("secret"),
+        save: Some(false),
+        focus: InputFocus::Field,
+    }));
+    let mut rows = |height| {
+        let screen = t.screen(100, height);
+        assert!(!screen.contains("secret"), "{screen}");
+        let row = |text: &str| screen.lines().position(|l| l.contains(text)).expect(text);
+        ["Password for web:", "••••••", "[ ] Save in", "OK [Enter]"].map(row)
+    };
+    let (roomy, tight) = (rows(24), rows(8));
+    assert_eq!(roomy.map(|r| r - roomy[0]), [0, 1, 3, 5]);
+    assert_eq!(tight.map(|r| r - tight[0]), [0, 1, 2, 4]);
+}
+
+#[test]
+fn only_the_suggested_text_looks_selected() {
+    use ratatui::style::Color;
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    let Some(Dialog::Transfer(d)) = &mut t.app.dialog else { panic!("no dialog") };
+    d.target = TextInput::prefilled("/some/folder/");
+    let backgrounds = |t: &mut Test| {
+        let screen = t.screen(100, 24);
+        let (y, line) =
+            screen.lines().enumerate().find(|(_, l)| l.contains("/some/folder/")).unwrap();
+        let x = line.split("/some/folder/").next().unwrap().chars().count() - 1;
+        let buffer = t.buffer(100, 24);
+        // Before the text, its first and last character, and after it.
+        [x - 1, x, x + 12, x + 13].map(|x| buffer[(x as u16, y as u16)].bg)
+    };
+    let (field, selected) = (Color::Indexed(8), Color::Cyan);
+    assert_eq!(backgrounds(&mut t), [field, selected, selected, field]);
+    t.press(KeyCode::End);
+    assert_eq!(backgrounds(&mut t), [field; 4]);
+}
+
+#[test]
+fn the_copy_dialog_has_space_if_there_is_room() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.ctrl('t');
+    t.passwords("secret", "other");
+    t.press(KeyCode::Enter);
+    // Lines of the dialog, without the borders beside it.
+    let texts =
+        ["Copy \"one.txt\"", "Create a ZIP", "Password", "Repeat", "Encryption", "different", "OK"];
+    let mut rows = |height| {
+        let screen = t.screen(100, height);
+        let row = |text: &str| screen.lines().position(|l| l.contains(text)).expect(text);
+        texts.map(row)
+    };
+    let (roomy, tight) = (rows(24), rows(13));
+    assert!(roomy.windows(2).all(|w| w[1] - w[0] > 1), "{roomy:?}");
+    assert_eq!(tight[6] - tight[0], 9, "{tight:?}");
 }
 
 #[test]

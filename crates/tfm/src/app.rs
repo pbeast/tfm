@@ -1676,8 +1676,9 @@ impl App {
     // --- Dialogs ---
 
     fn dialog_key(&mut self, key: KeyEvent) -> Option<Effect> {
-        // Where Cancel is the only button.
-        let cancels = matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' '));
+        // Where Cancel is the only button. Not Enter, which often opened the dialog: pressed once
+        // too often, it would stop what the user has just started.
+        let cancels = matches!(key.code, KeyCode::Esc | KeyCode::Char(' '));
         match self.dialog.as_mut()? {
             Dialog::Opening => {
                 if cancels {

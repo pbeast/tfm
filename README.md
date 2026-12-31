@@ -92,7 +92,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
   preview open, Tab goes there and back, to scroll it.
 - **Selecting:** Shift+↑/↓ also selects. Space does it only while the command line is empty.
 - **Dialogs:** Tab and Shift+Tab go through the fields, options and buttons, and ←/→ from button to button. Enter or
-  Space presses a button. Enter in a field means OK, and Esc cancels.
+  Space presses a button. Enter in a field means OK, and Esc cancels. While TFM waits, for example for a server, only
+  Esc and Space cancel.
 - **Selecting by mask** (Ctrl+A): masks look like `*.jpg,*.png|draft*`, where exclusions come after the `|`. "Mode"
   switches to deselecting and inverting with ←/→, and Ctrl+F includes folders.
 - **Git panel** (Shift+F2): Tab goes to the file panel and back. ← and → go between the buttons, and from one list to the

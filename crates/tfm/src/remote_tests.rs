@@ -201,6 +201,9 @@ fn a_slow_server_does_not_block_keys() {
     assert!(matches!(t.app.dialog, Some(Dialog::Connecting)));
     std::thread::sleep(Duration::from_millis(500));
     assert!(t.screen(80, 20).contains("Cancel [Esc]"));
+    // Pressed once too often.
+    t.press(KeyCode::Enter);
+    assert!(matches!(t.app.dialog, Some(Dialog::Connecting)));
     t.press(KeyCode::Esc);
     assert!(t.app.dialog.is_none() && !t.app.remote.is_busy());
     assert_eq!(t.app.panel().path(), t.path("left"));
