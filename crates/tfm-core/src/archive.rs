@@ -3,6 +3,7 @@
 //! Archives come from anywhere, so nothing in them is trusted: names can't lead out of the
 //! archive, links can't lead out of what is being copied, and no file may get larger than announced.
 
+use crate::apple_double::{self, Attributes};
 use crate::files::{FileKind, Listing, Meta, ReadWith, Source, Stamp};
 use crate::pack::{Encryption, Protection};
 use crate::panel::{Entry, Kind};
@@ -529,15 +530,33 @@ impl Archive {
         Ok(target.into())
     }
 
-    /// Gives a copy the date and permissions, and the mark of files from the internet.
+    /// The extended attributes that macOS has put into the archive for an item. Without them, or if
+    /// they can't be read, the item is still of use.
+    fn kept_attributes(&self, item: &Path) -> Attributes {
+        let node = apple_double::place(item).and_then(|place| self.nodes.get(&place));
+        let index = node
+            .filter(|n| n.kind == FileKind::File && n.size <= apple_double::MAX_SIZE)
+            .and_then(|n| n.index);
+        let read = |index| {
+            let mut data = Vec::new();
+            self.with_entry(index, |r, _| r.read_to_end(&mut data)).ok()?;
+            apple_double::read(&data)
+        };
+        index.and_then(read).unwrap_or_default()
+    }
+
+    /// Gives a copy the attributes, date and permissions, and the mark of files from the internet.
     fn finish(
         &self,
+        item: &Path,
         dst: &Path,
         node: &Node,
         modified: Option<SystemTime>,
         always: u32,
     ) -> io::Result<()> {
         self.platform.mark_origin(&self.path, dst)?;
+        // Before the permissions, which may not allow it.
+        self.platform.set_attributes(dst, &self.kept_attributes(item));
         if let Some(time) = modified.or(node.modified) {
             open_for_dates(dst)?.set_times(FileTimes::new().set_modified(time))?;
         }
@@ -614,7 +633,7 @@ impl Source for Archive {
             };
             Some(Entry {
                 // macOS keeps Finder's information about the other files in "__MACOSX".
-                hidden: name.as_encoded_bytes().starts_with(b".") || name == "__MACOSX",
+                hidden: name.as_encoded_bytes().starts_with(b".") || name == apple_double::FOLDER,
                 executable: kind == Kind::File && node.mode.is_some_and(|m| m & 0o111 != 0),
                 name: name.clone(),
                 kind,
@@ -646,6 +665,10 @@ impl Source for Archive {
         self.find(path, follow).map(Node::meta)
     }
 
+    fn attributes(&self, path: &Path) -> io::Result<Attributes> {
+        self.locate(path, false).map(|(path, _)| self.kept_attributes(&path))
+    }
+
     fn link_target(&self, path: &Path) -> io::Result<PathBuf> {
         let node = self.find(path, false)?;
         match (node.kind, node.index) {
@@ -669,7 +692,7 @@ impl Source for Archive {
         dst: &Path,
         progress: &mut CopyProgress,
     ) -> io::Result<()> {
-        let node = self.find(path, false)?;
+        let (item, node) = self.locate(path, false)?;
         let index = node.index.ok_or(io::ErrorKind::InvalidInput)?;
         if node.kind == FileKind::Link {
             let target = self.read_link(index)?;
@@ -713,15 +736,15 @@ impl Source for Archive {
                 }
             }
             drop(to);
-            self.finish(dst, node, modified, 0o400)
+            self.finish(&item, dst, node, modified, 0o400)
         })
     }
 
     fn copy_dir_metadata(&self, path: &Path, dst: &Path) -> io::Result<()> {
-        let node = self.find(path, false)?;
+        let (item, node) = self.locate(path, false)?;
         // The new folder is private until now, and not every archive says what it should be.
         let node =
             &Node { mode: node.mode.or(Some(0o755)), modified: node.modified, ..Node::dir() };
-        self.finish(dst, node, None, 0o500)
+        self.finish(&item, dst, node, None, 0o500)
     }
 }

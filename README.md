@@ -122,7 +122,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **To create one**, copy (F5) or move (F6) and turn on "Create a ZIP file" with Ctrl+T.
 - **A password** encrypts the files with AES-256, which some apps can't open. Ctrl+E switches to Legacy, which almost
   every app opens, but which is easy to crack. File names stay visible either way.
-- **Finder tags** and other extended attributes aren't kept, so moving files into a ZIP file loses them.
+- **Finder tags** and other extended attributes are kept on macOS, the same way as Finder does it. On other systems, a
+  ZIP file with such files has a folder `__MACOSX`, which can be ignored. TFM leaves out where a file was downloaded.
 - **Deleting inside a ZIP file is permanent.**
 
 ### Servers (SFTP)
