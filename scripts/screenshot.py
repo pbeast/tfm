@@ -61,10 +61,19 @@ FILES = {
     "backup/website-1.1.zip": "x" * 4_650_000,
 }
 SCRIPTS = {"website/build.sh": "#!/bin/sh\n"}
+# Without the settings of whoever runs this.
+GIT_SETTINGS = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 SHOTS = {
     "panels": ["Down"] * 4 + ["C-t"] * 3,
     "preview": ["M-r", "Escape", "C-q"],
+    "git": ["C-g", "Give the gallery more room", *["Down"] * 5],
 }
+# What `gh` would say: number, address, draft, checks and title.
+PULLS = """\
+14\thttps://github.com/example/website/pull/14\tfalse\trunning\tAdd a photo gallery
+12\thttps://github.com/example/website/pull/12\tfalse\tpassed\tShrink the photos
+9\thttps://github.com/example/website/pull/9\ttrue\tfailed\tTry a dark theme
+"""
 
 
 def make_files() -> None:
@@ -79,6 +88,59 @@ def make_files() -> None:
         os.utime(path, (date, date))
 
 
+def make_repository(home: str) -> None:
+    """A made-up history and changes for the Git panel. Its server is a folder, and `gh` a script."""
+    site, server = DEMO / "website", Path(home, "server")
+    author, hour = "", 0
+
+    def git(*args: str, folder: Path = site) -> None:
+        date = f"2026-12-{1 + hour // 24:02}T{hour % 24:02}:00:00Z"
+        people = {f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER")
+                  for what, value in (("NAME", author), ("EMAIL", "someone@example.com"), ("DATE", date))}
+        subprocess.run(["git", *args], cwd=folder, env=os.environ | GIT_SETTINGS | people, check=True)
+
+    def commit(who: str, title: str, *more: str) -> None:
+        nonlocal author, hour
+        author, hour = who, hour + 7
+        git(*(more or ("commit", "--quiet", "--allow-empty")), "--message", title)
+
+    server.mkdir()
+    git("init", "--quiet", "--bare", "--initial-branch=main", folder=server)
+    git("init", "--quiet", "--initial-branch=main")
+    git("add", "--all")
+    commit("Anna", "Start the website")
+    commit("Ben", "Build the pages with a script")
+    git("tag", "v1.0")
+    git("switch", "--quiet", "--create", "fonts")
+    commit("Anna", "Load the fonts from the site itself")
+    commit("Anna", "Use one font for headings")
+    git("switch", "--quiet", "main")
+    commit("Ben", "Check the links before a release")
+    commit("Ben", "Merge branch 'fonts'", "merge", "--quiet", "--no-ff", "fonts")
+    git("branch", "--quiet", "--delete", "fonts")
+    git("tag", "v1.1")
+    git("remote", "add", "origin", str(server))
+    git("remote", "add", "github", "https://github.com/example/website")
+    git("push", "--quiet", "origin", "main")
+    git("switch", "--quiet", "--create", "gallery")
+    commit("Anna", "Add a page for the gallery")
+    git("push", "--quiet", "--set-upstream", "origin", "gallery")
+    commit("Anna", "Show the photos in a grid")
+
+    changes = {"pages/gallery.html": "<h1>Gallery</h1>\n", "pages/photo.html": "<img>\n",
+               "style.css": "body { margin: 1em }\n", "app.js": "console.log('gallery')\n"}
+    for name, text in changes.items():
+        (site / name).write_text(text)
+    date = time.mktime((2026, 12, 28, 10, 24, 0, 0, 0, -1))
+    for name in [*changes, "pages"]:
+        os.utime(site / name, (date, date))
+    git("add", "style.css")
+    gh = Path(home, "bin", "gh")
+    gh.parent.mkdir()
+    gh.write_text(f"#!/bin/sh\ncat <<'END'\n{PULLS}END\n")
+    gh.chmod(0o755)
+
+
 def capture(keys: list[str], home: str) -> str:
     tmux = ["tmux", "-L", "tfm-screenshot", "-f", "/dev/null"]
     config = Path(home, "tfm", "config.toml")
@@ -86,7 +148,8 @@ def capture(keys: list[str], home: str) -> str:
     config.write_text('theme = "Tokyo Night"\n')
     program = [str(ROOT / "target/release/tfm"), str(DEMO / "website"), str(DEMO / "backup")]
     size = ["-x", str(COLUMNS), "-y", str(ROWS)]
-    env = ["env", f"XDG_CONFIG_HOME={home}", "COLORTERM=truecolor", "SSH_CONNECTION=none"]
+    env = ["env", f"XDG_CONFIG_HOME={home}", "COLORTERM=truecolor", "SSH_CONNECTION=none",
+           f"PATH={home}/bin:{os.environ['PATH']}", *(f"{k}={v}" for k, v in GIT_SETTINGS.items())]
     subprocess.run([*tmux, "new-session", "-d", *size, *env, *program], check=True)
     try:
         time.sleep(1)
@@ -171,9 +234,11 @@ def main() -> int:
         return 1
     IMAGES.mkdir(parents=True, exist_ok=True)
     try:
-        make_files()
         for name, keys in SHOTS.items():
             with tempfile.TemporaryDirectory() as home:
+                make_files()
+                if name == "git":
+                    make_repository(home)
                 (IMAGES / f"{name}.svg").write_text(svg(capture(keys, home), f"tfm: {name}"), encoding="utf-8")
     finally:
         shutil.rmtree(DEMO, ignore_errors=True)

@@ -40,6 +40,8 @@ You can also save favorite folders, use the mouse, and choose from 18 colour the
 
 ![TFM showing a rendered Markdown file in the other panel](docs/images/preview.svg)
 
+![TFM with the Git panel on the right: a commit message, changed files, open pull requests and the history with its graph](docs/images/git.svg)
+
 ## Install
 
 **macOS**, with [Homebrew](https://brew.sh):
