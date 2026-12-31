@@ -154,8 +154,9 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 ### Settings and pictures
 
 - **Settings** are in `~/.config/tfm/config.toml`, or `%APPDATA%\tfm\config.toml` on Windows.
-- **New versions:** every few hours, TFM asks GitHub whether there is one, and tells you. It sends nothing about you or
-  your files. You can turn this off with Shift+F9. To update, press F1 and choose "Update TFM".
+- **New versions:** at every start, and every few hours while it is open, TFM asks GitHub whether there is one, and
+  tells you. It sends nothing about you or your files. You can turn this off with Shift+F9. To update, press F1 and
+  choose "Update TFM".
 - **Pictures** need a terminal that can show them, such as Ghostty, iTerm2, kitty or WezTerm.
   In others, SVG files are shown as source.
 

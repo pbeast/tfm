@@ -78,12 +78,27 @@ fn a_new_version_is_announced_once() {
         State { checked: Some(1000), answered: true, latest: Some(NEW) }
     );
 
-    // The next start soon after doesn't ask GitHub, but still tells.
+    // The next start tells it again, also without an answer.
     let mut t = Test::with_settings("");
-    t.app.start_updates(Some(state), || 2000, || Err("asked again".into()));
-    assert!(!t.app.updates.is_checking());
-    t.app.tick();
+    t.app.start_updates(Some(state), || 2000, || Err("offline".into()));
+    t.wait_for_updates();
     assert_eq!(t.app.notice.as_deref(), Some(text));
+}
+
+#[test]
+fn every_start_checks() {
+    // The last check was a moment ago, before the new version came out.
+    let mut t = Test::with_settings("");
+    let path = t.path("update.toml");
+    let before = State { checked: Some(999), answered: true, latest: Some(update::current()) };
+    before.save(&path).unwrap();
+    t.app.start_updates(Some(path.clone()), || 1000, || Ok(NEW));
+    assert!(t.app.updates.is_checking());
+    t.wait_for_updates();
+    assert!(t.app.notice.as_ref().unwrap().contains("99.0.0"));
+    // While it stays open, the next check is due later.
+    assert!(!t.app.updates.is_checking());
+    assert_eq!(State::load(&path).checked, Some(1000));
 }
 
 #[test]

@@ -104,7 +104,7 @@ impl Updates {
 }
 
 impl App {
-    /// Begins to look for new versions regularly, unless the user doesn't want that. Called once,
+    /// Looks for a new version now and then regularly, unless the user doesn't want that. Called once,
     /// after `configure`.
     pub fn start_updates(&mut self, state: Option<PathBuf>, clock: Clock, fetch: Fetch) {
         // Now, because an update can remove the folder of the running program.
@@ -117,8 +117,10 @@ impl App {
         self.updates.state = state.as_deref().map(State::load).unwrap_or_default();
         self.updates.path = state;
         if self.check_for_updates {
+            // At every start, however long ago the last check was. If there is no answer, the version
+            // that is already known counts.
             self.updates.announce = self.updates.newer();
-            self.updates.check_if_due();
+            self.updates.begin();
         }
     }
 
