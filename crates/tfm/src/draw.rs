@@ -229,7 +229,12 @@ fn draw_keys(f: &mut Frame, labels: &[KeyLabel], area: Rect) -> Vec<(Rect, KeyEv
 
 fn status_line(app: &App) -> Option<Line<'static>> {
     if let Some(text) = &app.quick_find {
-        return Some(Line::from(vec![" Find: ".fg(ACCENT).bold(), format!("{text}▏").into()]));
+        let keys = Span::from("  Ctrl+S next · Ctrl+P previous").style(DIM);
+        return Some(Line::from(vec![
+            " Find: ".fg(ACCENT).bold(),
+            format!("{text}▏").into(),
+            keys,
+        ]));
     }
     if let Some(r) = app.jobs.iter().find(|r| r.question.is_some()) {
         let text = format!(" {} needs an answer: press Ctrl+B ", title(r.job.kind));
