@@ -78,7 +78,7 @@ pub fn draw_git_panel(f: &mut Frame, app: &mut App, area: Rect, cursor: Cursor) 
             let counts = [('↑', ahead_behind(status).0), ('↓', ahead_behind(status).1)];
             let counts = counts.into_iter().filter(|(_, n)| *n > 0);
             let counts: String = counts.map(|(sign, n)| format!(" {sign}{n}")).collect();
-            let failed = if git.fetch_failed { " · not fetched" } else { "" };
+            let failed = if git.fetch_failed() { " · not fetched" } else { "" };
             format!("Git: {name}{counts}{failed}")
         }
         None => "Git".into(),
