@@ -2290,6 +2290,16 @@ fn the_palette_with_the_mouse() {
 }
 
 #[test]
+fn quick_find_shows_its_keys() {
+    let mut t = Test::new();
+    let keys = "Ctrl+S next · Ctrl+P previous";
+    assert!(!t.screen(80, 24).contains(keys));
+    t.ctrl('s');
+    t.text("t");
+    assert!(t.screen(80, 24).contains(&format!("Find: t▏  {keys}")));
+}
+
+#[test]
 fn quick_find_keeps_ctrl_p() {
     let mut t = Test::new();
     t.ctrl('s');
