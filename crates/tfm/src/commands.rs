@@ -39,7 +39,7 @@ pub enum Action {
     /// Changed files in the Git panel as a tree, or as a flat list.
     GitLayout,
     GitRefresh,
-    /// Source or rendered view of Markdown.
+    /// Source or rendered view of Markdown and SVG.
     Rendered,
     SwapPanels,
     QuickFind,
@@ -133,7 +133,7 @@ pub static COMMANDS: &[UserCommand] = &[
     command("Git: tree or list", Action::GitLayout, None, None),
     // In the panel, Ctrl+R does it.
     command("Git: refresh", Action::GitRefresh, None, None),
-    command("Toggle rendered Markdown", Action::Rendered, None, ctrl(']')),
+    command("Toggle rendered Markdown or SVG", Action::Rendered, None, ctrl(']')),
     command("Properties", Action::Properties, alt(KeyCode::Enter), ctrl('i')),
     command("Swap panels", Action::SwapPanels, None, ctrl('u')),
     command(

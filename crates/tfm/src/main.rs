@@ -158,7 +158,7 @@ fn ignore_interrupts() {
 /// Returns what to tell the user after quitting.
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<Option<String>> {
     loop {
-        if app.preview.is_some() {
+        if app.preview.is_some() || app.viewer.as_ref().is_some_and(|v| v.drawing.is_some()) {
             app.images.detect();
         }
         app.tick();

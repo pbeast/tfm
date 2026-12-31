@@ -29,6 +29,7 @@ use tfm_core::panel::{Entry, Kind, SortKey, display};
 use tfm_core::preview::{Content, FolderInfo, MAX_BYTES, Piece, Preview};
 use tfm_core::secrets::STORE_NAME;
 use tfm_core::sftp::address;
+use tfm_core::svg::Drawing;
 use tfm_core::theme::{TERMINAL, Theme};
 use tfm_core::viewer::Row;
 use unicode_width::UnicodeWidthStr;
@@ -384,11 +385,24 @@ fn draw_preview(
     let picture = images.visible(inner);
     let (text, note) = preview.with(|content, done| {
         let (lines, note) = match content {
-            Content::Text { lines, language, cut, rendered: document } => {
+            Content::Text { drawing: Some(Drawing::Pending), .. } if rendered => {
+                (Vec::new(), "drawing…".into())
+            }
+            Content::Text { drawing: Some(Drawing::Ready { width, height, .. }), .. }
+                if rendered =>
+            {
+                (Vec::new(), format!("SVG, {width} × {height} · {RENDERED}"))
+            }
+            Content::Text { lines, language, cut, rendered: document, drawing } => {
                 let cut = if *cut { format!(", first {}", size(MAX_BYTES)) } else { String::new() };
                 let mut note = format!("{language}{cut}");
                 if document.is_some() {
                     note = format!("{note} · {}", if rendered { RENDERED } else { SOURCE });
+                }
+                match drawing {
+                    Some(Drawing::Failed(_)) => note = format!("{note} · can't be drawn"),
+                    Some(_) => note = format!("{note} · {SOURCE}"),
+                    None => {}
                 }
                 let height = inner.height as usize;
                 if let Some(document) = document.as_ref().filter(|_| rendered) {
@@ -468,7 +482,10 @@ fn draw_preview(
     if let Some((protocol, place)) = picture {
         f.render_widget(ratatui_image::Image::new(protocol), place);
     }
-    preview.document()?;
+    let drawn = matches!(preview.drawing(), Some(Drawing::Ready { .. }));
+    if !drawn {
+        preview.document()?;
+    }
     // The last word in the border, before a space and the corner.
     let word = if rendered { RENDERED } else { SOURCE }.width() as u16;
     let x = area.right().saturating_sub(2 + word).max(area.x);
@@ -1316,17 +1333,25 @@ fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     let rendered = state.is_rendered(app.rendered);
     let can_render = state.rendering.is_some();
     let document = state.rendering.as_ref().and_then(|r| r.document());
+    let drawing = state.drawing(app.rendered, &app.images);
+    let drawn = drawing.is_some();
+    let can_draw = app.images.supported() && state.drawing.is_some();
+    state.room = Size::new(body.width, body.height);
     let v = &mut state.viewer;
     let (rows, top) = if rendered {
         if let Some(document) = &document {
             state.page.update(document, body.width as usize, body.height as usize);
         }
         (state.page.visible(body.height as usize), state.page.offset())
+    } else if drawn {
+        (Vec::new(), 0)
     } else {
         (v.rows(body.width as usize, body.height as usize), v.top())
     };
 
     let mode = match (v.hex, v.wrap) {
+        _ if matches!(drawing, Some(Drawing::Pending)) => "drawing…",
+        _ if drawn => RENDERED,
         _ if rendered && document.is_none() => "rendering…",
         _ if rendered => RENDERED,
         (true, _) => "hex",
@@ -1334,7 +1359,12 @@ fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
         (false, false) => "no wrap",
     };
     let percent = (top * 100).checked_div(v.size()).unwrap_or(100);
-    let right = format!(" {mode} · {} · {percent}% ", size(v.size()));
+    let right = match drawing {
+        Some(Drawing::Ready { width, height, .. }) => {
+            format!(" {mode} · {width} × {height} · {} ", size(v.size()))
+        }
+        _ => format!(" {mode} · {} · {percent}% ", size(v.size())),
+    };
     let room = (header.width as usize).saturating_sub(right.width() + 1);
     let left = fit(&address::show(&state.path), room);
     f.render_widget(Line::from(format!(" {left}{right}")).style(CURSOR), header);
@@ -1342,16 +1372,22 @@ fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     let left = if v.wrap || v.hex || rendered { 0 } else { v.left };
     let lines = rows.into_iter().map(|row| viewer_line(&row, left));
     f.render_widget(Text::from_iter(lines), body);
+    if let Some((protocol, place)) = app.images.visible(body).filter(|_| drawn) {
+        f.render_widget(ratatui_image::Image::new(protocol), place);
+    }
 
     let bottom = if let Some(n) = &state.notice {
         f.render_widget(Line::from(format!(" {n}")).fg(ACCENT), footer);
         Part::Command
     } else {
         let mut labels = vec![(2, "Wrap"), (4, "Hex"), (7, "Search"), (10, "Close")];
-        if can_render {
-            labels.insert(2, (5, if rendered { "Source" } else { "Rendered" }));
+        if drawn {
+            labels.retain(|(key, _)| *key != 7);
         }
-        if rendered {
+        if can_render || can_draw {
+            labels.insert(2, (5, if rendered || drawn { "Source" } else { "Rendered" }));
+        }
+        if rendered || drawn {
             labels.remove(0);
         }
         let labels: Vec<KeyLabel> = labels.iter().map(plain_key).collect();
