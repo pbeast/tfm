@@ -1,7 +1,9 @@
 //! The latest commits of a branch, with the lines that connect them.
 
-use super::{PLAIN, Problem, Status, Upstream, output, query};
+use super::{PATIENCE, PLAIN, Problem, Status, Upstream};
+use super::{allow_network, output, output_unless, query};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 /// How many commits are read.
 const COUNT: usize = 200;
@@ -60,14 +62,15 @@ pub fn history(status: &Status) -> Result<Vec<Commit>, Problem> {
 }
 
 /// A commit with its message and changes, as a patch.
-pub fn show(root: &Path, id: &str) -> Result<Vec<u8>, Problem> {
+pub fn show(root: &Path, id: &str, cancel: &AtomicBool) -> Result<Vec<u8>, Problem> {
     let mut command = query(root)?;
+    allow_network(&mut command, root);
     command
         .args(["-c", "core.quotePath=false", "show", "--no-show-signature", "--pretty=medium"])
         .args(["--encoding=UTF-8", "--stat", "--patch"])
         .args(PLAIN)
         .args(["--end-of-options", id, "--"]);
-    output(command)
+    output_unless(command, None, cancel, PATIENCE)
 }
 
 fn commit(record: &str) -> Option<Commit> {

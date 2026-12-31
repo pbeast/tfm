@@ -8,6 +8,9 @@ use std::sync::atomic::AtomicBool;
 use tfm_core::git::history::{Commit, Label, history, show};
 use tfm_core::git::{self, Change, Changed, Head, Section, Status, Upstream};
 
+/// Nobody stops the command.
+static GO_ON: AtomicBool = AtomicBool::new(false);
+
 struct Repository {
     dir: tempfile::TempDir,
 }
@@ -80,15 +83,15 @@ impl Repository {
     }
 
     fn stage(&self, name: &str) {
-        git::stage(&self.root(), &[self.file(Section::Changes, name)]).unwrap();
+        git::stage(&self.root(), &[self.file(Section::Changes, name)], &GO_ON).unwrap();
     }
 
     fn unstage(&self, name: &str) {
-        git::unstage(&self.root(), &[self.file(Section::Staged, name)]).unwrap();
+        git::unstage(&self.root(), &[self.file(Section::Staged, name)], &GO_ON).unwrap();
     }
 
     fn diff(&self, section: Section, name: &str) -> String {
-        let diff = git::diff(&self.root(), &self.file(section, name), section).unwrap();
+        let diff = git::diff(&self.root(), &self.file(section, name), section, &GO_ON).unwrap();
         String::from_utf8(diff).unwrap()
     }
 
@@ -316,7 +319,7 @@ fn a_conflict_is_resolved_by_staging() {
     assert!(git::has_conflict_markers(&r.root().join("a.txt")));
     r.write("a.txt", "both\n");
     assert!(!git::has_conflict_markers(&r.root().join("a.txt")));
-    git::stage(&r.root(), &[r.file(Conflicts, "a.txt")]).unwrap();
+    git::stage(&r.root(), &[r.file(Conflicts, "a.txt")], &GO_ON).unwrap();
     assert_eq!(r.files(Staged), ["M a.txt"]);
 }
 
@@ -437,12 +440,12 @@ fn stages_many_files_at_once() {
     for i in 0..500 {
         r.write(&format!("{folder}/{i}"), "");
     }
-    git::stage(&r.root(), &r.status().changes).unwrap();
+    git::stage(&r.root(), &r.status().changes, &GO_ON).unwrap();
     assert_eq!(r.status().staged.len(), 500);
-    git::unstage(&r.root(), &r.status().staged).unwrap();
+    git::unstage(&r.root(), &r.status().staged, &GO_ON).unwrap();
     assert_eq!((r.status().staged.len(), r.status().changes.len()), (0, 500));
     // Nothing must not mean everything.
-    git::stage(&r.root(), &[]).unwrap();
+    git::stage(&r.root(), &[], &GO_ON).unwrap();
     assert!(r.status().staged.is_empty());
 }
 
@@ -514,10 +517,107 @@ fn shows_a_commit_with_its_changes() {
     r.git(&["config", "format.pretty", "%Cred%h"]);
     r.git(&["config", "color.ui", "always"]);
     r.commit("ä b.txt", "new line\n");
-    let shown = String::from_utf8(show(&r.root(), &r.history()[0].id).unwrap()).unwrap();
+    let shown = String::from_utf8(show(&r.root(), &r.history()[0].id, &GO_ON).unwrap()).unwrap();
     for text in ["commit ", "Author: Test", "ä b.txt | 1 +", "+new line"] {
         assert!(shown.contains(text), "{text}\n{shown}");
     }
     assert!(!shown.contains('\x1b'));
-    assert!(show(&r.root(), "--output=x").is_err() && !r.root().join("x").exists());
+    assert!(show(&r.root(), "--output=x", &GO_ON).is_err() && !r.root().join("x").exists());
+}
+
+/// A clone without the contents of old files, whose settings name a program that leaves a mark.
+#[cfg(unix)]
+fn partial_clone(r: &Repository) -> (PathBuf, PathBuf) {
+    r.commit("a.txt", "old\n");
+    r.commit("a.txt", "new\n");
+    r.git(&["push", "--quiet"]);
+    run(&r.dir.path().join("remote"), &["config", "uploadpack.allowFilter", "true"]);
+    let from = format!("file://{}", r.dir.path().join("remote").display());
+    run(r.dir.path(), &["clone", "--quiet", "--filter=blob:none", &from, "partial"]);
+    let (clone, mark) = (r.dir.path().join("partial"), r.dir.path().join("mark"));
+    let ssh = r.dir.path().join("ssh.sh");
+    fs::write(&ssh, format!("echo \"$@\" > '{}'; exit 1", mark.display())).unwrap();
+    run(&clone, &["config", "core.sshCommand", &format!("sh '{}'", ssh.display())]);
+    run(&clone, &["remote", "set-url", "origin", "ssh://example.invalid/x"]);
+    (clone, mark)
+}
+
+#[cfg(unix)]
+#[test]
+fn looking_at_a_repository_never_uses_the_network() {
+    let r = Repository::with_remote();
+    let (clone, mark) = partial_clone(&r);
+    // The folder's list of files is missing, so git would ask the server for it.
+    let tree = run(&clone, &["rev-parse", "HEAD^{tree}"]);
+    let pack = fs::read_dir(clone.join(".git/objects/pack")).unwrap();
+    for file in pack.map(|f| f.unwrap().path()) {
+        let _ = fs::remove_file(file);
+    }
+    let _ = fs::remove_file(clone.join(".git/objects").join(&tree[..2]).join(tree[2..].trim()));
+    let commit = run(&r.root(), &["rev-parse", "HEAD"]);
+    let object = PathBuf::from(&commit[..2]).join(commit[2..].trim());
+    let to = clone.join(".git/objects").join(&object);
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::copy(r.root().join(".git/objects").join(&object), to).unwrap();
+    let _ = git::status(&clone);
+    assert!(!mark.exists(), "{}", fs::read_to_string(&mark).unwrap());
+}
+
+#[cfg(unix)]
+#[test]
+fn showing_old_changes_never_asks_questions() {
+    let r = Repository::with_remote();
+    let (clone, mark) = partial_clone(&r);
+    let id = run(&clone, &["rev-parse", "HEAD~1"]);
+    assert!(show(&clone, id.trim(), &GO_ON).is_err());
+    // Here the user wants it, so git may ask the server, but not the user.
+    assert!(fs::read_to_string(&mark).unwrap().contains("-o BatchMode=yes"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_slow_command_can_be_stopped() {
+    let r = Repository::with_remote();
+    let (clone, _) = partial_clone(&r);
+    run(&clone, &["config", "core.sshCommand", "sleep 30;"]);
+    let id = run(&clone, &["rev-parse", "HEAD~1"]);
+    let (start, stop) = (std::time::Instant::now(), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let shown = s.spawn(|| show(&clone, id.trim(), &stop));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!shown.is_finished());
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(shown.join().unwrap().is_err());
+    });
+    assert!(start.elapsed().as_secs() < 10);
+}
+
+#[test]
+fn stages_with_one_command() {
+    // Thousands of commands would take minutes on Windows. Each leaves a line in the trace.
+    let r = Repository::new();
+    for i in 0..200 {
+        r.write(&format!("{i}"), "");
+    }
+    let hidden = r.status().changes;
+    fs::remove_file(r.root().join("7")).unwrap();
+    // One wrong name, and nothing is staged, not even the files before it.
+    assert!(git::stage(&r.root(), &hidden, &GO_ON).is_err());
+    assert!(r.status().staged.is_empty());
+}
+
+#[test]
+fn respects_that_new_files_are_hidden() {
+    let r = Repository::with_commit();
+    r.write("new.txt", "");
+    r.write("a.txt", "changed");
+    r.git(&["config", "status.showUntrackedFiles", "no"]);
+    assert_eq!(r.files(Section::Changes), ["M a.txt"]);
+    // What isn't shown isn't committed, either.
+    assert!(r.run(git::commit_commands(&r.root(), "all", true).unwrap()));
+    assert_eq!(r.git(&["ls-files"]), "a.txt\n");
+    for value in ["normal", "all"] {
+        r.git(&["config", "status.showUntrackedFiles", value]);
+        assert_eq!(r.files(Section::Changes), ["U new.txt"]);
+    }
 }

@@ -1,11 +1,9 @@
 //! Open pull requests on GitHub, through the installed `gh`, which has the user's sign-in.
 
-use super::{find, output, query, wait};
-use std::io::{self, Read};
+use super::{PATIENCE, find, output, query, run};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::thread;
 
 /// How the automatic checks of a pull request are doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +64,7 @@ fn ask_gh(gh: Option<PathBuf>, root: &Path) -> Pulls {
         // These would make it answer about another repository, or for a terminal.
         .env_remove("GH_REPO")
         .env_remove("GH_FORCE_TTY");
-    let answer = match run(command) {
+    let answer = match run(command, None, &AtomicBool::new(false), PATIENCE) {
         Ok(Some(answer)) => answer,
         Ok(None) => return Pulls::Failed("gh gave no answer".into()),
         Err(e) => return Pulls::Failed(format!("Can't start gh: {e}")),
@@ -81,27 +79,6 @@ fn ask_gh(gh: Option<PathBuf>, root: &Path) -> Pulls {
     }
     let reason = errors.lines().map(str::trim).find(|l| !l.is_empty());
     Pulls::Failed(reason.unwrap_or("gh failed").into())
-}
-
-/// None: it took too long.
-fn run(mut command: Command) -> io::Result<Option<Output>> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    // Read while it runs, or it would wait for room in the pipes.
-    let (out, errors) = (reader(child.stdout.take()), reader(child.stderr.take()));
-    let Some(status) = wait(&mut child, &AtomicBool::new(false))? else { return Ok(None) };
-    let text = |reader: thread::JoinHandle<Vec<u8>>| reader.join().unwrap_or_default();
-    Ok(Some(Output { status, stdout: text(out), stderr: text(errors) }))
-}
-
-fn reader(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut text = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut text);
-        }
-        text
-    })
 }
 
 fn has_github_remote(root: &Path) -> bool {

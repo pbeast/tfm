@@ -21,7 +21,9 @@ fn init(folder: &Path) {
 
 /// The left folder is a repository with one commit of its files.
 fn repository() -> Test {
-    let t = Test::new();
+    let mut t = Test::new();
+    // Also on a busy computer, short commands are done at once.
+    t.app.git.tools.patience = Duration::from_secs(20);
     let left = t.path("left");
     init(&left);
     git(&left, &["add", "--all"]);
@@ -348,9 +350,10 @@ fn file_keys_dont_touch_the_file_panel() {
     let mut keys: Vec<KeyEvent> = [5, 6, 7, 8].map(|n| KeyCode::F(n).into()).into();
     keys.extend([6, 8].map(|n| KeyEvent::new(KeyCode::F(n), KeyModifiers::SHIFT)));
     keys.extend(
-        "cxkdrwasif".chars().map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)),
+        "cxkdwasif".chars().map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)),
     );
     keys.push(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::ALT));
+    keys.extend([3, 4, 5, 6, 7].map(|n| KeyEvent::new(KeyCode::F(n), KeyModifiers::CONTROL)));
     for row in [Row::Message, file(Changes, "two.rs")] {
         for &key in &keys {
             t.put(row.clone());
@@ -455,6 +458,80 @@ fn resolving_asks_if_markers_are_left() {
         (t.section_names(Conflicts).len(), t.section_names(Staged)),
         (0, vec!["one.txt".to_string()])
     );
+}
+
+#[test]
+fn stage_anyway_is_about_the_file_in_the_question() {
+    let mut t = conflict();
+    fs::write(t.path("left/two.rs"), "<<<<<<< ours\n").unwrap();
+    wait_for_git(&mut t);
+    t.put(file(Conflicts, "one.txt"));
+    t.press(KeyCode::Char(' '));
+    // Meanwhile, it is resolved elsewhere, and the cursor goes to the other file.
+    fs::write(t.path("left/one.txt"), "resolved\n").unwrap();
+    git(&t.path("left"), &["add", "one.txt"]);
+    wait_for_git(&mut t);
+    assert_eq!(t.cursor(), file(Staged, "one.txt"));
+    t.put(file(Changes, "two.rs"));
+    t.press(KeyCode::Char('s'));
+    wait_for_git(&mut t);
+    assert_eq!(t.section_names(Changes), ["two.rs"]);
+}
+
+/// Adding `new.slow` to the next commit takes long.
+#[cfg(unix)]
+fn slow_staging() -> Test {
+    let mut t = repository();
+    let left = t.path("left");
+    git(&left, &["config", "filter.slow.clean", "sleep 5; cat"]);
+    fs::write(left.join(".git/info/attributes"), "*.slow filter=slow\n").unwrap();
+    fs::write(left.join("new.slow"), "x").unwrap();
+    t.app.git.tools.patience = Duration::ZERO;
+    t.ctrl('g');
+    wait_for_git(&mut t);
+    t.put(file(Changes, "new.slow"));
+    let start = Instant::now();
+    t.press(KeyCode::Char(' '));
+    assert!(start.elapsed() < Duration::from_secs(2), "it holds up the user");
+    assert_eq!(t.notice(), "Git is working. Esc stops it");
+    t
+}
+
+#[cfg(unix)]
+#[test]
+fn slow_staging_can_be_stopped() {
+    let mut t = slow_staging();
+    // Nothing else may get in its way.
+    assert!(t.press_git(GitButton::Commit).is_none() && t.app.dialog.is_none());
+    assert_eq!(t.notice(), "Git is still working. Esc stops it");
+    t.press(KeyCode::Esc);
+    wait_until(&mut t, |app| app.notice.as_deref() == Some("Stopped"));
+    wait_for_git(&mut t);
+    assert_eq!((t.section_names(Staged).len(), t.app.dialog.is_none()), (0, true));
+    assert!(!t.path("left/.git/index.lock").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn slow_staging_ends_by_itself() {
+    let mut t = slow_staging();
+    wait_until(&mut t, |app| app.git.status().is_some_and(|s| s.staged.len() == 1));
+}
+
+#[test]
+fn a_late_answer_doesnt_cover_what_the_user_does() {
+    let mut t = panel();
+    t.app.git.tools.patience = Duration::ZERO;
+    for busy in [false, true] {
+        t.put(file(Changes, "two.rs"));
+        t.press(KeyCode::Enter);
+        if busy {
+            t.press(KeyCode::F(1));
+        }
+        wait_until(&mut t, |app| !app.git.is_busy());
+        assert_eq!(t.app.viewer.is_some(), !busy);
+        t.app.viewer = None;
+    }
 }
 
 #[test]
@@ -687,6 +764,30 @@ fn the_open_panel_fetches() {
     }
 }
 
+/// Settings of a repository can name programs that a fetch runs.
+#[cfg(unix)]
+#[test]
+fn only_looking_at_a_folder_doesnt_fetch() {
+    let mut t = repository();
+    let (right, mark) = (t.path("right"), t.path("mark"));
+    init(&right);
+    git(&right, &["remote", "add", "origin", "ssh://example.invalid/x"]);
+    let program = format!("touch '{}'; false", mark.display());
+    git(&right, &["config", "core.sshCommand", &program]);
+    t.ctrl('g');
+    wait_for_git(&mut t);
+    t.press(KeyCode::Tab);
+    t.app.open_dir(&right);
+    for _ in 0..3 {
+        wait_for_git(&mut t);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!mark.exists());
+    // Going to the panel says that the user wants to work with it.
+    t.press(KeyCode::Tab);
+    wait_until(&mut t, |_| mark.exists());
+}
+
 // --- The tree ---
 
 fn folder(section: tfm_core::git::Section, name: &str) -> Row {
@@ -917,6 +1018,66 @@ fn reads_pull_requests_only_when_needed() {
     t.app.tick();
     assert!(t.app.git.pulls().is_none());
     wait_until(&mut t, |_| READ.load(Ordering::Relaxed) == 3);
+}
+
+/// A panel that counts how often its pull requests are read.
+macro_rules! counted {
+    ($t:ident, $count:ident) => {
+        static READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let $count = || READ.load(std::sync::atomic::Ordering::Relaxed);
+        let mut $t = with_pulls(|_| {
+            READ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Pulls::Open(Vec::new())
+        });
+    };
+}
+
+#[test]
+fn reads_pull_requests_every_minute() {
+    counted!(t, count);
+    t.app.git.age_pulls(Duration::from_secs(50));
+    wait_for_git(&mut t);
+    assert_eq!(count(), 1);
+    t.app.git.age_pulls(Duration::from_secs(11));
+    wait_until(&mut t, |_| count() == 2);
+}
+
+#[test]
+fn reads_pull_requests_when_the_branch_changes() {
+    counted!(t, count);
+    git(&t.path("left"), &["commit", "--quiet", "--allow-empty", "--message", "elsewhere"]);
+    wait_for_git(&mut t);
+    wait_until(&mut t, |_| count() == 2);
+    // Changed files make no difference.
+    fs::write(t.path("left/new.txt"), "").unwrap();
+    wait_for_git(&mut t);
+    assert_eq!(count(), 2);
+}
+
+#[test]
+fn ctrl_r_reads_everything_again() {
+    counted!(t, count);
+    git(&t.path("left"), &["tag", "v3"]);
+    wait_for_git(&mut t);
+    assert!(!t.screen(100, 24).contains("[v3]"));
+    // Also while a message is typed, which stays.
+    t.text("Fix");
+    t.ctrl('r');
+    assert_eq!(t.notice(), "Refreshing");
+    assert_eq!(t.app.git.message().text(), "Fix");
+    wait_until(&mut t, |_| count() == 2);
+    wait_for_git(&mut t);
+    assert!(t.screen(100, 24).contains("[v3]"));
+    // The palette has it, too.
+    t.ctrl('p');
+    t.text("git: refresh");
+    t.press(KeyCode::Enter);
+    wait_until(&mut t, |_| count() == 3);
+    // In the file panel, the key still renames.
+    t.press(KeyCode::Tab);
+    t.on("one.txt");
+    t.ctrl('r');
+    assert!(t.app.dialog.is_some());
 }
 
 // --- History ---

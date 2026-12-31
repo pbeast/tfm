@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tfm_core::config;
@@ -28,8 +28,10 @@ use tfm_core::sftp::address;
 const NO_BRANCH: &str = "You are not on a branch";
 pub const NO_GIT: &str = "Git isn't installed";
 const INTERVAL: Duration = Duration::from_secs(2);
-/// How often to ask the remote, and GitHub for pull requests, while the panel is open.
+/// How often to ask the remote while the panel is open.
 const FETCH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// How often to ask GitHub for pull requests while the panel is open.
+const PULLS_INTERVAL: Duration = Duration::from_secs(60);
 /// How old the last answer must be to ask again when the panel is opened.
 const FETCH_AGAIN: Duration = Duration::from_secs(60);
 
@@ -50,6 +52,8 @@ struct Fetch {
 /// What reaches out of tfm, so that tests can replace it.
 #[derive(Clone, Copy)]
 pub struct Tools {
+    /// How long to wait for git before letting the user go on.
+    pub patience: Duration,
     pub pulls: fn(&Path) -> Pulls,
     /// Opens a page in the browser.
     pub open: fn(&mut App, &str),
@@ -57,11 +61,38 @@ pub struct Tools {
 
 impl Default for Tools {
     fn default() -> Tools {
-        Tools { pulls: pulls::pulls, open: |app, url| app.open_in_application(Path::new(url)) }
+        Tools {
+            patience: Duration::from_millis(100),
+            pulls: pulls::pulls,
+            open: |app, url| app.open_in_application(Path::new(url)),
+        }
     }
 }
 
-/// What the history depends on: the branch, its commit and how it compares with its upstream.
+/// Something that the user asked git for. Usually it takes no time.
+struct Work {
+    job: Job,
+    result: Receiver<Result<Vec<u8>, Problem>>,
+    cancel: Arc<AtomicBool>,
+}
+
+enum Job {
+    /// Show the answer in the viewer, under this name.
+    Patch(PathBuf),
+    /// Stage or unstage files, with the row of the cursor.
+    Stage(Section, Vec<Changed>, Row),
+}
+
+impl Drop for Work {
+    /// Nobody waits for a patch any more, but staging may go on.
+    fn drop(&mut self) {
+        if matches!(self.job, Job::Patch(_)) {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// What the history and pull requests depend on: the branch, its commit and how it compares with its upstream.
 type Point = (Head, Option<String>, Upstream);
 
 fn point(status: &Status) -> Point {
@@ -90,11 +121,20 @@ pub struct Git {
     /// When the last reading of the pull requests began. None: read them as soon as the panel is
     /// open.
     pulls_read: Option<Instant>,
+    /// What the branch was then. When it changes, someone may have pushed.
+    pulls_of: Option<Point>,
     history: Option<Result<Vec<Commit>, Problem>>,
     history_query: Option<Receiver<Result<Vec<Commit>, Problem>>>,
     /// What the history was last read for. None: read it as soon as the panel is open.
     history_of: Option<Point>,
     pub tools: Tools,
+    work: Option<Work>,
+    /// The user went to the panel, or used it for more than looking.
+    pub engaged: bool,
+    /// The repositories in which that happened. Only there tfm fetches by itself, because the
+    /// settings of a repository can name programs that a fetch runs, and just entering a folder
+    /// must not run them.
+    trusted: HashSet<PathBuf>,
     /// Whether changed files are shown as a flat list instead of a tree.
     pub flat: bool,
     /// Folders of the tree whose files aren't shown.
@@ -331,6 +371,12 @@ impl Git {
         self.history.as_ref()?.as_deref().ok()
     }
 
+    /// As if the pull requests had been read longer ago.
+    #[cfg(test)]
+    pub fn age_pulls(&mut self, by: Duration) {
+        self.pulls_read = self.pulls_read.and_then(|t| t.checked_sub(by));
+    }
+
     fn update_pulls(&mut self) {
         if let Some(query) = &self.pulls_query {
             self.pulls = Some(match query.try_recv() {
@@ -340,8 +386,10 @@ impl Git {
             });
             self.pulls_query = None;
         }
-        let Some(root) = self.status.as_ref().map(|s| s.root.clone()) else { return };
-        if self.pulls_read.is_some_and(|t| t.elapsed() < FETCH_INTERVAL) {
+        let Some(status) = &self.status else { return };
+        let (root, point) = (status.root.clone(), point(status));
+        let recent = self.pulls_read.is_some_and(|t| t.elapsed() < PULLS_INTERVAL);
+        if recent && self.pulls_of.as_ref() == Some(&point) {
             return;
         }
         let (sender, result) = mpsc::channel();
@@ -351,6 +399,7 @@ impl Git {
             let _ = sender.send(read(&root));
         });
         self.pulls_read = Some(Instant::now());
+        self.pulls_of = Some(point);
         self.pulls_query = Some(result);
     }
 
@@ -408,6 +457,9 @@ impl Git {
             self.refresh();
         }
         let Some(root) = self.status.as_ref().map(|s| s.root.clone()) else { return };
+        if !self.repository.as_ref().is_some_and(|r| self.trusted.contains(r)) {
+            return;
+        }
         if self.fetched.is_some_and(|t| t.elapsed() < FETCH_INTERVAL) {
             return;
         }
@@ -436,7 +488,7 @@ impl Git {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.query.is_some() || self.history_query.is_some()
+        self.query.is_some() || self.history_query.is_some() || self.work.is_some()
     }
 
     /// Forgets everything that is known about another repository.
@@ -450,7 +502,18 @@ impl Git {
         if repository != self.repository {
             let messages = std::mem::take(&mut self.messages);
             let (folder, flat, tools) = (self.folder.take(), self.flat, self.tools);
-            *self = Git { folder, repository, messages, flat, tools, ..Git::default() };
+            let trusted = std::mem::take(&mut self.trusted);
+            let engaged = self.engaged;
+            *self = Git {
+                folder,
+                repository,
+                messages,
+                flat,
+                tools,
+                trusted,
+                engaged,
+                ..Git::default()
+            };
         }
     }
 
@@ -514,6 +577,10 @@ impl App {
         let on_disk = !address::is_remote(folder) && !self.in_archive();
         let folder = on_disk.then(|| folder.to_path_buf());
         self.git.update(folder.as_deref());
+        if std::mem::take(&mut self.git.engaged) {
+            self.git.trusted.extend(self.git.repository.clone());
+        }
+        self.poll_git_work();
         if let Some(view) = &mut self.git_view {
             self.git.update_fetch();
             self.git.update_pulls();
@@ -538,12 +605,20 @@ impl App {
         if self.git.fetched.is_some_and(|t| t.elapsed() > FETCH_AGAIN) {
             self.git.fetch_soon();
         }
-        if self.git.pulls_read.is_some_and(|t| t.elapsed() > FETCH_AGAIN) {
-            self.git.pulls_read = None;
-        }
         // The status doesn't tell about new tags and other branches.
         self.git.history_of = None;
+        self.git.engaged = true;
         self.git_view = if self.git_view.is_some() { None } else { Some(GitView::default()) };
+    }
+
+    /// Reads everything in the Git panel again, also from the servers.
+    pub fn refresh_git(&mut self) {
+        self.git.refresh();
+        self.git.engaged = true;
+        self.git.fetch_soon();
+        self.git.pulls_read = None;
+        self.git.history_of = None;
+        self.notice = Some("Refreshing".into());
     }
 
     pub fn switch_git_layout(&mut self) {
@@ -601,6 +676,14 @@ impl App {
             if let Some(view) = &mut self.git_view {
                 view.focused = false;
             }
+            return None;
+        }
+        if key.code == KeyCode::Esc && self.stop_git_work() {
+            return None;
+        }
+        // Renames in the file panels, which has no use here.
+        if ctrl && !alt && matches!(key.code, KeyCode::Char('r' | 'R')) {
+            self.refresh_git();
             return None;
         }
         let up_or_down =
@@ -673,7 +756,12 @@ impl App {
     }
 
     fn git_enter(&mut self) -> Option<Effect> {
-        match self.git_view.as_ref()?.cursor.clone() {
+        let row = self.git_view.as_ref()?.cursor.clone();
+        // Two git commands at once could get in each other's way.
+        if row.part() == Part::Top && self.refuse_while_working() {
+            return None;
+        }
+        match row {
             Row::Message => self.git_commit(),
             Row::Buttons => match self.git_view.as_ref()?.button {
                 GitButton::Commit => self.git_commit(),
@@ -701,10 +789,9 @@ impl App {
                 None
             }
             Row::Commit(id) => {
-                match history::show(&self.git.status()?.root, &id) {
-                    Ok(patch) => self.view_patch(Path::new(short(&id)), &patch),
-                    Err(problem) => self.git_problem(&problem),
-                }
+                let root = self.git.status()?.root.clone();
+                let job = Job::Patch(short(&id).into());
+                self.start_git_work(job, move |cancel| history::show(&root, &id, cancel));
                 None
             }
         }
@@ -873,6 +960,7 @@ impl App {
             | Action::Mask
             | Action::Properties
             | Action::QuickFind
+            | Action::Sort(_)
             | Action::InsertName
             | Action::InsertPath => self.refuse_file_action(),
             _ => return None,
@@ -911,11 +999,92 @@ impl App {
             let path = root.join(&file.path);
             return self.view_file(&path, path.clone(), None);
         }
-        match git::diff(&root, &file, section) {
-            Ok(diff) if diff.is_empty() => self.notice = Some("No differences".into()),
-            Ok(diff) => self.view_patch(&file.path, &diff),
-            Err(problem) => self.git_problem(&problem),
+        let job = Job::Patch(file.path.clone());
+        self.start_git_work(job, move |cancel| git::diff(&root, &file, section, cancel));
+    }
+
+    /// Runs something on a thread. If it takes long, the user can go on or stop it.
+    fn start_git_work(
+        &mut self,
+        job: Job,
+        run: impl FnOnce(&AtomicBool) -> Result<Vec<u8>, Problem> + Send + 'static,
+    ) {
+        if self.refuse_while_working() {
+            return;
         }
+        let (sender, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        thread::spawn(move || {
+            // Nobody listens any more if the user went to another repository.
+            let _ = sender.send(run(&cancelled));
+        });
+        let work = Work { job, result, cancel };
+        match work.result.recv_timeout(self.git.tools.patience) {
+            Err(RecvTimeoutError::Timeout) => {
+                self.git.work = Some(work);
+                self.notice = Some("Git is working. Esc stops it".into());
+            }
+            answer => self.finish_git_work(&work, answer.ok(), true),
+        }
+    }
+
+    fn poll_git_work(&mut self) {
+        let Some(work) = &self.git.work else { return };
+        let answer = match work.result.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            answer => answer.ok(),
+        };
+        if let Some(work) = self.git.work.take() {
+            self.finish_git_work(&work, answer, false);
+        }
+    }
+
+    /// `at_once`: the user has done nothing else since.
+    fn finish_git_work(
+        &mut self,
+        work: &Work,
+        answer: Option<Result<Vec<u8>, Problem>>,
+        at_once: bool,
+    ) {
+        let answer = answer.unwrap_or(Err(Problem::Failed("Git gave no answer".into())));
+        self.notice = None;
+        match (answer, &work.job) {
+            (Err(_), _) if work.cancel.load(Ordering::Relaxed) => {
+                self.notice = Some("Stopped".into());
+            }
+            (Err(problem), _) => self.git_problem(&problem),
+            (Ok(_), Job::Stage(section, files, row)) => self.after_staging(*section, files, row),
+            // It must not cover what the user does by now.
+            (Ok(_), Job::Patch(_))
+                if !at_once
+                    && (self.dialog.is_some() || self.viewer.is_some() || !self.git_focused()) => {}
+            (Ok(patch), Job::Patch(_)) if patch.is_empty() => {
+                self.notice = Some("No differences".into());
+            }
+            (Ok(patch), Job::Patch(name)) => self.view_patch(name, &patch),
+        }
+        self.git.refresh();
+    }
+
+    fn refuse_while_working(&mut self) -> bool {
+        let working = self.git.work.is_some();
+        if working {
+            self.notice = Some("Git is still working. Esc stops it".into());
+        }
+        working
+    }
+
+    /// Returns whether there was something to stop.
+    fn stop_git_work(&mut self) -> bool {
+        let Some(work) = &self.git.work else { return false };
+        if cfg!(windows) && matches!(work.job, Job::Stage(..)) {
+            // Git couldn't remove its lock there.
+            self.notice = Some("Staging can't be stopped on Windows".into());
+        } else {
+            work.cancel.store(true, Ordering::Relaxed);
+        }
+        true
     }
 
     /// Shows a patch in the viewer, under a name that says what it is about.
@@ -938,6 +1107,9 @@ impl App {
     /// Stages the file or folder under the cursor, or unstages it.
     fn toggle_staged(&mut self) {
         let Some((section, root, files)) = self.chosen_files() else { return };
+        if self.refuse_while_working() {
+            return;
+        }
         let unresolved = |f: &&Changed| git::has_conflict_markers(&root.join(&f.path));
         if section == Section::Conflicts
             && let Some(file) = files.iter().find(unresolved)
@@ -950,7 +1122,7 @@ impl App {
                 ],
                 buttons: vec![
                     button("Cancel", 'c', Reply::Close),
-                    button("Stage anyway", 's', Reply::GitStage),
+                    button("Stage anyway", 's', Reply::GitStage(root, section, files)),
                 ],
                 focus: 0,
                 vertical: false,
@@ -958,21 +1130,26 @@ impl App {
             }));
             return;
         }
-        self.stage_or_unstage();
+        self.stage_or_unstage(root, section, files);
     }
 
-    pub fn stage_or_unstage(&mut self) {
-        let Some((section, root, files)) = self.chosen_files() else { return };
-        let result = match section {
-            Section::Staged => git::unstage(&root, &files),
-            Section::Conflicts | Section::Changes => git::stage(&root, &files),
-        };
-        if let Err(problem) = result {
-            return self.git_problem(&problem);
-        }
-        // On to the next file of the section, or the one before if this was the last.
+    pub fn stage_or_unstage(&mut self, root: PathBuf, section: Section, files: Vec<Changed>) {
+        let Some(view) = &self.git_view else { return };
+        let job = Job::Stage(section, files.clone(), view.cursor.clone());
+        self.start_git_work(job, move |cancel| {
+            match section {
+                Section::Staged => git::unstage(&root, &files, cancel),
+                Section::Conflicts | Section::Changes => git::stage(&root, &files, cancel),
+            }
+            .map(|()| Vec::new())
+        });
+    }
+
+    /// Goes on to the next file of the section, or the one before if this was the last.
+    fn after_staging(&mut self, section: Section, files: &[Changed], row: &Row) {
         let rows = self.git.rows();
-        if let Some(view) = &mut self.git_view {
+        // Not if the user moved on while it took long.
+        if let Some(view) = self.git_view.as_mut().filter(|v| v.cursor == *row) {
             view.settle(&rows);
             // Not to a folder, where the same key would stage much more.
             let other = |i: &usize| match &rows[*i] {
@@ -984,7 +1161,6 @@ impl App {
                 view.go_to(&rows, i);
             }
         }
-        self.git.refresh();
     }
 
     /// A click in the Git panel.

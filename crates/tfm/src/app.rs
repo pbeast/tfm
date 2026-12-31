@@ -779,6 +779,7 @@ impl App {
         if let Some(view) = &mut self.git_view {
             view.focused = view.area.contains(at);
             if view.focused {
+                self.git.engaged = true;
                 return self.git_click(button, at);
             }
         }
@@ -846,6 +847,7 @@ impl App {
             && key.modifiers.is_empty()
         {
             view.focused = true;
+            self.git.engaged = true;
             return None;
         }
         if let Some(view) = &mut self.preview
@@ -1238,6 +1240,7 @@ impl App {
             Action::Select => self.select_down(),
             Action::Git => self.toggle_git_panel(),
             Action::GitLayout => self.switch_git_layout(),
+            Action::GitRefresh => self.refresh_git(),
             Action::Preview => {
                 self.git_view = None;
                 self.preview = if self.preview.is_some() { None } else { Some(Default::default()) }
@@ -1774,7 +1777,7 @@ impl App {
             }
             Reply::TrustServer => self.answer_server(Secret("yes".into()), None),
             Reply::Update(version) => return self.install_update(version),
-            Reply::GitStage => self.stage_or_unstage(),
+            Reply::GitStage(root, section, files) => self.stage_or_unstage(root, section, files),
             Reply::GitCommitAll => return self.commit(true),
             Reply::GitPublish(remote) => return self.publish(&remote),
             Reply::Quit => return Some(Effect::Quit),

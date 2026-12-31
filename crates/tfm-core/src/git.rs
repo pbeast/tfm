@@ -7,9 +7,9 @@ pub mod pulls;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -151,6 +151,9 @@ pub(crate) fn query(folder: &Path) -> Result<Command, Problem> {
         .current_dir(folder)
         // Messages in English, to recognize them.
         .env("LC_ALL", "C")
+        // In a clone without all objects, git would ask the server for them, with the programs that
+        // the repository names for that.
+        .env("GIT_NO_LAZY_FETCH", "1")
         .stdin(Stdio::null());
     Ok(command)
 }
@@ -184,49 +187,75 @@ pub fn status(folder: &Path) -> Result<Option<Status>, Problem> {
         Err(e) => return Err(e),
     };
     let root = path(root.strip_suffix(b"\n").unwrap_or(&root));
+    let untracked = if hides_new_files(&root) { "no" } else { "all" };
     let mut command = query(&root)?;
-    command.args(["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
+    command.args(["status", "--porcelain=v2", "--branch", "-z"]);
+    command.arg(format!("--untracked-files={untracked}"));
     let out = output(command)?;
     Ok(Some(parse(root, &out)))
 }
 
-/// Runs a command about files, in parts, because a command line can't be too long. Renaming a file
-/// concerns both of its names.
-fn about(root: &Path, args: &[&str], files: &[Changed]) -> Result<Vec<u8>, Problem> {
-    let mut out = Vec::new();
-    for files in files.chunks(50) {
-        let mut command = query(root)?;
-        command.args(args).arg("--");
-        for file in files {
-            command.args(&file.old_path).arg(&file.path);
-        }
-        out.extend(output(command)?);
+/// Whether the user doesn't want to see files that git doesn't know, for example in a home folder.
+fn hides_new_files(root: &Path) -> bool {
+    let Ok(mut command) = query(root) else { return false };
+    command.args(["config", "--get", "status.showUntrackedFiles"]);
+    let value = output(command).unwrap_or_default();
+    let value = String::from_utf8_lossy(&value).trim().to_ascii_lowercase();
+    ["no", "false", "off", "0"].contains(&value.as_str())
+}
+
+/// Runs a command that takes the names of files from its input, because there can be more than fit
+/// in a command line. Renaming a file concerns both of its names.
+fn about(
+    root: &Path,
+    args: &[&str],
+    files: &[Changed],
+    cancel: &AtomicBool,
+) -> Result<(), Problem> {
+    // Without names, git would take everything.
+    if files.is_empty() {
+        return Ok(());
     }
-    Ok(out)
+    let mut names = Vec::new();
+    for name in files.iter().flat_map(|f| f.old_path.iter().chain([&f.path])) {
+        names.extend_from_slice(&bytes(name));
+        names.push(0);
+    }
+    let mut command = query(root)?;
+    command.args(args).args(["--pathspec-from-file=-", "--pathspec-file-nul"]);
+    // However long it takes: the user can stop it.
+    output_unless(command, Some(names), cancel, Duration::MAX).map(drop)
 }
 
 /// Puts changes into the next commit. For a conflict, this says that it is resolved.
-pub fn stage(root: &Path, files: &[Changed]) -> Result<(), Problem> {
-    about(root, &["add", "--all"], files).map(drop)
+pub fn stage(root: &Path, files: &[Changed], cancel: &AtomicBool) -> Result<(), Problem> {
+    about(root, &["add", "--all"], files, cancel)
 }
 
 /// Takes changes out of the next commit. The files stay as they are.
-pub fn unstage(root: &Path, files: &[Changed]) -> Result<(), Problem> {
+pub fn unstage(root: &Path, files: &[Changed], cancel: &AtomicBool) -> Result<(), Problem> {
     // Unlike `git restore`, this also works before the first commit.
-    about(root, &["reset", "--quiet"], files).map(drop)
+    about(root, &["reset", "--quiet"], files, cancel)
 }
 
 /// No programs that a repository may name in its settings, and no colours.
 const PLAIN: [&str; 3] = ["--no-ext-diff", "--no-textconv", "--no-color"];
 
 /// What changed in a file, as a patch.
-pub fn diff(root: &Path, file: &Changed, section: Section) -> Result<Vec<u8>, Problem> {
-    let mut args = vec!["diff"];
-    args.extend(PLAIN);
+pub fn diff(
+    root: &Path,
+    file: &Changed,
+    section: Section,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, Problem> {
+    let mut command = query(root)?;
+    allow_network(&mut command, root);
+    command.arg("diff").args(PLAIN);
     if section == Section::Staged {
-        args.push("--cached");
+        command.arg("--cached");
     }
-    about(root, &args, std::slice::from_ref(file))
+    command.arg("--").args(&file.old_path).arg(&file.path);
+    output_unless(command, None, cancel, PATIENCE)
 }
 
 /// A git command that the user watches in the terminal, so git can ask questions there and
@@ -242,7 +271,8 @@ pub fn commit_commands(root: &Path, message: &str, all: bool) -> Result<Vec<Comm
     let mut commands = Vec::new();
     if all {
         let mut add = command(root)?;
-        add.args(["add", "--all"]);
+        // Not files that the status doesn't show.
+        add.args(["add", if hides_new_files(root) { "--update" } else { "--all" }]);
         commands.push(add);
     }
     let mut commit = command(root)?;
@@ -292,8 +322,16 @@ pub fn fetch(root: &Path, cancel: &AtomicBool) -> Result<(), Problem> {
         return Ok(());
     }
     let mut command = query(root)?;
+    allow_network(&mut command, root);
+    command.args(["fetch", "--quiet", "--no-write-fetch-head"]);
+    run_quietly(command, cancel)
+}
+
+/// For a command that the user wants to use the server if it must. It can't ask for passwords,
+/// because tfm is on the screen.
+fn allow_network(command: &mut Command, root: &Path) {
     command
-        .args(["fetch", "--quiet", "--no-write-fetch-head"])
+        .env_remove("GIT_NO_LAZY_FETCH")
         .env("GIT_TERMINAL_PROMPT", "0")
         // Empty, so that git doesn't look for another program that asks.
         .env("GIT_ASKPASS", "")
@@ -301,7 +339,6 @@ pub fn fetch(root: &Path, cancel: &AtomicBool) -> Result<(), Problem> {
     if let Some(ssh) = silent_ssh(root) {
         command.env("GIT_SSH_COMMAND", ssh);
     }
-    run_quietly(command, cancel)
 }
 
 /// The user's ssh command for git, told not to ask. None: leave it alone.
@@ -329,27 +366,85 @@ fn run_quietly(mut command: Command, cancel: &AtomicBool) -> Result<(), Problem>
     let failed = |e: io::Error| Problem::Failed(format!("Can't start git: {e}"));
     command.stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = command.spawn().map_err(failed)?;
-    match wait(&mut child, cancel).map_err(failed)? {
+    match wait(&mut child, cancel, PATIENCE).map_err(failed)? {
         Some(status) if status.success() => Ok(()),
         Some(status) => Err(Problem::Failed(format!("Git ended with {status}"))),
         None => Err(Problem::Failed("Git was stopped".into())),
     }
 }
 
-/// Waits for a minute at most, or until `cancel` is set. None: it was stopped.
-fn wait(child: &mut Child, cancel: &AtomicBool) -> io::Result<Option<ExitStatus>> {
-    const PATIENCE: Duration = Duration::from_secs(60);
+/// What a command writes, unless it takes too long or `cancel` is set.
+fn output_unless(
+    command: Command,
+    input: Option<Vec<u8>>,
+    cancel: &AtomicBool,
+    patience: Duration,
+) -> Result<Vec<u8>, Problem> {
+    match run(command, input, cancel, patience) {
+        Ok(Some(out)) if out.status.success() => Ok(out.stdout),
+        Ok(Some(out)) => {
+            Err(Problem::Failed(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+        }
+        Ok(None) => Err(Problem::Failed("Git was stopped".into())),
+        Err(e) => Err(Problem::Failed(format!("Can't start git: {e}"))),
+    }
+}
+
+/// Runs a command to its end. None: it was stopped.
+fn run(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    cancel: &AtomicBool,
+    patience: Duration,
+) -> io::Result<Option<Output>> {
+    command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
+        // If the command ends early, it says why itself.
+        thread::spawn(move || pipe.write_all(&input));
+    }
+    // Read while it runs, or it would wait for room in the pipes.
+    let (out, errors) = (reader(child.stdout.take()), reader(child.stderr.take()));
+    let Some(status) = wait(&mut child, cancel, patience)? else { return Ok(None) };
+    let text = |reader: thread::JoinHandle<Vec<u8>>| reader.join().unwrap_or_default();
+    Ok(Some(Output { status, stdout: text(out), stderr: text(errors) }))
+}
+
+fn reader(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut text = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut text);
+        }
+        text
+    })
+}
+
+/// How long to wait for a command that may use the network.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Waits until the end, or until `cancel` is set. None: it was stopped.
+fn wait(
+    child: &mut Child,
+    cancel: &AtomicBool,
+    patience: Duration,
+) -> io::Result<Option<ExitStatus>> {
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(Some(status));
         }
-        if cancel.load(Ordering::Relaxed) || start.elapsed() > PATIENCE {
+        if cancel.load(Ordering::Relaxed) || start.elapsed() > patience {
             stop(child);
             let _ = child.wait();
             return Ok(None);
         }
-        thread::sleep(Duration::from_millis(20));
+        // Staging and showing usually take only a few milliseconds.
+        thread::sleep(Duration::from_millis(if start.elapsed().as_millis() < 100 {
+            2
+        } else {
+            20
+        }));
     }
 }
 
@@ -381,6 +476,14 @@ fn path(bytes: &[u8]) -> PathBuf {
     #[cfg(not(unix))]
     let text: OsString = String::from_utf8_lossy(bytes).into_owned().into();
     text.into()
+}
+
+/// A path as git reads it.
+fn bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    path.to_string_lossy().into_owned().into_bytes()
 }
 
 /// Reads the output of `git status --porcelain=v2 --branch -z`.

@@ -93,7 +93,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
   to deselecting and inverting, and Ctrl+F includes folders.
 - **Git panel** (Shift+F2): Tab goes to the file panel and back. ← and → go between the buttons, and from one list to the
   next. Space stages or unstages a file or folder. Enter shows the changes of a file or commit, folds a folder, or opens a
-  pull request in the browser. F9 switches between a tree and a list of the files.
+  pull request in the browser. F9 switches between a tree and a list of the files, and Ctrl+R refreshes everything. If Git
+  takes long, Esc stops it.
 - **Quick find:** Ctrl+S, or Alt and a letter. Then Ctrl+S goes to the next match and Ctrl+P to the previous one.
 - **Places** (F2): `+` adds the panel's folder to the favorites, F6 renames a favorite, F8 removes it, and Shift+↑/↓ moves
   it. The first nine have the keys 1 to 9. `0` opens the SFTP servers: there, Enter connects, `+` adds a server, `-`
@@ -139,8 +140,9 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **To commit**, stage files with Space, type a message and press Enter. If nothing is staged, TFM offers to commit
   everything. Without a message, your editor opens for one.
 - **Open pull requests** on GitHub need [`gh`](https://cli.github.com), signed in with `gh auth login`.
-- **While the panel is open**, TFM asks the server for new commits and pull requests every 5 minutes. This never changes
-  your files.
+- **While the panel is open**, TFM asks GitHub for pull requests every minute, and the server for new commits every 5
+  minutes. It asks for commits only in repositories where you have used the panel, because the settings of an unknown
+  repository could start programs. This never changes your files.
 - **For anything else**, such as switching branches or discarding changes, use the command line.
 - **On servers and in ZIP files**, Git isn't available.
 
