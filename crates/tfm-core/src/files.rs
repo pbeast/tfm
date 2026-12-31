@@ -7,7 +7,7 @@
 use crate::apple_double::Attributes;
 use crate::archive::{Archive, Unlock};
 use crate::panel::{Entry, Kind};
-use crate::platform::{CopyProgress, Platform};
+use crate::platform::{self, CopyProgress, Platform};
 use crate::sftp::remote::RemoteFs;
 use crate::sftp::{Remotes, address, disconnected_server};
 use crate::store::{self, DiskStore, Store};
@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
@@ -259,6 +259,24 @@ impl From<Arc<dyn Platform>> for Files {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub const NAME_EXISTS: &str = "This name already exists.";
+
+/// The way from a folder to a path. Both must be full paths. `None` if they are on different drives.
+fn relative(folder: &Path, path: &Path) -> Option<PathBuf> {
+    let (mut from, mut to) = (folder.components().peekable(), path.components().peekable());
+    while from.peek().is_some() && from.peek() == to.peek() {
+        from.next();
+        to.next();
+    }
+    // What is left begins with a drive if these differ.
+    if !from.clone().chain(to.clone()).all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let way: PathBuf = from.map(|_| Component::ParentDir).chain(to).collect();
+    // The folder itself.
+    Some(if way.as_os_str().is_empty() { ".".into() } else { way })
 }
 
 pub fn is_zip_name(path: &Path) -> bool {
@@ -536,6 +554,60 @@ impl Files {
         self.store(path)?.remove_dir(path)
     }
 
+    /// Why there can't be a link at `link` that leads to `target`, going only by the two places.
+    pub fn link_problem(&self, target: &Path, link: &Path) -> Option<&'static str> {
+        if self.is_inside(target) || self.is_inside(link) {
+            return Some("Links can't be created in ZIP files or lead into them.");
+        }
+        let same = self.same_place(target, link);
+        (!same).then_some("A link can only lead to something on the same computer.")
+    }
+
+    /// Creates a symbolic link to `target`, with its full path or with the one from the link's
+    /// folder, which must exist. Never replaces anything.
+    pub fn create_link(&self, target: &Path, link: &Path, relative: bool) -> io::Result<()> {
+        if let Some(problem) = self.link_problem(target, link) {
+            return Err(io::Error::other(problem));
+        }
+        self.check_name(link)?;
+        let exists = || io::Error::new(io::ErrorKind::AlreadyExists, NAME_EXISTS);
+        // Servers don't say why they refuse it.
+        if self.metadata(link, false).is_ok() {
+            return Err(exists());
+        }
+        let path = match relative {
+            true => self.relative_path(target, link)?,
+            false => address::on_server(target).unwrap_or_else(|| target.to_path_buf()),
+        };
+        if address::is_remote(link) {
+            return self.store(link)?.write_link(link, &path);
+        }
+        platform::create_link(&path, link, target.is_dir()).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => exists(),
+            _ => e,
+        })
+    }
+
+    /// The way from the folder of `link` to `target`. The system follows it from the link's real
+    /// folder, so links on the way to either of them have to be resolved.
+    fn relative_path(&self, target: &Path, link: &Path) -> io::Result<PathBuf> {
+        let real = |path: &Path| {
+            let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+            match address::split(path) {
+                Some((server, _)) => {
+                    let unusable = "The path has a name that isn't possible on this system.";
+                    address::join(&server, &self.real(folder)?)
+                        .ok_or_else(|| io::Error::other(unusable))
+                }
+                None => folder.canonicalize(),
+            }
+        };
+        let name = target.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        relative(&real(link)?, &real(target)?.join(name)).ok_or_else(|| {
+            io::Error::other("A relative path can't lead to another drive. Use the full path.")
+        })
+    }
+
     /// Fails with `CrossesDevices` if the file has to be copied instead.
     pub fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
         if !self.same_place(src, dst) {
@@ -651,5 +723,27 @@ impl Files {
         let mut place = folder.to_path_buf();
         place.extend(rest.split(|&b| b == b'/').filter_map(address::name));
         self.shows_probe(&place, &crate::ops::temporary_name(path)).or_else(unknown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_way_from_a_folder() {
+        let way = |folder: &str, path: &str| {
+            relative(Path::new(folder), Path::new(path)).map(|p| p.to_str().unwrap().to_owned())
+        };
+        let expect = |text: &str| Some(text.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(way("/a/b", "/a/b/x"), expect("x"));
+        assert_eq!(way("/a/b", "/a/c/x"), expect("../c/x"));
+        assert_eq!(way("/a/b", "/a/bc"), expect("../bc"));
+        assert_eq!(way("/", "/a/x"), expect("a/x"));
+        assert_eq!(way("/a/b", "/x"), expect("../../x"));
+        assert_eq!(way("/a/b", "/a"), expect(".."));
+        assert_eq!(way("/a/b", "/a/b"), expect("."));
+        #[cfg(windows)]
+        assert_eq!(way(r"C:\a", r"D:\x"), None);
     }
 }

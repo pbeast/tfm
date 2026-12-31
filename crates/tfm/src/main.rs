@@ -11,6 +11,7 @@ mod git;
 mod git_tree;
 mod images;
 mod input;
+mod link;
 mod paint;
 mod palette;
 mod places;

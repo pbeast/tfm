@@ -10,6 +10,7 @@ use crate::dialog::{
 use crate::git::{Git, GitButton, GitView};
 use crate::images::Images;
 use crate::input::TextInput;
+use crate::link::{LinkDialog, LinkFocus};
 use crate::palette::{Palette, PaletteAction};
 use crate::places::{Places, PlacesAction};
 use crate::remote::{AfterConnecting, Remote};
@@ -26,7 +27,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tfm_core::config::{self, Config, Favorite};
-use tfm_core::files::{Files, Listing, is_zip_name};
+use tfm_core::files::{Files, Listing, NAME_EXISTS, is_zip_name};
 use tfm_core::mask::{Mask, MaskMode};
 use tfm_core::ops::{
     self, Answer, Choices, Destination, Job, OpKind, Question, Request, Secret, Summary,
@@ -508,6 +509,7 @@ impl App {
             OpKind::Trash => commands::MOVE_TO_TRASH,
             OpKind::Delete => "Delete",
             OpKind::MakeDir => "Make folder",
+            OpKind::Link { .. } => "Create link",
         };
         self.notice = Some(match s {
             Summary { cancelled: true, .. } => format!("{what}: cancelled"),
@@ -718,6 +720,7 @@ impl App {
         match &mut self.dialog {
             Some(Dialog::Input(d)) if d.focus == InputFocus::Field => d.input.insert(text),
             Some(Dialog::Palette(p)) => p.insert(text),
+            Some(Dialog::Link(d)) if d.focus == LinkFocus::Place => d.place.insert(text),
             Some(Dialog::Secret(d)) if d.focus == InputFocus::Field => d.input.insert(text),
             Some(Dialog::ServerForm(d)) => {
                 if let Some(input) = d.input() {
@@ -1288,6 +1291,7 @@ impl App {
                     self.ask("Rename", "New name:".into(), &name, Purpose::Rename(path));
                 }
             }
+            Action::Link => self.ask_link(),
             Action::MakeDir => self.ask("Make folder", "Name:".into(), "", Purpose::MakeDir),
             Action::Trash => self.confirm_delete(OpKind::Trash),
             Action::Delete => self.confirm_delete(OpKind::Delete),
@@ -1440,15 +1444,69 @@ impl App {
             return;
         }
         let verb = if kind == OpKind::Copy { "Copy" } else { "Move" };
-        let folder = self.panels[1 - self.active].panel.path();
-        let separator = if address::is_remote(folder) { '/' } else { MAIN_SEPARATOR };
-        let mut target = address::text(folder);
-        if !target.ends_with(separator) {
-            target.push(separator);
-        }
+        let target = self.other_folder();
         let label = format!("{verb} {} to:", describe(&sources));
         let dialog = TransferDialog::new(kind, sources, label, &target);
         self.dialog = Some(Dialog::Transfer(dialog));
+    }
+
+    /// The other panel's folder as text to edit, with a separator at the end.
+    fn other_folder(&self) -> String {
+        let folder = self.panels[1 - self.active].panel.path();
+        let separator = if address::is_remote(folder) { '/' } else { MAIN_SEPARATOR };
+        let mut text = address::text(folder);
+        if !text.ends_with(separator) {
+            text.push(separator);
+        }
+        text
+    }
+
+    fn ask_link(&mut self) {
+        let sources = self.panel().targets();
+        let Some(first) = sources.first() else { return };
+        let folder = self.panels[1 - self.active].panel.path();
+        // Known before the user has typed anything.
+        let link = folder.join(first.file_name().unwrap_or_default());
+        let problem = self.files.link_problem(first, &link).map(String::from);
+        let mut place = self.other_folder();
+        let label = match &sources[..] {
+            [one] => {
+                place.push_str(&one.file_name().unwrap_or_default().to_string_lossy());
+                format!("Link to {} as:", describe(&sources))
+            }
+            _ => format!("Links to {} in:", describe(&sources)),
+        };
+        let dialog = LinkDialog::new(sources, label, &place, problem);
+        self.dialog = Some(Dialog::Link(dialog));
+    }
+
+    /// What creating the links takes, or why the typed place can't be used.
+    fn link_request(&self, d: &LinkDialog) -> Result<Request, String> {
+        let text = d.place.text();
+        let path = self.typed_destination(text)?;
+        let named = |source: &PathBuf| {
+            !text.ends_with(std::path::is_separator) && path.file_name() == source.file_name()
+        };
+        let destination = match &d.sources[..] {
+            // What the dialog suggests is the name of the link, also if there is a folder with it.
+            [one] if named(one) => Destination::Exact(path),
+            sources => self.destination(text, path, sources),
+        };
+        if let Some(first) = d.sources.first() {
+            let link = destination.place_of(first);
+            if let Some(problem) = self.files.link_problem(first, &link) {
+                return Err(problem.into());
+            }
+            // For a server and for several links, the operation finds out.
+            if d.sources.len() == 1
+                && !address::is_remote(&link)
+                && self.files.metadata(&link, false).is_ok()
+            {
+                return Err(NAME_EXISTS.into());
+            }
+        }
+        let kind = OpKind::Link { relative: d.relative };
+        Ok(Request { kind, sources: d.sources.clone(), destination: Some(destination) })
     }
 
     fn confirm_delete(&mut self, kind: OpKind) {
@@ -1798,6 +1856,21 @@ impl App {
                     }
                 }
             },
+            Dialog::Link(d) => match d.key(key) {
+                None => {}
+                Some(Pressed::Cancel) => self.dialog = None,
+                Some(Pressed::Ok) => {
+                    let Some(Dialog::Link(mut d)) = self.dialog.take() else { return None };
+                    match self.link_request(&d) {
+                        Ok(request) => self.start_job(request, None),
+                        // It stays open, so that nothing has to be typed again.
+                        Err(problem) => {
+                            d.problem = Some(problem);
+                            self.dialog = Some(Dialog::Link(d));
+                        }
+                    }
+                }
+            },
             Dialog::Input(d) => match d.key(key) {
                 None => {}
                 Some(Pressed::Cancel) => {
@@ -1914,14 +1987,14 @@ impl App {
                 if remote || self.files.is_inside(&path) {
                     // For a server, the operation finds out.
                     if !remote && self.files.metadata(&path, false).is_ok() {
-                        return self.message("Error", "This name already exists.");
+                        return self.message("Error", NAME_EXISTS);
                     }
                     let request =
                         Request { kind: OpKind::MakeDir, sources: vec![path], destination: None };
                     return self.start_job(request, None);
                 }
                 let result = if path.symlink_metadata().is_ok() {
-                    Err(io::Error::new(io::ErrorKind::AlreadyExists, "This name already exists."))
+                    Err(io::Error::new(io::ErrorKind::AlreadyExists, NAME_EXISTS))
                 } else {
                     std::fs::create_dir_all(&path)
                 };

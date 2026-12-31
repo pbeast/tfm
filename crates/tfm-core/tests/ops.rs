@@ -636,3 +636,133 @@ fn a_name_that_windows_cannot_store_is_an_error() {
     assert_eq!((read(src.join("a")), read(dst.join("bc"))), ("a".into(), "old".into()));
     assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
 }
+
+// --- Links ---
+
+const FULL: OpKind = OpKind::Link { relative: false };
+const RELATIVE: OpKind = OpKind::Link { relative: true };
+
+fn message(q: &Question) -> &str {
+    match q {
+        Question::Error { message, .. } => message,
+        _ => panic!("not an error: {q:?}"),
+    }
+}
+
+/// Whether this system lets the user create links. On Windows, not everyone may.
+fn can_link(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let probe = dir.join("probe");
+        let made = std::os::windows::fs::symlink_file("x", &probe);
+        if made.is_err() {
+            eprintln!("skipped, because creating links isn't allowed here");
+            return false;
+        }
+        fs::remove_file(probe).unwrap();
+    }
+    let _ = dir;
+    true
+}
+
+#[test]
+fn creates_links_with_full_paths() {
+    let (t, src, dst) = tree();
+    if !can_link(t.path()) {
+        return;
+    }
+    let (s, _) = run(FULL, &[src.join("a"), src.join("dir")], into(&dst), &[]);
+    assert_eq!(s, Summary::default());
+    assert_eq!(fs::read_link(dst.join("a")).unwrap(), src.join("a"));
+    assert_eq!(read(dst.join("a")), "a");
+    // On Windows, a link to a folder is of another kind.
+    assert_eq!(read(dst.join("dir/deep/c")), "c");
+}
+
+#[test]
+fn creates_links_with_relative_paths() {
+    let (t, src, dst) = tree();
+    if !can_link(t.path()) {
+        return;
+    }
+    let link = dst.join("new/x");
+    let (s, _) = run(RELATIVE, &[src.join("dir/b")], Some(Destination::Exact(link.clone())), &[]);
+    assert_eq!(s, Summary::default());
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        Path::new("../../src/dir/b").components().collect::<PathBuf>()
+    );
+    assert_eq!(read(link), "b");
+    run(RELATIVE, &[src.join("dir")], Some(Destination::Exact(src.join("d"))), &[]);
+    assert_eq!(fs::read_link(src.join("d")).unwrap(), Path::new("dir"));
+    // They stay right when everything is moved.
+    let moved = t.path().join("moved");
+    fs::create_dir(&moved).unwrap();
+    fs::rename(&src, moved.join("src")).unwrap();
+    fs::rename(&dst, moved.join("dst")).unwrap();
+    assert_eq!(read(moved.join("dst/new/x")), "b");
+    assert_eq!(read(moved.join("src/d/deep/c")), "c");
+}
+
+#[test]
+fn relative_links_work_below_a_linked_folder() {
+    let (t, src, dst) = tree();
+    if !can_link(t.path()) {
+        return;
+    }
+    fs::create_dir_all(dst.join("one/two")).unwrap();
+    run(FULL, &[dst.join("one/two")], Some(Destination::Exact(t.path().join("short"))), &[]);
+    run(RELATIVE, &[src.join("a")], into(&t.path().join("short")), &[]);
+    assert_eq!(read(dst.join("one/two/a")), "a");
+}
+
+#[test]
+fn a_link_never_replaces_anything() {
+    let (t, src, dst) = tree();
+    fs::write(dst.join("a"), "old").unwrap();
+    let skip = [Answer::Skip { all: false }];
+    let (s, asked) = run(FULL, &[src.join("a")], into(&dst), &skip);
+    assert_eq!((s.skipped, message(&asked[0])), (1, "This name already exists."));
+    assert_eq!(read(dst.join("a")), "old");
+    // Also not the item itself, or a link that leads nowhere.
+    let (s, _) = run(FULL, &[src.join("a")], into(&src), &skip);
+    assert_eq!((s.skipped, read(src.join("a"))), (1, "a".into()));
+    if !can_link(t.path()) {
+        return;
+    }
+    run(FULL, &[src.join("gone")], into(&dst), &[]);
+    let (s, _) = run(FULL, &[src.join("dir/gone")], into(&dst), &skip);
+    assert_eq!(s.skipped, 1);
+    assert_eq!(fs::read_link(dst.join("gone")).unwrap(), src.join("gone"));
+}
+
+/// Without Developer Mode or administrator rights.
+#[cfg(windows)]
+#[test]
+fn says_what_links_need_on_windows() {
+    let (t, src, dst) = tree();
+    if can_link(t.path()) {
+        return;
+    }
+    let skip = [Answer::Skip { all: false }];
+    let (s, asked) = run(FULL, &[src.join("a")], into(&dst), &skip);
+    assert_eq!(s.skipped, 1);
+    assert!(message(&asked[0]).contains("Turn on Developer Mode"), "{asked:?}");
+    assert!(fs::symlink_metadata(dst.join("a")).is_err());
+}
+
+#[test]
+fn links_and_zip_files_dont_mix() {
+    let (_t, src, dst) = tree();
+    let zip = dst.join("x.zip");
+    let new = Destination::Zip { path: zip.clone(), protection: None };
+    run(OpKind::Copy, &[src.join("a")], Some(new), &[]);
+    let before = fs::read(&zip).unwrap();
+    let skip = [Answer::Skip { all: false }];
+    for (source, folder) in [(src.join("a"), &zip), (zip.join("a"), &src)] {
+        let (s, asked) = run(FULL, &[source], into(folder), &skip);
+        assert_eq!(s.skipped, 1);
+        assert!(message(&asked[0]).contains("ZIP"), "{asked:?}");
+    }
+    assert_eq!(fs::read(&zip).unwrap(), before);
+}

@@ -988,6 +988,7 @@ impl App {
             Action::Copy
             | Action::Move
             | Action::Rename
+            | Action::Link
             | Action::MakeDir
             | Action::Trash
             | Action::Delete

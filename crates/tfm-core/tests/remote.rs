@@ -851,3 +851,35 @@ fn disconnecting_frees_an_operation_from_a_silent_server() {
     drop(job);
     assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
 }
+
+#[test]
+fn creates_links_on_a_server() {
+    let t = Setup::new();
+    t.write("there/dir/a", "a");
+    fs::create_dir(t.path("there/sub")).unwrap();
+    let full = OpKind::Link { relative: false };
+    let relative = OpKind::Link { relative: true };
+    let typed = |p| Some(Destination::Typed(t.web(p)));
+    t.does(full, &[t.web("there/dir/a")], typed("there/sub"));
+    // The path on the server, without tfm's name for the server.
+    assert_eq!(fs::read_link(t.path("there/sub/a")).unwrap(), t.path("there/dir/a"));
+    t.does(relative, &[t.web("there/dir/a")], typed("there/sub/b"));
+    assert_eq!(fs::read_link(t.path("there/sub/b")).unwrap(), Path::new("../dir/a"));
+    t.does(relative, &[t.web("there/dir")], typed("there/d"));
+    assert_eq!(t.read("there/d/a"), "a");
+
+    let skip = [Answer::Skip { all: false }];
+    let (_, asked) = t.run(full, &[t.web("there/dir")], into(t.web("there")), &skip);
+    assert_eq!(message(&asked[0]), "This name already exists.");
+    // Not between computers.
+    t.write("here/x", "x");
+    for (source, folder) in
+        [(t.path("here/x"), t.web("there")), (t.web("there/dir"), t.path("here"))]
+    {
+        let (s, asked) = t.run(full, &[source], into(folder), &skip);
+        assert_eq!(s.skipped, 1);
+        assert!(message(&asked[0]).contains("same computer"), "{asked:?}");
+    }
+    assert!(t.path("there/x").symlink_metadata().is_err());
+    assert!(t.path("here/dir").symlink_metadata().is_err());
+}

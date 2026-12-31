@@ -128,6 +128,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
             let dialog = t.app.dialog.as_ref().map(|d| match d {
                 Dialog::Input(d) => d.title.clone(),
                 Dialog::Transfer(d) => d.title().into(),
+                Dialog::Link(_) => "link".into(),
                 Dialog::Choice(c) => c.title.clone(),
                 Dialog::Progress(..) => "progress".into(),
                 Dialog::Opening => "opening".into(),
@@ -1654,7 +1655,7 @@ fn shift_changes_the_bottom_line() {
     for width in [80, 100, 120] {
         let screen = t.screen(width, 20);
         let keys: String = screen.lines().last().unwrap().split(' ').collect();
-        for label in ["F6Rename", "F8Delete", "F9Settings", "F10"] {
+        for label in ["F5Link", "F6Rename", "F8Delete", "F9Settings", "F10"] {
             assert!(keys.contains(label), "{width}: {keys}");
         }
         assert!(
@@ -1662,8 +1663,8 @@ fn shift_changes_the_bottom_line() {
             "{keys}"
         );
     }
-    // Copying has nothing to do with Shift, so it stays, but can't be clicked.
-    t.click_text("Copy");
+    // Making a folder has nothing to do with Shift, so it stays, but can't be clicked.
+    t.click_text("Folder");
     assert!(t.app.dialog.is_none());
     t.click_text("Settings");
     assert!(matches!(t.app.dialog, Some(Dialog::Settings(_))));
@@ -2583,4 +2584,112 @@ fn a_zip_file_needs_a_name_that_windows_can_store() {
     t.press(KeyCode::Enter);
     assert!(t.transfer().problem.as_ref().unwrap().contains("Windows can't store"));
     assert!(t.app.jobs.is_empty() && !t.path("right/ab").exists());
+}
+
+// --- Links ---
+
+impl Test {
+    fn link(&self) -> &LinkDialog {
+        match &self.app.dialog {
+            Some(Dialog::Link(d)) => d,
+            _ => panic!("no link dialog"),
+        }
+    }
+}
+
+#[test]
+fn shift_f5_asks_where_to_create_a_link() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.shift_f(5);
+    assert_eq!(Path::new(t.link().place.text()), t.path("right/one.txt"));
+    for height in [24, 7] {
+        let screen = t.screen(100, height);
+        for text in
+            ["Create link", "Link to \"one.txt\" as:", "Path: < Full >  Ctrl+T", "OK [Enter]"]
+        {
+            assert!(screen.contains(text), "no {text} in\n{screen}");
+        }
+    }
+    t.ctrl('t');
+    assert!(t.screen(100, 24).contains("< Relative >"));
+    t.click_text("< Relative >");
+    assert!(!t.link().relative);
+    t.press(KeyCode::Tab);
+    t.press(KeyCode::Right);
+    assert!(t.link().relative);
+    // Pasting goes to the field only while it has the focus.
+    t.app.paste("x");
+    assert!(t.link().place.text().ends_with("one.txt"));
+    t.press(KeyCode::Esc);
+    assert!(t.app.dialog.is_none());
+    // There is nothing to link to at "..".
+    t.press(KeyCode::Home);
+    t.shift_f(5);
+    assert!(t.app.dialog.is_none());
+}
+
+#[test]
+fn a_link_needs_a_free_name() {
+    let mut t = Test::new();
+    fs::create_dir(t.path("right/sub")).unwrap();
+    t.on("sub");
+    t.shift_f(5);
+    // Not a link inside the folder that has the name already.
+    t.press(KeyCode::Enter);
+    assert_eq!(t.link().problem.as_deref(), Some(NAME_EXISTS));
+    assert!(t.screen(100, 24).contains(NAME_EXISTS));
+    assert_eq!(fs::read_dir(t.path("right/sub")).unwrap().count(), 0);
+    t.press(KeyCode::Tab);
+    assert!(t.link().problem.is_none());
+}
+
+#[test]
+fn links_into_a_zip_file_are_refused_at_once() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.ctrl('t');
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    let zip = t.path("right/Archive.zip");
+    t.app.panels[1].panel.open(&zip).unwrap();
+    t.shift_f(5);
+    assert!(t.link().problem.as_ref().unwrap().contains("ZIP"));
+    t.press(KeyCode::Enter);
+    assert!(t.link().problem.is_some() && t.app.jobs.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn creates_links_in_the_other_panel() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.shift_f(5);
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(fs::read_link(t.path("right/one.txt")).unwrap(), t.path("left/one.txt"));
+    assert!(t.app.panels[1].panel.entries().any(|e| e.kind == Kind::LinkToFile));
+    assert_eq!(t.app.notice.as_deref(), Some("Create link: done"));
+
+    // A new name in the same folder.
+    t.shift_f(5);
+    t.text("again");
+    t.ctrl('t');
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(fs::read_link(t.path("left/again")).unwrap(), Path::new("one.txt"));
+
+    // Several.
+    t.on("sub");
+    t.press(KeyCode::Insert);
+    t.on("two.rs");
+    t.press(KeyCode::Insert);
+    t.shift_f(5);
+    assert!(t.screen(100, 24).contains("Links to 2 items in:"));
+    t.press(KeyCode::Enter);
+    t.finish_jobs();
+    assert_eq!(fs::read_link(t.path("right/sub")).unwrap(), t.path("left/sub"));
+    assert_eq!(fs::read_link(t.path("right/two.rs")).unwrap(), t.path("left/two.rs"));
+    assert_eq!(t.app.panel().selection_summary().0, 0);
 }

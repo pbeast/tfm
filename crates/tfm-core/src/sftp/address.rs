@@ -46,6 +46,12 @@ pub fn split(path: &Path) -> Option<(String, Vec<u8>)> {
     Some((server.into(), there))
 }
 
+/// The path on its server, which begins with a slash. `None` for a path on this computer.
+pub fn on_server(path: &Path) -> Option<PathBuf> {
+    let (_, rest) = parts(path)?;
+    Some(Path::new("/").join(rest.as_path()))
+}
+
 /// A name from a server, if this system can have it in a path.
 pub fn name(bytes: &[u8]) -> Option<&OsStr> {
     #[cfg(unix)]
@@ -124,6 +130,9 @@ mod tests {
         assert_eq!(both("sftp://web/var/www"), ok("web", "/var/www"));
         assert_eq!(both("sftp://web"), ok("web", "/"));
         assert_eq!(both("sftp://web/"), ok("web", "/"));
+        assert_eq!(on_server(Path::new("sftp://web/var/www")).unwrap(), Path::new("/var/www"));
+        assert_eq!(on_server(Path::new("sftp://web")).unwrap(), Path::new("/"));
+        assert_eq!(on_server(Path::new("/var/www")), None);
         // What `Path::join` makes of it on Windows, and what normalizing leaves on Unix.
         assert_eq!(split(&Path::new("sftp://web").join("a")).unwrap().1, b"/a");
         for local in ["/sftp:/web", "/etc", "web", "", "sftp:", "sftp://"] {

@@ -1039,3 +1039,26 @@ fn keeping_a_server_goes_back_to_the_list() {
     }
     assert_eq!(config::load(&config).unwrap().servers.len(), 1);
 }
+
+#[test]
+fn shift_f5_creates_links_on_one_server_only() {
+    let mut t = Test::on_server(client());
+    t.on("one.txt");
+    // The other panel is on this computer.
+    t.shift_f(5);
+    assert!(t.link().problem.as_ref().unwrap().contains("same computer"));
+    t.press(KeyCode::Enter);
+    assert!(t.link().problem.is_some() && t.app.jobs.is_empty());
+    t.press(KeyCode::Esc);
+
+    t.press(KeyCode::Tab);
+    t.go(&t.web("right"));
+    t.press(KeyCode::Tab);
+    t.shift_f(5);
+    assert_eq!(t.link().place.text(), address::show(&t.web("right/one.txt")));
+    assert!(t.link().problem.is_none());
+    t.press(KeyCode::Enter);
+    t.finish();
+    assert_eq!(fs::read_link(t.path("right/one.txt")).unwrap(), t.real("left/one.txt"));
+    assert!(t.app.panels[1].panel.entries().any(|e| e.name == "one.txt"));
+}

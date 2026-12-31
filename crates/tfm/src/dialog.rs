@@ -1,6 +1,7 @@
 //! Dialog state. Drawing is in `draw`, and what the choices do is in `app`.
 
 use crate::input::TextInput;
+use crate::link::LinkDialog;
 use crate::palette::Palette;
 use crate::places::{Places, click_key, clicked_row};
 use crate::servers::{ServerForm, Servers};
@@ -20,6 +21,7 @@ pub type JobId = u64;
 pub enum Dialog {
     Input(InputDialog),
     Transfer(TransferDialog),
+    Link(LinkDialog),
     Choice(Choice),
     Progress(JobId, ProgressFocus),
     /// The list of an archive is being read.
