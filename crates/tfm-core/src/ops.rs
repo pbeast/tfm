@@ -329,6 +329,10 @@ impl Worker {
         let Request { kind, mut sources, mut destination } = request;
         if let Some(Destination::Typed(path)) = destination {
             let looked = self.attempt(&path, |w| match w.files.metadata(&path, true) {
+                // "photos" to "Photos" can find the folder itself, but means its new name.
+                Ok(_) if matches!(&sources[..], [one] if w.files.is_other_case(one, &path)) => {
+                    Ok(false)
+                }
                 Ok(meta) => Ok(meta.is_dir()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e),
@@ -425,11 +429,20 @@ impl Worker {
                     let mut rest = Vec::new();
                     for src in sources {
                         self.enter(&src)?;
-                        if self.files.is_inside(&src)
-                            || self.files.rename(&src, &target(&src), false).is_err()
-                        {
+                        if self.files.is_inside(&src) {
                             rest.push(src);
+                            continue;
                         }
+                        let Err(e) = self.files.rename(&src, &target(&src), false) else {
+                            continue;
+                        };
+                        if let Some(name) = set_aside(&e) {
+                            self.note_aside(name);
+                            if !self.failed_with(&src, &e)? {
+                                continue;
+                            }
+                        }
+                        rest.push(src);
                     }
                     sources = rest;
                 }
@@ -905,7 +918,7 @@ pub(crate) fn temporary_name(dst: &Path) -> PathBuf {
     dst.with_file_name(format!(".tfm-{}-{n}.partial", std::process::id()))
 }
 
-fn differs_in_case_only(a: &Path, b: &Path) -> bool {
+pub(crate) fn differs_in_case_only(a: &Path, b: &Path) -> bool {
     let fold = |p: &Path| p.file_name().map(|n| crate::mask::fold(&n.to_string_lossy()));
     fold(a) == fold(b)
 }

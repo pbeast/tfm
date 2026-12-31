@@ -8,6 +8,16 @@ use std::path::{Component, Path, PathBuf};
 
 const SCHEME: &str = "sftp:";
 
+/// A path as people type it, with the scheme in small letters.
+pub fn typed(text: &str) -> std::borrow::Cow<'_, str> {
+    match text.split_once("//") {
+        Some((scheme, rest)) if scheme != SCHEME && scheme.eq_ignore_ascii_case(SCHEME) => {
+            format!("{SCHEME}//{rest}").into()
+        }
+        _ => text.into(),
+    }
+}
+
 /// The server's name and the components below it.
 fn parts(path: &Path) -> Option<(&str, std::path::Components<'_>)> {
     let mut parts = path.components();
@@ -122,6 +132,15 @@ mod tests {
         assert!(is_remote(Path::new("sftp://web/a")) && !is_remote(Path::new("/sftp:/web")));
         assert_eq!(join("web", b"/var/www").unwrap(), Path::new("sftp://web/var/www"));
         assert_eq!(join("web", b"/").unwrap(), Path::new("sftp://web"));
+    }
+
+    #[test]
+    fn the_scheme_can_be_typed_in_capitals() {
+        assert_eq!(typed("SFTP://Web/A//b"), "sftp://Web/A//b");
+        assert_eq!(typed("Sftp://web"), "sftp://web");
+        for same in ["sftp://web", "SFTP:/web", "a/SFTP://web", "/SFTP://web", ""] {
+            assert_eq!(typed(same), same);
+        }
     }
 
     #[cfg(unix)]

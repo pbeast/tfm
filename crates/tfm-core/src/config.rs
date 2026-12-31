@@ -177,7 +177,7 @@ fn favorites(file: &DocumentMut) -> Result<Option<Vec<Favorite>>, String> {
 
 fn favorite(entry: &dyn TableLike) -> Result<Favorite, String> {
     let path = entry.get("path").and_then(Item::as_str);
-    let path = path.ok_or("favorites must have a path in quotes")?;
+    let path = &*address::typed(path.ok_or("favorites must have a path in quotes")?);
     let below_home = path.strip_prefix('~');
     let in_home =
         below_home.is_some_and(|p| p.is_empty() || p.starts_with(std::path::is_separator));

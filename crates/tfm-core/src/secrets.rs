@@ -146,13 +146,22 @@ impl Vault {
     }
 }
 
+/// What the user typed.
+struct Typed {
+    secret: Secret,
+    save: bool,
+    /// How many questions there were by then.
+    asked: usize,
+    /// For a passphrase: whether ssh doesn't ask again if it is wrong, but tries something else.
+    last: bool,
+}
+
 /// Answers ssh's questions during one attempt to connect.
 pub struct Answers {
     vault: Vault,
     /// The saved ones that were tried.
     used: HashSet<SecretKey>,
-    /// What the user typed, and whether to save it.
-    typed: HashMap<SecretKey, (Secret, bool)>,
+    typed: HashMap<SecretKey, Typed>,
     /// The questions so far, except about the server's key.
     asked: Vec<String>,
 }
@@ -201,14 +210,22 @@ impl Answers {
     /// Remembers what the user typed.
     pub fn given(&mut self, ask: &Ask, secret: Secret, save: bool) {
         if let Some(key) = self.key(ask) {
-            self.typed.insert(key, (secret, save));
+            let before = self.asked.iter().filter(|text| **text == ask.text).count();
+            let passphrase = matches!(key, SecretKey::Passphrase { .. });
+            // After an empty one, ssh doesn't ask again either.
+            let last = passphrase && (before >= ask.resolved.attempts || secret.0.is_empty());
+            self.typed.insert(key, Typed { secret, save, asked: self.asked.len(), last });
         }
     }
 
     /// Keeps what was typed, because it was right.
     pub fn signed_in(self) -> Result<(), String> {
         let mut result = Ok(());
-        for (key, (secret, save)) in self.typed {
+        for (key, Typed { secret, save, asked, last }) in self.typed {
+            // Signing in worked with something else, so this may have been wrong.
+            if secret.0.is_empty() || (last && self.asked.len() > asked) {
+                continue;
+            }
             let _ = self.vault.session.set(&key, &secret);
             if save {
                 result = result.and(self.vault.store.set(&key, &secret));
@@ -229,6 +246,9 @@ mod tests {
             port: 22,
             strict: false,
             keys: Vec::new(),
+            alias: None,
+            attempts: 3,
+            detaches: false,
         };
         Ask { text: text.into(), prompt, resolved }
     }
@@ -308,6 +328,34 @@ mod tests {
         assert_eq!(store.get(&web()).unwrap(), Some(secret("new")));
         let key = SecretKey::Passphrase { key: "/k".into() };
         assert_eq!(store.get(&key).unwrap(), Some(secret("phrase")));
+    }
+
+    #[test]
+    fn a_passphrase_that_may_be_wrong_is_not_saved() {
+        // The user types this many passphrases, and then perhaps the password.
+        let saved = |phrases: &[&str], then_password: bool| {
+            let (store, vault) = vault();
+            let mut answers = Answers::new(vault);
+            for phrase in phrases {
+                assert_eq!(answers.saved(&passphrase()), None);
+                answers.given(&passphrase(), secret(phrase), true);
+            }
+            if then_password {
+                answers.saved(&password());
+                answers.given(&password(), secret("pw"), true);
+            }
+            answers.signed_in().unwrap();
+            assert_eq!(store.get(&web()).unwrap().is_some(), then_password);
+            store.get(&SecretKey::Passphrase { key: "/k".into() }).unwrap().map(|s| s.0)
+        };
+        // ssh would have asked again. It is a server that wants both, or another key's turn.
+        assert_eq!(saved(&["right"], true).as_deref(), Some("right"));
+        assert_eq!(saved(&["typo", "right"], true).as_deref(), Some("right"));
+        // The third is the last one, whether it was right or not.
+        assert_eq!(saved(&["a", "b", "c"], true), None);
+        assert_eq!(saved(&["a", "b", "right"], false).as_deref(), Some("right"));
+        // Nothing typed: ssh goes on with something else.
+        assert_eq!(saved(&[""], true), None);
     }
 
     #[test]

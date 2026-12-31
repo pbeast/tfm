@@ -130,6 +130,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **To connect**, press F2 and then `0` for the list of servers. It has the hosts of `~/.ssh/config`, which TFM never
   changes, and those you add. Or type `cd sftp://name/folder`.
 - **TFM uses the `ssh` of your system.** On Windows, you may have to [install it first](docs/windows-sftp.md).
+- **Unknown servers:** TFM shows the server's fingerprint and asks before it connects. A jump host is the exception: if
+  your `~/.ssh/config` has `StrictHostKeyChecking no` for it, `ssh` accepts its key without asking.
 - **Deleting on a server is permanent.** Editing files and running commands don't work there yet.
 - **Passwords** are saved only if you ask for it, in the Keychain or Windows Credential Manager. After an update of TFM,
   macOS may ask again for access to them: choose Always Allow.
