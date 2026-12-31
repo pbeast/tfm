@@ -11,8 +11,15 @@ use std::sync::Arc;
 mod macos;
 #[cfg(not(target_os = "macos"))]
 mod other;
+#[cfg(windows)]
+mod recycle;
+#[cfg(windows)]
+mod win;
 #[cfg(any(windows, test))]
 mod windowed;
+
+/// What the system calls the place for deleted files.
+pub const TRASH: &str = if cfg!(windows) { "Recycle Bin" } else { "Trash" };
 
 /// Receives the bytes copied so far in the current file; returns false to cancel.
 pub type CopyProgress<'a> = dyn FnMut(u64) -> bool + 'a;
@@ -63,7 +70,12 @@ pub trait Platform: Send + Sync {
         let _ = std::fs::remove_file(tmp);
     }
 
-    /// Moves an item to the Trash. Never deletes permanently.
+    /// Removes an empty folder.
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        std::fs::remove_dir(path)
+    }
+
+    /// Moves an item to the Trash, or the Recycle Bin on Windows. Never deletes permanently.
     fn trash(&self, path: &Path) -> io::Result<()>;
 
     fn is_hidden(&self, name: &OsStr, meta: &Metadata) -> bool;

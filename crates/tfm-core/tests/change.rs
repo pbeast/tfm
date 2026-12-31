@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tfm_core::files::{Entered, FileKind, Files, Meta};
 use tfm_core::ops::*;
 use tfm_core::pack::{Encryption, Packer, Protection};
-use tfm_core::platform::native;
+use tfm_core::platform::{TRASH, native};
 
 struct Test {
     dir: tempfile::TempDir,
@@ -417,7 +417,7 @@ fn an_archive_has_no_trash() {
     let t = Test::new();
     let before = t.bytes();
     let (_, asked) = t.run(OpKind::Trash, &["a.zip/top"], None, &[SKIP]);
-    assert_eq!(message(&asked[0]), "A ZIP file has no Trash.");
+    assert_eq!(message(&asked[0]), format!("A ZIP file has no {TRASH}."));
     assert_eq!(t.bytes(), before);
 }
 

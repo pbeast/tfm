@@ -5,6 +5,14 @@ use ratatui::backend::TestBackend;
 use std::fs;
 use tfm_core::pack::Encryption;
 
+#[path = "git_tests.rs"]
+mod git;
+#[cfg(unix)]
+#[path = "remote_tests.rs"]
+mod remote;
+#[path = "updates_tests.rs"]
+mod updates;
+
 struct Test {
     dir: tempfile::TempDir,
     app: App,
@@ -87,7 +95,7 @@ fn typing_goes_to_the_command_line() {
         _ => panic!("not run"),
     }
     assert!(t.app.command.is_empty());
-    t.ctrl('p');
+    t.app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     assert_eq!(t.app.command.text(), "ls -l *+");
     t.press(KeyCode::Esc);
     assert!(t.app.command.is_empty());
@@ -98,7 +106,7 @@ fn every_f_key_action_has_a_ctrl_letter() {
     let plain = KeyModifiers::NONE;
     let shift = KeyModifiers::SHIFT;
     let keys = [
-        (1, plain, 'g'),
+        (1, plain, 'p'),
         (2, plain, 'z'),
         (3, plain, 'v'),
         (4, plain, 'e'),
@@ -121,11 +129,16 @@ fn every_f_key_action_has_a_ctrl_letter() {
                 Dialog::Input(d) => d.title.clone(),
                 Dialog::Transfer(d) => d.title().into(),
                 Dialog::Choice(c) => c.title.clone(),
-                Dialog::Help { .. } => "help".into(),
                 Dialog::Progress(_) => "progress".into(),
                 Dialog::Opening => "opening".into(),
+                Dialog::Connecting => "connecting".into(),
+                Dialog::CheckingUpdates => "checking".into(),
+                Dialog::Secret(d) => d.title.clone(),
+                Dialog::Palette(_) => "palette".into(),
                 Dialog::Settings(_) => "settings".into(),
                 Dialog::Places(_) => "places".into(),
+                Dialog::Servers(_) => "servers".into(),
+                Dialog::ServerForm(_) => "server".into(),
             });
             let viewer = t.app.viewer.is_some();
             assert!(effect.is_some() || dialog.is_some() || viewer, "F{n} does nothing");
@@ -458,11 +471,11 @@ fn footer_keys_can_be_clicked() {
     let mut t = Test::new();
     t.on("one.txt");
     assert!(matches!(t.click_text("Edit"), Some(Effect::Edit(_))));
-    t.click_text("Trash");
-    assert_eq!(t.choice().title, "Trash");
+    t.click_text(if cfg!(windows) { "Recycle" } else { "Trash" });
+    assert_eq!(t.choice().title, TRASH);
     // The footer is still visible under the dialog, but doesn't react.
     assert!(t.click_text("Quit").is_none());
-    assert_eq!(t.choice().title, "Trash");
+    assert_eq!(t.choice().title, TRASH);
     t.press(KeyCode::Esc);
     t.click_text("View");
     assert!(t.app.viewer.is_some());
@@ -587,10 +600,6 @@ fn dialog_buttons_can_be_clicked() {
     t.text("new");
     t.click_text("Enter OK");
     assert!(t.path("left/new").is_dir());
-    // The help.
-    t.ctrl('g');
-    t.click_text("Copy");
-    assert!(t.app.dialog.is_none());
 }
 
 #[test]
@@ -691,6 +700,24 @@ fn places_start_with_home() {
     assert_eq!(t.app.panel().path(), home().unwrap());
     t.press(KeyCode::F(2));
     assert_eq!(t.focused(), "Home");
+}
+
+#[test]
+fn places_have_lines_between_their_parts() {
+    let mut t = Test::new();
+    t.press(KeyCode::F(2));
+    let screen = t.screen(80, 24);
+    let lines: Vec<_> = screen.lines().collect();
+    let at = |text: &str| {
+        lines.iter().position(|l| l.contains(text)).unwrap_or_else(|| panic!("{screen}"))
+    };
+    let rule = "─".repeat(20);
+    assert!(lines[at("Favorites")].contains(&format!("├─ Favorites {rule}")), "{screen}");
+    assert!(lines[at("Volumes")].contains(&format!("├─ Volumes {rule}")), "{screen}");
+    assert!(lines[at("Volumes")].contains("─┤"), "{screen}");
+    // The servers have a line without a title.
+    let above = lines[at("SFTP servers") - 1];
+    assert!(above.contains(&rule) && !above.contains(char::is_alphabetic), "{screen}");
 }
 
 #[test]
@@ -1004,7 +1031,7 @@ fn pictures_come_and_go() {
         t.app.notice = Some("hello".into());
         assert!(!t.picture());
         // A dialog hides it, and it comes back.
-        t.ctrl('g');
+        t.ctrl('p');
         assert!(t.app.update_images() && !t.picture_visible());
         t.press(KeyCode::Esc);
         assert!(!t.app.update_images() && t.picture_visible());
@@ -1227,6 +1254,37 @@ fn settings_show_a_theme_at_once_and_save_it() {
 }
 
 #[test]
+fn the_check_for_updates_can_be_turned_off() {
+    let mut t = Test::new();
+    t.app.configure(Some(t.path("config.toml")));
+    assert!(t.app.check_for_updates);
+    let open = |t: &mut Test| t.app.key(KeyEvent::new(KeyCode::F(9), KeyModifiers::SHIFT));
+    open(&mut t);
+    assert!(t.screen(80, 24).contains("[x] Check for new versions"));
+    t.press(KeyCode::Down);
+    t.press(KeyCode::Char(' '));
+    assert!(t.screen(80, 24).contains("[ ] Check for new versions"));
+    t.press(KeyCode::Esc);
+    assert!(t.app.check_for_updates, "cancelled");
+    open(&mut t);
+    t.click_text("Check for new versions");
+    t.press(KeyCode::Enter);
+    assert!(!t.app.check_for_updates);
+    let saved = fs::read_to_string(t.path("config.toml")).unwrap();
+    assert!(saved.contains("check_for_updates = false"), "{saved}");
+}
+
+#[test]
+fn the_default_check_for_updates_is_not_written() {
+    let mut t = Test::new();
+    t.app.configure(Some(t.path("config.toml")));
+    t.app.key(KeyEvent::new(KeyCode::F(9), KeyModifiers::SHIFT));
+    t.press(KeyCode::Enter);
+    let saved = fs::read_to_string(t.path("config.toml")).unwrap();
+    assert!(!saved.contains("check_for_updates"), "{saved}");
+}
+
+#[test]
 fn unusable_settings_are_explained_and_kept() {
     let mut t = Test::new();
     let config = t.path("config.toml");
@@ -1300,8 +1358,7 @@ fn a_theme_colours_the_whole_screen() {
         assert!(all.content.iter().all(|c| rgb(c.fg) && rgb(c.bg)), "{key:?}");
         // The terminal's cursor may not be visible on the theme's background.
         let cursors = all.content.iter().filter(|c| c.modifier.contains(Modifier::REVERSED));
-        // The help covers the command line on this screen.
-        assert_eq!(cursors.count(), usize::from(key != Some(1)), "{key:?}");
+        assert_eq!(cursors.count(), 1, "{key:?}");
     }
 }
 
@@ -1338,7 +1395,10 @@ fn shift_changes_the_bottom_line() {
         for label in ["F6Rename", "F8Delete", "F9Settings", "F10"] {
             assert!(keys.contains(label), "{width}: {keys}");
         }
-        assert!(!keys.contains("Trash") && !keys.contains("Sort"), "{keys}");
+        assert!(
+            !keys.contains("Trash") && !keys.contains("Recycle") && !keys.contains("Sort"),
+            "{keys}"
+        );
     }
     // Copying has nothing to do with Shift, so it stays, but can't be clicked.
     t.click_text("Copy");
@@ -1664,7 +1724,7 @@ fn f8_in_a_zip_deletes_permanently() {
         }
         let screen = t.screen(100, 30);
         assert!(
-            screen.contains("Permanently delete") && screen.contains("has no Trash"),
+            screen.contains("Permanently delete") && screen.contains(&format!("has no {TRASH}")),
             "{screen}"
         );
         // Enter alone deletes nothing.
@@ -2055,4 +2115,120 @@ fn two_dots_after_a_zip_lead_to_its_folder() {
     t.press(KeyCode::Enter);
     t.finish_jobs();
     assert!(t.path("left/made").is_dir());
+}
+
+#[test]
+fn the_palette_finds_and_runs_a_command() {
+    let mut t = Test::new();
+    assert!(t.screen(80, 20).contains("F1Palette"));
+    t.press(KeyCode::F(1));
+    let screen = t.screen(100, 50);
+    let row = |name: &str| -> Vec<String> {
+        let line = screen.lines().find(|l| l.contains(name)).expect(name);
+        let line = &line[line.find(name).unwrap() + name.len()..];
+        line.split('│').next().unwrap().split_whitespace().map(String::from).collect()
+    };
+    assert_eq!(row(" Copy "), ["F5", "Ctrl-C"]);
+    assert_eq!(row("Move/Rename"), ["F6", "Ctrl-X"]);
+    assert_eq!(row("Toggle hidden files"), ["Ctrl-H"]);
+    let hidden = t.app.panel().show_hidden();
+    t.text("HID");
+    assert!(!t.screen(100, 50).contains("Move/Rename"));
+    t.press(KeyCode::Enter);
+    assert!(t.app.dialog.is_none() && t.app.command.is_empty());
+    assert_ne!(t.app.panel().show_hidden(), hidden);
+
+    // Opened again, it starts empty. Commands can open other dialogs and return effects.
+    t.ctrl('p');
+    t.app.paste("make");
+    t.press(KeyCode::Enter);
+    assert!(matches!(&t.app.dialog, Some(Dialog::Input(d)) if d.title == "Make folder"));
+    t.press(KeyCode::Esc);
+    t.ctrl('p');
+    t.text("quit");
+    assert!(matches!(t.press(KeyCode::Enter), Some(Effect::Quit)));
+}
+
+#[test]
+fn the_palette_without_a_match_or_with_little_room() {
+    let mut t = Test::new();
+    t.press(KeyCode::F(1));
+    t.text("nonsense");
+    assert!(t.screen(80, 24).contains("No command has this name"));
+    assert!(t.press(KeyCode::Enter).is_none());
+    assert!(matches!(t.app.dialog, Some(Dialog::Palette(_))));
+    t.ctrl('y');
+    // The list scrolls to the focus.
+    assert!(!t.screen(80, 24).contains("Clear command line"));
+    for _ in 0..100 {
+        t.press(KeyCode::Down);
+    }
+    assert!(t.screen(80, 24).contains("Clear command line"));
+    for (width, height) in [(80, 24), (30, 8), (10, 3), (1, 1)] {
+        t.screen(width, height);
+    }
+    t.press(KeyCode::Esc);
+    assert!(t.app.dialog.is_none());
+}
+
+#[test]
+fn the_palette_with_the_mouse() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.click_text("Palette");
+    // The second half of a double click doesn't run what appears under the mouse.
+    let at = t.app.last_press.unwrap().1;
+    t.app.buttons = vec![(Rect::new(at.x, at.y, 1, 1), Palette::click_key(0).into())];
+    t.mouse(MouseEventKind::Down(MouseButton::Left), at.x, at.y);
+    assert!(matches!(t.app.dialog, Some(Dialog::Palette(_))));
+    t.mouse(MouseEventKind::ScrollDown, 50, 10);
+    assert!(matches!(&t.app.dialog, Some(Dialog::Palette(p)) if p.focus() == 1));
+    t.click_text("Copy");
+    assert!(matches!(t.app.dialog, Some(Dialog::Transfer(_))));
+}
+
+#[test]
+fn quick_find_keeps_ctrl_p() {
+    let mut t = Test::new();
+    t.ctrl('s');
+    t.text("o");
+    t.ctrl('p');
+    assert!(t.app.dialog.is_none() && t.app.quick_find.is_some());
+}
+
+#[test]
+fn ctrl_enter_inserts_the_name_and_with_shift_the_path() {
+    let ctrl = KeyModifiers::CONTROL;
+    let mut t = Test::new();
+    fs::write(t.path("left/two words.txt"), "").unwrap();
+    t.app.reload();
+    let path = t.app.panel().path().join("two words.txt");
+    let quote = |t: &Test, text: &str| t.app.platform.quote(text);
+    let keys = [
+        (enter_with(ctrl), "two words.txt".to_string()),
+        (enter_with(ctrl | KeyModifiers::SHIFT), path.display().to_string()),
+    ];
+    for (key, text) in keys {
+        t.on("two words.txt");
+        t.text("cat  -n");
+        for _ in 0..3 {
+            t.press(KeyCode::Left);
+        }
+        // At the cursor, in quotes, and without running anything.
+        assert!(t.app.key(key).is_none());
+        let quoted = quote(&t, &text);
+        assert_ne!(quoted, text);
+        assert_eq!(t.app.command.text(), format!("cat {quoted}  -n"));
+        t.press(KeyCode::Esc);
+    }
+    // With an empty command line, it doesn't open the file either.
+    t.on("one.txt");
+    assert!(t.app.key(enter_with(ctrl)).is_none());
+    assert_eq!(t.app.command.text(), "one.txt ");
+    // Enter alone still runs the line.
+    assert!(matches!(t.press(KeyCode::Enter), Some(Effect::Run { .. })));
+}
+
+fn enter_with(modifiers: KeyModifiers) -> KeyEvent {
+    KeyEvent::new(KeyCode::Enter, modifiers)
 }

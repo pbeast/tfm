@@ -1,15 +1,19 @@
 //! Dialog state. Drawing is in `draw`, and what the choices do is in `app`.
 
 use crate::input::TextInput;
+use crate::palette::Palette;
 use crate::places::Places;
+use crate::servers::{ServerForm, Servers};
 use crate::transfer::TransferDialog;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
-use tfm_core::config::Favorite;
+use tfm_core::config::{Favorite, Server};
+use tfm_core::git::{Changed, Section};
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::{Answer, OpKind};
 use tfm_core::panel::SortKey;
 use tfm_core::theme::Theme;
+use tfm_core::update::Version;
 
 pub type JobId = u64;
 
@@ -20,22 +24,30 @@ pub enum Dialog {
     Progress(JobId),
     /// The list of an archive is being read.
     Opening,
-    Help {
-        scroll: u16,
-    },
+    /// The user is waiting for a server.
+    Connecting,
+    /// GitHub is being asked for the latest version.
+    CheckingUpdates,
+    Secret(SecretDialog),
+    Palette(Palette),
     Settings(Settings),
     Places(Places),
+    Servers(Servers),
+    ServerForm(Box<ServerForm>),
 }
 
 pub struct Settings {
     pub focus: SettingsFocus,
     /// The theme to go back to when cancelled, because choosing one shows it at once.
     pub before: Option<Theme>,
+    /// Whether to look for new versions, once saved.
+    pub check_for_updates: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsFocus {
     Theme,
+    Updates,
     Save,
     Cancel,
 }
@@ -52,7 +64,7 @@ pub enum SettingsAction {
 
 impl Settings {
     pub fn key(&mut self, key: KeyEvent) -> Option<SettingsAction> {
-        use SettingsFocus::{Cancel, Save, Theme};
+        use SettingsFocus::{Cancel, Save, Theme, Updates};
         // A shortcut such as Ctrl+C must not press a button.
         if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
             return None;
@@ -60,7 +72,8 @@ impl Settings {
         match key.code {
             KeyCode::Tab => {
                 self.focus = match self.focus {
-                    Theme => Save,
+                    Theme => Updates,
+                    Updates => Save,
                     Save => Cancel,
                     Cancel => Theme,
                 }
@@ -68,15 +81,35 @@ impl Settings {
             KeyCode::BackTab => {
                 self.focus = match self.focus {
                     Theme => Cancel,
-                    Save => Theme,
+                    Updates => Theme,
+                    Save => Updates,
                     Cancel => Save,
                 }
             }
-            KeyCode::Up | KeyCode::Down => {
-                self.focus = if self.focus == Theme { Save } else { Theme };
+            KeyCode::Up => {
+                self.focus = match self.focus {
+                    Theme => Save,
+                    Updates => Theme,
+                    Save | Cancel => Updates,
+                }
+            }
+            KeyCode::Down => {
+                self.focus = match self.focus {
+                    Theme => Updates,
+                    Updates => Save,
+                    Save | Cancel => Theme,
+                }
             }
             KeyCode::Left | KeyCode::Right if self.focus == Theme => {
                 return Some(SettingsAction::Theme { back: key.code == KeyCode::Left });
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if self.focus == Updates => {
+                self.check_for_updates = !self.check_for_updates;
+            }
+            // Also what clicking the line sends.
+            KeyCode::Char('n' | 'N') => {
+                self.focus = Updates;
+                self.check_for_updates = !self.check_for_updates;
             }
             KeyCode::Left | KeyCode::Right => {
                 self.focus = if self.focus == Save { Cancel } else { Save };
@@ -100,6 +133,15 @@ pub struct InputDialog {
     pub label: String,
     pub input: TextInput,
     pub purpose: Purpose,
+}
+
+/// A question of ssh whose answer nobody should see.
+pub struct SecretDialog {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub input: TextInput,
+    /// Whether to save the answer, if that is possible.
+    pub save: Option<bool>,
 }
 
 pub enum Purpose {
@@ -149,7 +191,26 @@ pub enum Reply {
     Start(OpKind, Vec<PathBuf>),
     Answer(JobId, Answer),
     AskName(JobId),
+    /// Connect to a server, and then let the job try again.
+    Reconnect(JobId, String),
     Sort(SortKey),
+    /// Connect to a server with an unknown key.
+    TrustServer,
+    /// Remove tfm's settings and secrets for a server.
+    RemoveServer(Box<Server>),
+    /// Back to the list of servers, to the one with this name.
+    Servers {
+        panel: usize,
+        from_places: bool,
+        name: String,
+    },
+    /// Install this version of tfm.
+    Update(Version),
+    /// Stage these files of a repository, although one has conflict markers.
+    GitStage(PathBuf, Section, Vec<Changed>),
+    GitCommitAll,
+    /// Push the branch to a remote that doesn't have it.
+    GitPublish(String),
     Quit,
 }
 
@@ -169,6 +230,11 @@ impl Choice {
         }
     }
 
+    /// A message that isn't about a problem.
+    pub fn info(title: &str, text: String) -> Choice {
+        Choice { danger: false, ..Choice::message(title, text) }
+    }
+
     /// Moves the focus, or returns the chosen button's reply.
     pub fn key(&mut self, key: KeyEvent) -> Option<Reply> {
         let n = self.buttons.len();
@@ -176,7 +242,11 @@ impl Choice {
             KeyCode::Left | KeyCode::Up | KeyCode::BackTab => self.focus = (self.focus + n - 1) % n,
             KeyCode::Right | KeyCode::Down | KeyCode::Tab => self.focus = (self.focus + 1) % n,
             KeyCode::Enter => return Some(self.buttons[self.focus].reply.clone()),
-            KeyCode::Esc => return Some(Reply::Close),
+            KeyCode::Esc => {
+                let mut replies = self.buttons.iter().map(|b| &b.reply);
+                let back = replies.find(|r| matches!(r, Reply::Servers { .. }));
+                return Some(back.cloned().unwrap_or(Reply::Close));
+            }
             // A shortcut pressed twice, such as Ctrl+C, must not press a button.
             KeyCode::Char(c)
                 if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>

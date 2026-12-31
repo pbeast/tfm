@@ -2,14 +2,19 @@
 //! needs the real terminal back to `main` as an [`Effect`].
 
 use crate::archives::{Opening, Unpacked};
+use crate::commands::{self, Action};
 use crate::dialog::{
     Choice, Dialog, InputDialog, JobId, Purpose, Reply, Settings, SettingsAction, SettingsFocus,
     button,
 };
+use crate::git::{Git, GitButton, GitView};
 use crate::images::Images;
 use crate::input::TextInput;
+use crate::palette::{Palette, PaletteAction};
 use crate::places::{Places, PlacesAction};
+use crate::remote::{AfterConnecting, Remote};
 use crate::transfer::{TransferAction, TransferDialog, zip_path};
+use crate::updates::Updates;
 use ratatui::crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -21,28 +26,45 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tfm_core::config::{self, Config, Favorite};
-use tfm_core::files::{Files, is_zip_name};
+use tfm_core::files::{Files, Listing, is_zip_name};
 use tfm_core::mask::{Mask, MaskMode};
 use tfm_core::ops::{
     self, Answer, Choices, Destination, Job, OpKind, Question, Request, Secret, Summary,
 };
 use tfm_core::panel::{Kind, Panel, SortKey, display};
-use tfm_core::platform::Platform;
+use tfm_core::platform::{Platform, TRASH};
 use tfm_core::preview::{Content, Preview};
 use tfm_core::render::{self, Page, Rendering};
+use tfm_core::sftp::address;
 use tfm_core::theme::{self, Theme};
+use tfm_core::update::Version;
 use tfm_core::viewer::Viewer;
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 /// Something only the owner of the terminal can do.
 pub enum Effect {
     Quit,
+    /// Quit, and then show a text on the normal screen.
+    QuitWith(String),
+    /// Run the command that updates tfm, and then look which version `program` has.
+    Update {
+        title: String,
+        command: Command,
+        program: PathBuf,
+        version: Version,
+    },
     /// Run a command on the normal screen and wait for a key.
     Run {
         title: String,
         command: Command,
+    },
+    /// Run git commands on the normal screen until one fails. Wait for a key only then.
+    Git {
+        title: String,
+        commands: Vec<Command>,
+        button: GitButton,
     },
     /// Run the editor, without waiting for a key afterwards.
     Edit(Command),
@@ -164,7 +186,14 @@ pub struct App {
     /// Whether Shift is held, so that the bottom line shows what the F-keys do with it.
     pub shift: bool,
     /// The configuration file.
-    config: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    /// Whether to ask GitHub for new versions. Not before the settings are read.
+    pub check_for_updates: bool,
+    pub updates: Updates,
+    pub remote: Remote,
+    pub git: Git,
+    /// The Git panel, if it is open. The preview has the same place, so only one of them is.
+    pub git_view: Option<GitView>,
     pub quick_find: Option<String>,
     /// Places on the screen that act like a key when clicked; kept up to date by drawing.
     pub buttons: Vec<(Rect, KeyEvent)>,
@@ -182,82 +211,6 @@ pub struct App {
     pub view_size: (usize, usize),
     last_check: Instant,
     check_interval: Duration,
-}
-
-#[derive(Clone, Copy)]
-enum Action {
-    Help,
-    View,
-    Edit,
-    Copy,
-    Move,
-    Rename,
-    MakeDir,
-    Trash,
-    Delete,
-    SortMenu,
-    Settings,
-    Quit,
-    Sort(SortKey),
-    Mask,
-    Hidden,
-    /// The system's own window about a file or folder.
-    Properties,
-    /// Choose a favorite folder or a volume for a panel, or for the active one.
-    Places(Option<usize>),
-}
-
-fn function_key(n: u8, mods: KeyModifiers) -> Option<Action> {
-    let shift = mods == KeyModifiers::SHIFT;
-    let ctrl = mods == KeyModifiers::CONTROL;
-    Some(match n {
-        3 if ctrl => Action::Sort(SortKey::Name),
-        4 if ctrl => Action::Sort(SortKey::Extension),
-        5 if ctrl => Action::Sort(SortKey::Modified),
-        6 if ctrl => Action::Sort(SortKey::Size),
-        7 if ctrl => Action::Sort(SortKey::Unsorted),
-        12 if ctrl => Action::SortMenu,
-        // As in FAR: for the left and the right panel.
-        1 if mods == KeyModifiers::ALT => Action::Places(Some(0)),
-        2 if mods == KeyModifiers::ALT => Action::Places(Some(1)),
-        6 if shift => Action::Rename,
-        8 if shift => Action::Delete,
-        9 if shift => Action::Settings,
-        _ if !mods.is_empty() => return None,
-        1 => Action::Help,
-        2 => Action::Places(None),
-        3 => Action::View,
-        4 => Action::Edit,
-        5 => Action::Copy,
-        6 => Action::Move,
-        7 => Action::MakeDir,
-        8 => Action::Trash,
-        9 => Action::SortMenu,
-        10 => Action::Quit,
-        _ => return None,
-    })
-}
-
-/// The shortcuts that work where macOS or the terminal keeps the F-keys for itself.
-fn ctrl_action(c: char) -> Option<Action> {
-    Some(match c {
-        'g' => Action::Help,
-        'z' => Action::Places(None),
-        'v' => Action::View,
-        'e' => Action::Edit,
-        'c' => Action::Copy,
-        'x' => Action::Move,
-        'r' => Action::Rename,
-        'k' => Action::MakeDir,
-        'd' => Action::Trash,
-        'w' => Action::Delete,
-        'l' => Action::SortMenu,
-        'a' => Action::Mask,
-        'h' => Action::Hidden,
-        // Only in terminals that can tell it from Tab.
-        'i' => Action::Properties,
-        _ => return None,
-    })
 }
 
 impl App {
@@ -294,6 +247,11 @@ impl App {
             focused: true,
             shift: false,
             config: None,
+            check_for_updates: false,
+            updates: Updates::default(),
+            remote: Remote::default(),
+            git: Git::default(),
+            git_view: None,
             quick_find: None,
             last_click: None,
             last_press: None,
@@ -312,9 +270,13 @@ impl App {
     /// Uses the settings in a configuration file, and saves changes there.
     pub fn configure(&mut self, path: Option<PathBuf>) {
         self.config = path;
+        // A file with a mistake may say no as well.
+        self.check_for_updates = false;
         let Some(path) = &self.config else { return };
         match config::load(path) {
             Ok(settings) => {
+                self.check_for_updates = settings.check_for_updates;
+                self.git.flat = !settings.git_tree;
                 let name = settings.theme.filter(|n| !n.eq_ignore_ascii_case(theme::TERMINAL));
                 let Some(name) = name else { return };
                 self.theme = theme::find(&name).cloned();
@@ -324,7 +286,7 @@ impl App {
                 }
             }
             Err(e) => {
-                let path = display(path.as_os_str());
+                let path = address::show(path);
                 self.notice = Some(format!("Settings not used: {e} ({path})"));
             }
         }
@@ -344,13 +306,26 @@ impl App {
 
     pub fn error(&mut self, path: &Path, e: &io::Error) {
         let text = self.platform.explain_error(path, e);
-        self.message("Error", format!("{}\n{text}", display(path.as_os_str())));
+        self.message("Error", format!("{}\n{text}", address::show(path)));
     }
 
     pub fn reload(&mut self) {
         for i in 0..2 {
+            if address::is_remote(self.panels[i].panel.path()) {
+                self.refresh_remote(i);
+            }
+        }
+        self.reload_disk();
+        self.git.refresh();
+    }
+
+    fn reload_disk(&mut self) {
+        for i in 0..2 {
             let p = &mut self.panels[i].panel;
             let path = p.path().to_path_buf();
+            if address::is_remote(&path) {
+                continue;
+            }
             if let Err(e) = p.reload() {
                 self.notice = Some(self.platform.explain_error(&path, &e));
             }
@@ -364,16 +339,19 @@ impl App {
     pub fn tick(&mut self) {
         self.poll_jobs();
         self.poll_opening();
+        self.poll_remote();
+        self.poll_updates();
         if self.last_check.elapsed() > self.check_interval {
             let start = Instant::now();
             if self.panels.iter().any(|v| v.panel.is_stale()) {
-                self.reload();
+                self.reload_disk();
             }
             // Huge or slow folders are checked less often, to take at most 5% of the time.
             self.check_interval = MIN_CHECK_INTERVAL.max(start.elapsed() * 20);
             self.last_check = Instant::now();
         }
         self.update_preview();
+        self.poll_git();
     }
 
     /// Whether holding Shift would change what the screen shows.
@@ -399,7 +377,8 @@ impl App {
         Duration::from_millis(match preview {
             Some(p) if !p.is_done() => 50,
             Some(_) if self.images.is_waiting() => 20,
-            _ if self.opening.is_some() => 50,
+            _ if self.opening.is_some() || self.remote.is_busy() || self.git.is_busy() => 50,
+            _ if matches!(self.dialog, Some(Dialog::CheckingUpdates)) => 50,
             _ if !self.jobs.is_empty() => 100,
             _ => 500,
         })
@@ -485,11 +464,12 @@ impl App {
         self.reload();
         if let (OpKind::MakeDir, [path]) = (r.job.kind, &r.job.sources[..]) {
             self.move_to_new(path);
+            self.remote.created = Some(path.clone()).filter(|p| address::is_remote(p));
         }
         let what = match r.job.kind {
             OpKind::Copy => "Copy",
             OpKind::Move => "Move",
-            OpKind::Trash => "Move to Trash",
+            OpKind::Trash => commands::MOVE_TO_TRASH,
             OpKind::Delete => "Delete",
             OpKind::MakeDir => "Make folder",
         };
@@ -530,7 +510,7 @@ impl App {
         self.show_job(id);
     }
 
-    fn show_job(&mut self, id: JobId) {
+    pub fn show_job(&mut self, id: JobId) {
         let Some(r) = self.job(id) else {
             self.dialog = None;
             return;
@@ -539,9 +519,11 @@ impl App {
             self.dialog = Some(Dialog::Progress(id));
             return;
         };
-        if let (Some(unpacked), Question::Error { message, .. }) = (&r.unpacked, q) {
+        if let (Some(unpacked), Question::Error { message, disconnected: None, .. }) =
+            (&r.unpacked, q)
+        {
             // Without the file there is nothing to show, so there is nothing to decide either.
-            let text = format!("{}\n{message}", display(unpacked.path.as_os_str()));
+            let text = format!("{}\n{message}", address::show(&unpacked.path));
             self.cancel_job(id);
             return self.message("Error", text);
         }
@@ -575,11 +557,11 @@ impl App {
                 Choice {
                     title: "Already exists".into(),
                     lines: vec![
-                        display(destination.as_os_str()),
+                        address::show(destination),
                         String::new(),
                         format!("Existing: {}", describe(destination_info)),
                         format!("New:      {}", describe(source_info)),
-                        format!("From:     {}", display(source.as_os_str())),
+                        format!("From:     {}", address::show(source)),
                     ],
                     buttons,
                     focus: 0,
@@ -602,7 +584,7 @@ impl App {
                 Choice {
                     title: "Already exists".into(),
                     lines: vec![
-                        display(path.as_os_str()),
+                        address::show(path),
                         String::new(),
                         format!("Existing: {}", describe(info)),
                         "Overwriting it replaces the whole ZIP file.".into(),
@@ -617,10 +599,23 @@ impl App {
                 let label = password_label(path, *wrong);
                 return self.ask("Password", label, "", Purpose::JobPassword(id));
             }
-            Question::Error { path, message, choices } => Choice {
+            Question::Error { path, message, choices, disconnected } => Choice {
                 title: "Error".into(),
-                lines: vec![display(path.as_os_str()), String::new(), message.clone()],
+                lines: vec![address::show(path), String::new(), message.clone()],
                 buttons: match choices {
+                    _ if let Some(server) = disconnected => {
+                        let mut buttons = vec![
+                            button("Reconnect", 'r', Reply::Reconnect(id, server.clone())),
+                            button("Skip", 's', answer(Answer::Skip { all: false })),
+                            button("Skip all", 'k', answer(Answer::Skip { all: true })),
+                            button("Cancel", 'c', answer(Answer::Cancel)),
+                        ];
+                        if r.unpacked.is_some() {
+                            // Only one file, so there is nothing to go on with.
+                            buttons.drain(1..3);
+                        }
+                        buttons
+                    }
                     Choices::RetryOrSkip => vec![
                         button("Retry", 'r', answer(Answer::Retry)),
                         button("Skip", 's', answer(Answer::Skip { all: false })),
@@ -641,7 +636,7 @@ impl App {
         self.dialog = Some(Dialog::Choice(choice));
     }
 
-    fn answer(&mut self, id: JobId, answer: Answer) {
+    pub fn answer(&mut self, id: JobId, answer: Answer) {
         if let Some(r) = self.jobs.iter_mut().find(|r| r.id == id) {
             r.question = None;
             if answer == Answer::Cancel {
@@ -652,6 +647,18 @@ impl App {
             }
         }
         self.follow(id);
+    }
+
+    /// Ends all operations before tfm quits.
+    /// They get this long to remove unfinished copies, because a server may never answer.
+    pub fn finish(&mut self, patience: Duration) {
+        self.jobs.iter_mut().for_each(|r| r.job.cancel());
+        let start = Instant::now();
+        while start.elapsed() < patience && !self.jobs.iter().all(|r| r.job.is_finished()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        self.files.remotes().disconnect_all();
+        self.jobs.clear();
     }
 
     fn cancel_job(&mut self, id: JobId) {
@@ -665,8 +672,18 @@ impl App {
     // --- Keys ---
 
     pub fn paste(&mut self, text: &str) {
+        if self.dialog.is_none() && self.viewer.is_none() && self.types_message() {
+            return self.git.message().insert(text);
+        }
         match &mut self.dialog {
             Some(Dialog::Input(d)) => d.input.insert(text),
+            Some(Dialog::Palette(p)) => p.insert(text),
+            Some(Dialog::Secret(d)) => d.input.insert(text),
+            Some(Dialog::ServerForm(d)) => {
+                if let Some(input) = d.input() {
+                    input.insert(text);
+                }
+            }
             Some(Dialog::Transfer(d)) => {
                 if let Some(input) = d.input() {
                     input.insert(text);
@@ -713,7 +730,7 @@ impl App {
                             && p.y.abs_diff(at.y) <= 1
                     });
                     let answers = match self.dialog {
-                        Some(Dialog::Choice(_) | Dialog::Places(_)) => true,
+                        Some(Dialog::Choice(_) | Dialog::Places(_) | Dialog::Palette(_)) => true,
                         // The arrows can be clicked quickly.
                         Some(Dialog::Settings(_)) => !matches!(key.code, KeyCode::Char('<' | '>')),
                         _ => false,
@@ -741,7 +758,13 @@ impl App {
         {
             view.focused = view.area.contains(Position::new(mouse.column, mouse.row));
         }
-        if matches!(self.dialog, None | Some(Dialog::Help { .. })) {
+        if let Some(view) = &mut self.git_view
+            && self.dialog.is_none()
+            && self.viewer.is_none()
+        {
+            view.focused = view.area.contains(Position::new(mouse.column, mouse.row));
+        }
+        if matches!(self.dialog, None | Some(Dialog::Palette(_))) {
             self.key(arrow.into());
         }
     }
@@ -752,6 +775,13 @@ impl App {
         let last = self.last_click.take();
         if let Some(view) = &mut self.preview {
             view.focused = view.area.contains(at);
+        }
+        if let Some(view) = &mut self.git_view {
+            view.focused = view.area.contains(at);
+            if view.focused {
+                self.git.engaged = true;
+                return self.git_click(button, at);
+            }
         }
         let on_sort = self.panels.iter().position(|v| v.sort_label.contains(at));
         if let (MouseButton::Left, Some(i)) = (button, on_sort) {
@@ -809,6 +839,17 @@ impl App {
     fn panel_key(&mut self, key: KeyEvent) -> Option<Effect> {
         let page = self.page.max(2) - 1;
         let rendered = self.rendered;
+        if self.git_focused() {
+            return self.git_key(key);
+        }
+        if let Some(view) = &mut self.git_view
+            && key.code == KeyCode::Tab
+            && key.modifiers.is_empty()
+        {
+            view.focused = true;
+            self.git.engaged = true;
+            return None;
+        }
         if let Some(view) = &mut self.preview
             && key.modifiers.is_empty()
         {
@@ -834,29 +875,28 @@ impl App {
     }
 
     fn other_panel_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        if let Some(action) = commands::find(key) {
+            return self.act(action);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let page = self.page.max(2) as isize - 1;
         match key.code {
-            KeyCode::Esc => self.command.set(""),
-            KeyCode::F(n) => return function_key(n, key.modifiers).and_then(|a| self.act(a)),
             KeyCode::Char(c) if alt && !ctrl => {
                 self.quick_find = Some(String::new());
                 self.quick_find_type(c);
             }
-            KeyCode::Char(c) if ctrl && !alt => return self.ctrl_key(c.to_ascii_lowercase()),
-            KeyCode::PageUp if ctrl => self.go_up(),
+            // A shortcut without a command must not type or select anything.
+            KeyCode::Char(_) if ctrl && !alt => {}
             KeyCode::PageDown if ctrl => return self.enter_dir_only(),
             KeyCode::Tab => self.active = 1 - self.active,
-            KeyCode::Enter if alt => return self.act(Action::Properties),
             KeyCode::Enter => return self.enter(),
             KeyCode::Up if shift => {
                 self.panel_mut().toggle_current();
                 self.panel_mut().move_by(-1);
             }
             KeyCode::Down if shift => self.select_down(),
-            KeyCode::Insert => self.select_down(),
             KeyCode::Up => self.panel_mut().move_by(-1),
             KeyCode::Down => self.panel_mut().move_by(1),
             KeyCode::PageUp => self.panel_mut().move_by(-page),
@@ -870,43 +910,6 @@ impl App {
             _ => {
                 self.command.key(key);
             }
-        }
-        None
-    }
-
-    fn ctrl_key(&mut self, c: char) -> Option<Effect> {
-        match c {
-            'o' => return Some(Effect::ShowOutput),
-            'q' => {
-                self.preview = if self.preview.is_some() { None } else { Some(Default::default()) }
-            }
-            'u' => self.panels.swap(0, 1),
-            't' => self.select_down(),
-            's' => self.quick_find = Some(String::new()),
-            'y' => self.command.set(""),
-            'p' => self.browse_history(-1),
-            'n' => self.browse_history(1),
-            'b' => self.next_job_dialog(),
-            'j' | 'f' => {
-                let text = if c == 'j' {
-                    self.panel().current().map(|e| e.name.to_string_lossy().into_owned())
-                } else {
-                    self.panel().current_path().map(|p| p.to_string_lossy().into_owned())
-                };
-                if let Some(text) = text {
-                    let quoted = self.platform.quote(&text);
-                    self.command.insert(&format!("{quoted} "));
-                }
-            }
-            // Many terminals send Ctrl+] as Ctrl+5, and Ctrl+\ as Ctrl+4.
-            ']' | '5' => self.toggle_rendered(),
-            '\\' | '4' => {
-                let root = self.panel().path().ancestors().last().map(Path::to_path_buf);
-                if let Some(root) = root {
-                    self.open_dir(&root);
-                }
-            }
-            c => return ctrl_action(c).and_then(|a| self.act(a)),
         }
         None
     }
@@ -954,6 +957,13 @@ impl App {
     fn select_down(&mut self) {
         self.panel_mut().toggle_current();
         self.panel_mut().move_by(1);
+    }
+
+    fn insert_quoted(&mut self, text: Option<String>) {
+        if let Some(text) = text {
+            let quoted = self.platform.quote(&text);
+            self.command.insert(&format!("{quoted} "));
+        }
     }
 
     fn browse_history(&mut self, delta: isize) {
@@ -1014,6 +1024,9 @@ impl App {
     // --- Opening things ---
 
     pub fn open_dir(&mut self, path: &Path) {
+        if address::is_remote(path) {
+            return self.open_remote(path);
+        }
         match self.files.archive_of(path) {
             Some((archive, _)) if !self.files.is_ready(&archive) => {
                 self.enter_archive(path.to_path_buf(), archive, None);
@@ -1023,19 +1036,29 @@ impl App {
     }
 
     pub fn show_dir(&mut self, path: &Path) {
-        let old = self.panel().path().to_path_buf();
-        match self.panel_mut().open(path) {
-            Ok(()) => {
-                if old != path {
-                    self.previous_dir = Some(old);
-                }
+        match self.files.list(path) {
+            Ok(listing) => self.show_listing(path, listing),
+            Err(e) => {
+                self.error(path, &e);
+                self.close_unused_archives();
             }
-            Err(e) => self.error(path, &e),
+        }
+    }
+
+    /// Goes to a folder that has been read already.
+    pub fn show_listing(&mut self, path: &Path, listing: Listing) {
+        let old = self.panel().path().to_path_buf();
+        self.panel_mut().show(path, listing);
+        if old != path {
+            self.previous_dir = Some(old);
         }
         self.close_unused_archives();
     }
 
     fn go_up(&mut self) {
+        if address::is_top(self.panel().path()) {
+            return;
+        }
         if let Some(parent) = self.panel().path().parent().map(Path::to_path_buf) {
             self.open_dir(&parent);
         }
@@ -1063,9 +1086,14 @@ impl App {
         let path = self.panel().current_path()?;
         match kind {
             Kind::Dir | Kind::LinkToDir => self.open_dir(&path),
-            Kind::File | Kind::LinkToFile if self.in_archive() => {
+            Kind::File | Kind::LinkToFile if self.in_archive() || self.in_remote() => {
                 if self.panel().current().is_some_and(|e| e.executable) {
-                    self.notice = Some("Copy this program out first (F5) to run it".into());
+                    let text = if self.in_remote() {
+                        "Copy this program to this computer first (F5) to run it"
+                    } else {
+                        "Copy this program out first (F5) to run it"
+                    };
+                    self.notice = Some(text.into());
                 } else {
                     self.unpack(path, false);
                 }
@@ -1078,7 +1106,7 @@ impl App {
                     self.start_windowed(&path, command);
                     return None;
                 }
-                return Some(Effect::Run { title: display(path.as_os_str()), command });
+                return Some(Effect::Run { title: address::show(&path), command });
             }
             Kind::File | Kind::LinkToFile => self.open_in_application(&path),
             Kind::BrokenLink => self.message("Error", "The link's target doesn't exist."),
@@ -1091,7 +1119,7 @@ impl App {
         // Only the system's own way of opening asks for an administrator's permission.
         const ELEVATION_REQUIRED: i32 = 740;
         match self.platform.start(&mut command) {
-            Ok(()) => self.notice = Some(format!("Started {}", display(path.as_os_str()))),
+            Ok(()) => self.notice = Some(format!("Started {}", address::show(path))),
             Err(e) if cfg!(windows) && e.raw_os_error() == Some(ELEVATION_REQUIRED) => {
                 self.open_in_application(path);
             }
@@ -1114,7 +1142,9 @@ impl App {
 
     /// On "..", shows the panel's own folder.
     fn show_properties(&mut self) {
-        if self.refuse_in_archive("The system can't show properties of files inside a ZIP file") {
+        if self.refuse_in_archive("The system can't show properties of files inside a ZIP file")
+            || self.refuse_in_remote("The system can't show properties of files on a server")
+        {
             return;
         }
         let current = self.panel().current_path();
@@ -1129,11 +1159,14 @@ impl App {
         }
     }
 
-    fn run_command_line(&mut self) -> Option<Effect> {
+    pub fn run_command_line(&mut self) -> Option<Effect> {
         let line = self.command.text().trim().to_string();
         let own = line == "exit" || parse_cd(&line).is_some();
         // The command stays, to run it elsewhere.
-        if !own && self.refuse_in_archive("Commands can't run inside a ZIP file, except cd") {
+        if !own
+            && (self.refuse_in_archive("Commands can't run inside a ZIP file, except cd")
+                || self.refuse_in_remote("Commands can't run on a server, except cd"))
+        {
             return None;
         }
         self.command.set("");
@@ -1147,7 +1180,7 @@ impl App {
         if let Some(target) = parse_cd(&line) {
             let path = match target.as_str() {
                 "-" => self.previous_dir.clone()?,
-                t => normalize(&self.panel().path().join(expand_home(t))),
+                t => self.resolve(t),
             };
             self.open_dir(&path);
             return None;
@@ -1167,9 +1200,14 @@ impl App {
 
     // --- Actions ---
 
-    fn act(&mut self, action: Action) -> Option<Effect> {
+    pub fn act(&mut self, action: Action) -> Option<Effect> {
+        if self.git_focused()
+            && let Some(done) = self.git_action(action)
+        {
+            return done;
+        }
         match action {
-            Action::Help => self.dialog = Some(Dialog::Help { scroll: 0 }),
+            Action::Palette => self.dialog = Some(Dialog::Palette(Palette::default())),
             Action::View => self.view(),
             Action::Edit => return self.edit(),
             Action::Copy => self.ask_transfer(OpKind::Copy),
@@ -1185,7 +1223,10 @@ impl App {
             Action::Delete => self.confirm_delete(OpKind::Delete),
             Action::SortMenu => self.sort_menu(),
             Action::Settings => self.open_settings(),
+            Action::Update => self.check_for_update_now(),
             Action::Places(panel) => self.open_places(panel.unwrap_or(self.active), None),
+            Action::Disconnect => self.disconnect(),
+            Action::Servers => self.open_servers(self.active, false, None),
             Action::Sort(key) => self.panel_mut().sort_by(key),
             Action::Mask => {
                 let purpose = Purpose::Mask { mode: MaskMode::Select, folders: false };
@@ -1196,6 +1237,38 @@ impl App {
                 let show = !self.panel().show_hidden();
                 self.panel_mut().set_show_hidden(show);
             }
+            Action::Select => self.select_down(),
+            Action::Git => self.toggle_git_panel(),
+            Action::GitLayout => self.switch_git_layout(),
+            Action::GitRefresh => self.refresh_git(),
+            Action::Preview => {
+                self.git_view = None;
+                self.preview = if self.preview.is_some() { None } else { Some(Default::default()) }
+            }
+            Action::Rendered => self.toggle_rendered(),
+            Action::SwapPanels => self.panels.swap(0, 1),
+            Action::QuickFind => self.quick_find = Some(String::new()),
+            Action::ParentFolder => self.go_up(),
+            Action::RootFolder => {
+                let path = self.panel().path();
+                let top = path.ancestors().find(|p| address::is_top(p));
+                if let Some(root) = top.or(path.ancestors().last()).map(Path::to_path_buf) {
+                    self.open_dir(&root);
+                }
+            }
+            Action::Jobs => self.next_job_dialog(),
+            Action::Output => return Some(Effect::ShowOutput),
+            Action::EarlierCommand => self.browse_history(-1),
+            Action::LaterCommand => self.browse_history(1),
+            Action::InsertName => {
+                let name = self.panel().current().map(|e| e.name.to_string_lossy().into_owned());
+                self.insert_quoted(name);
+            }
+            Action::InsertPath => {
+                let path = self.panel().current_path().map(|p| address::text(&p));
+                self.insert_quoted(path);
+            }
+            Action::ClearCommandLine => self.command.set(""),
             Action::Quit => {
                 if self.jobs.is_empty() {
                     return Some(Effect::Quit);
@@ -1234,7 +1307,7 @@ impl App {
 
     fn view(&mut self) {
         let Some(path) = self.current_file() else { return };
-        if self.in_archive() {
+        if self.in_archive() || self.in_remote() {
             self.unpack(path, true);
         } else {
             self.view_file(&path, path.clone(), None);
@@ -1275,7 +1348,9 @@ impl App {
     }
 
     fn edit(&mut self) -> Option<Effect> {
-        if self.refuse_in_archive("Copy the file out of the ZIP file first (F5) to edit it") {
+        if self.refuse_in_archive("Copy the file out of the ZIP file first (F5) to edit it")
+            || self.refuse_in_remote("Copy the file to this computer first (F5) to edit it")
+        {
             return None;
         }
         let path = self.current_file()?;
@@ -1290,9 +1365,11 @@ impl App {
             return;
         }
         let verb = if kind == OpKind::Copy { "Copy" } else { "Move" };
-        let mut target = self.panels[1 - self.active].panel.path().to_string_lossy().into_owned();
-        if !target.ends_with(MAIN_SEPARATOR) {
-            target.push(MAIN_SEPARATOR);
+        let folder = self.panels[1 - self.active].panel.path();
+        let separator = if address::is_remote(folder) { '/' } else { MAIN_SEPARATOR };
+        let mut target = address::text(folder);
+        if !target.ends_with(separator) {
+            target.push(separator);
         }
         let label = format!("{verb} {} to:", describe(&sources));
         let dialog = TransferDialog::new(kind, sources, label, &target);
@@ -1306,10 +1383,11 @@ impl App {
         }
         // A ZIP file has no Trash.
         let inside = self.in_archive();
-        let kind = if inside { OpKind::Delete } else { kind };
+        let remote = self.in_remote();
+        let kind = if inside || remote { OpKind::Delete } else { kind };
         const SHOWN: usize = 6;
         let mut lines = vec![if kind == OpKind::Trash {
-            format!("Move {} to the Trash?", describe(&sources))
+            format!("Move {} to the {TRASH}?", describe(&sources))
         } else {
             format!("Permanently delete {}? This can't be undone.", describe(&sources))
         }];
@@ -1322,13 +1400,16 @@ impl App {
             }
         }
         if inside {
-            lines.extend([String::new(), "A ZIP file has no Trash.".into()]);
+            lines.extend([String::new(), format!("A ZIP file has no {TRASH}.")]);
+        }
+        if remote {
+            lines.extend([String::new(), "Files on a server are deleted permanently.".into()]);
         }
         let permanent = kind == OpKind::Delete;
-        let label = if permanent { "Delete permanently" } else { "Move to Trash" };
+        let label = if permanent { "Delete permanently" } else { commands::MOVE_TO_TRASH };
         let hotkey = if permanent { 'd' } else { 't' };
         self.dialog = Some(Dialog::Choice(Choice {
-            title: if permanent { "Delete permanently" } else { "Trash" }.into(),
+            title: if permanent { "Delete permanently" } else { TRASH }.into(),
             lines,
             buttons: vec![
                 button(label, hotkey, Reply::Start(kind, sources)),
@@ -1346,7 +1427,7 @@ impl App {
     /// Shows the favorites and volumes, with the focus on a row or else on where the panel is.
     /// Doesn't look at the favorites' folders, because a file server that doesn't respond would
     /// block the menu.
-    fn open_places(&mut self, panel: usize, focus: Option<usize>) {
+    pub fn open_places(&mut self, panel: usize, focus: Option<usize>) {
         let mut problems = Vec::new();
         // Another tfm, or the user, may have changed them.
         let settings = self.config.as_ref().map(|path| {
@@ -1368,12 +1449,13 @@ impl App {
                 .max_by_key(|&i| volumes[i].path.as_os_str().len())
                 .map(|i| favorites.len() + i)
         };
-        let last = (favorites.len() + volumes.len()).saturating_sub(1);
+        let servers = favorites.len() + volumes.len();
         let focus = focus
             .or_else(|| favorites.iter().position(|f| expand_home(&f.path) == here))
+            .or_else(|| address::is_remote(here).then_some(servers))
             .or_else(volume)
             .unwrap_or(0)
-            .min(last);
+            .min(servers);
         self.dialog = Some(Dialog::Places(Places { panel, favorites, volumes, focus, problems }));
     }
 
@@ -1384,11 +1466,12 @@ impl App {
                 self.active = panel;
                 self.open_dir(&path);
             }
+            PlacesAction::Servers => self.open_servers(panel, true, None),
             PlacesAction::Add => {
                 let path = self.panels[panel].panel.path().to_path_buf();
                 let Some(text) = shorten_home(&path) else {
                     let text = "This folder's name can't be saved in the settings.";
-                    return self.message("Error", format!("{}\n{text}", display(path.as_os_str())));
+                    return self.message("Error", format!("{}\n{text}", address::show(&path)));
                 };
                 self.change_favorites(panel, |list| {
                     let known = list.iter().position(|f| expand_home(&f.path) == path);
@@ -1473,7 +1556,11 @@ impl App {
 
     fn open_settings(&mut self) {
         let before = self.theme.clone();
-        self.dialog = Some(Dialog::Settings(Settings { focus: SettingsFocus::Theme, before }));
+        self.dialog = Some(Dialog::Settings(Settings {
+            focus: SettingsFocus::Theme,
+            before,
+            check_for_updates: self.check_for_updates,
+        }));
     }
 
     /// Goes through the terminal's own colours and then all themes, around the end.
@@ -1486,17 +1573,26 @@ impl App {
         self.theme = next.checked_sub(1).map(|i| themes[i].clone());
     }
 
-    fn save_settings(&mut self) {
+    fn save_settings(&mut self, check_for_updates: bool) {
+        let changed =
+            std::mem::replace(&mut self.check_for_updates, check_for_updates) != check_for_updates;
+        if !check_for_updates {
+            self.updates.stop_announcing();
+        }
         let name = self.theme.as_ref().map_or(theme::TERMINAL, |t| &t.name);
-        if let Err(text) = self.save(|path| config::save_theme(path, name)) {
-            self.message("Error", format!("{text}\nThe theme stays until you quit tfm."));
+        let result = self.save(|path| {
+            config::save_theme(path, name)?;
+            if changed { config::save_check_for_updates(path, check_for_updates) } else { Ok(()) }
+        });
+        if let Err(text) = result {
+            self.message("Error", format!("{text}\nThe settings stay until you quit TFM."));
         }
     }
 
     /// Changes the configuration file, or returns what to tell the user.
-    fn save(&self, change: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    pub fn save(&self, change: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
         let (place, result) = match &self.config {
-            Some(path) => (display(path.as_os_str()), change(path)),
+            Some(path) => (address::show(path), change(path)),
             None => ("The settings".into(), Err("tfm can't tell where your folder is".into())),
         };
         result.map_err(|e| format!("{place}\nNot saved: {e}."))
@@ -1506,18 +1602,34 @@ impl App {
 
     fn dialog_key(&mut self, key: KeyEvent) -> Option<Effect> {
         match self.dialog.as_mut()? {
-            Dialog::Help { scroll } => match key.code {
-                KeyCode::Up => *scroll = scroll.saturating_sub(1),
-                KeyCode::Down => *scroll += 1,
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                KeyCode::PageDown => *scroll += 10,
-                _ => self.dialog = None,
-            },
             Dialog::Opening => {
                 if key.code == KeyCode::Esc {
                     self.stop_opening();
                 }
             }
+            Dialog::Connecting => {
+                if key.code == KeyCode::Esc {
+                    self.stop_trip();
+                }
+            }
+            Dialog::CheckingUpdates => {
+                if key.code == KeyCode::Esc {
+                    self.dialog = None;
+                }
+            }
+            Dialog::Secret(d) => match key.code {
+                KeyCode::Esc => self.stop_trip(),
+                KeyCode::Enter => {
+                    let (secret, save) = (Secret(d.input.text().into()), d.save);
+                    self.answer_server(secret, save);
+                }
+                KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
+                    d.save = d.save.map(|save| !save);
+                }
+                _ => {
+                    d.input.key(key);
+                }
+            },
             Dialog::Progress(id) => {
                 let id = *id;
                 let unpacking = self.job(id).is_some_and(|r| r.unpacked.is_some());
@@ -1541,8 +1653,9 @@ impl App {
                 None => {}
                 Some(SettingsAction::Theme { back }) => self.next_theme(back),
                 Some(SettingsAction::Save) => {
+                    let check_for_updates = settings.check_for_updates;
                     self.dialog = None;
-                    self.save_settings();
+                    self.save_settings(check_for_updates);
                 }
                 Some(SettingsAction::Cancel) => {
                     self.theme = settings.before.take();
@@ -1555,11 +1668,30 @@ impl App {
                     return self.reply(reply);
                 }
             }
+            Dialog::Palette(palette) => match palette.key(key) {
+                None => {}
+                Some(PaletteAction::Close) => self.dialog = None,
+                Some(PaletteAction::Run(action)) => {
+                    self.dialog = None;
+                    return self.act(action);
+                }
+            },
             Dialog::Places(places) => {
                 let panel = places.panel;
                 if let Some(action) = places.key(key) {
                     self.dialog = None;
                     self.places_action(panel, action);
+                }
+            }
+            Dialog::Servers(servers) => {
+                let (panel, from_places) = (servers.panel, servers.from_places);
+                if let Some(action) = servers.key(key) {
+                    self.servers_action(panel, from_places, action);
+                }
+            }
+            Dialog::ServerForm(form) => {
+                if let Some(action) = form.key(key) {
+                    self.form_action(action);
                 }
             }
             Dialog::Transfer(d) => match d.key(key) {
@@ -1569,6 +1701,10 @@ impl App {
                     let text = d.target.text().to_string();
                     let zip = d.zip;
                     let path = self.typed_destination(&text).and_then(|path| {
+                        if zip && address::is_remote(&path) {
+                            let text = "tfm can't create a ZIP file on a server.";
+                            return Err(text.into());
+                        }
                         if zip && self.is_in_archive(&path, &text) {
                             return Err("tfm can't create a ZIP file inside another one.".into());
                         }
@@ -1633,13 +1769,24 @@ impl App {
     fn reply(&mut self, reply: Reply) -> Option<Effect> {
         match reply {
             // For a job's question this means "later": it stays in the background.
+            Reply::Close if self.server_asks() => self.stop_trip(),
             Reply::Close => {}
+            Reply::RemoveServer(server) => self.remove_server(&server),
+            Reply::Servers { panel, from_places, name } => {
+                self.open_servers(panel, from_places, Some(&name));
+            }
+            Reply::TrustServer => self.answer_server(Secret("yes".into()), None),
+            Reply::Update(version) => return self.install_update(version),
+            Reply::GitStage(root, section, files) => self.stage_or_unstage(root, section, files),
+            Reply::GitCommitAll => return self.commit(true),
+            Reply::GitPublish(remote) => return self.publish(&remote),
             Reply::Quit => return Some(Effect::Quit),
             Reply::Sort(key) => self.panel_mut().sort_by(key),
             Reply::Start(kind, sources) => {
                 self.start_job(Request { kind, sources, destination: None }, None);
             }
             Reply::Answer(id, answer) => self.answer(id, answer),
+            Reply::Reconnect(id, server) => self.connect_then(&server, AfterConnecting::Retry(id)),
             Reply::AskName(id) => {
                 let question = self.job(id).and_then(|r| r.question.as_ref());
                 let taken = question.and_then(|q| match q {
@@ -1693,17 +1840,17 @@ impl App {
             _ if text.is_empty() => return,
             _ => {}
         }
-        let base = self.panel().path().to_path_buf();
         match d.purpose {
             Purpose::Rename(source) => match self.typed_destination(&text) {
                 Ok(path) => self.transfer(OpKind::Move, vec![source], &text, path),
                 Err(problem) => self.message("Error", problem),
             },
             Purpose::MakeDir => {
-                let path = base.join(expand_home(&text));
-                let path = self.without_dots(path);
-                if self.files.is_inside(&path) {
-                    if self.files.metadata(&path, false).is_ok() {
+                let path = self.without_dots(self.place(&text));
+                let remote = address::is_remote(&path);
+                if remote || self.files.is_inside(&path) {
+                    // For a server, the operation finds out.
+                    if !remote && self.files.metadata(&path, false).is_ok() {
                         return self.message("Error", "This name already exists.");
                     }
                     let request =
@@ -1747,14 +1894,17 @@ impl App {
             |p: Option<&std::ffi::OsStr>| p.unwrap_or_default().to_string_lossy().into_owned();
         let stem = part(path.file_stem());
         let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        (2u32..)
-            .map(|n| format!("{stem} ({n}){ext}"))
-            .find(|name| self.files.metadata(&path.with_file_name(name), false).is_err())
-            .unwrap_or(stem)
+        // Asking a server could take long, but a panel may show what is there.
+        let shown = self.panels.iter().find(|v| Some(v.panel.path()) == path.parent());
+        let taken = |name: &str| match address::is_remote(path) {
+            true => shown.is_some_and(|v| v.panel.has(name.as_ref())),
+            false => self.files.metadata(&path.with_file_name(name), false).is_ok(),
+        };
+        (2u32..).map(|n| format!("{stem} ({n}){ext}")).find(|name| !taken(name)).unwrap_or(stem)
     }
 
     /// Moves the cursor to a new folder, or to the one that holds it, if the panel shows it.
-    fn move_to_new(&mut self, path: &Path) {
+    pub fn move_to_new(&mut self, path: &Path) {
         let base = self.panel().path().to_path_buf();
         if let Some(name) = path.strip_prefix(&base).ok().and_then(|p| p.iter().next()) {
             self.panel_mut().move_to_name(name);
@@ -1771,8 +1921,7 @@ impl App {
         if text.is_empty() {
             return Err("Type a destination.".into());
         }
-        let path = self.panel().path().join(expand_home(text));
-        Ok(self.without_dots(path))
+        Ok(self.without_dots(self.place(text)))
     }
 
     fn start_transfer(&mut self, d: TransferDialog, text: &str, path: PathBuf) {
@@ -1791,6 +1940,14 @@ impl App {
 
     /// Decides whether the typed destination is a folder to put things in or a new name.
     fn destination(&self, text: &str, path: PathBuf, sources: &[PathBuf]) -> Destination {
+        if address::is_remote(&path) {
+            // The operation looks at the server.
+            return match sources {
+                [one] if *one == path => Destination::Exact(path),
+                [_] if !text.ends_with(std::path::is_separator) => Destination::Typed(path),
+                _ => Destination::Into(path),
+            };
+        }
         let single = match sources {
             // "photos" to "Photos" finds the folder itself, but means its new name.
             [one] if *one == path || self.platform.same_file(one, &path) => {
@@ -1939,6 +2096,9 @@ pub fn expand_home(text: &str) -> PathBuf {
 
 /// The opposite of [`expand_home`], or `None` if the path isn't text.
 fn shorten_home(path: &Path) -> Option<String> {
+    if address::is_remote(path) {
+        return path.to_str().map(|_| address::text(path));
+    }
     let below = home().and_then(|home| Some(path.strip_prefix(home).ok()?.to_path_buf()));
     match below {
         Some(p) if p.as_os_str().is_empty() => Some("~".into()),
@@ -1948,7 +2108,7 @@ fn shorten_home(path: &Path) -> Option<String> {
 }
 
 /// Resolves "." and ".." by text, as the shell's `cd` does.
-fn normalize(path: &Path) -> PathBuf {
+pub fn normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in path.components() {

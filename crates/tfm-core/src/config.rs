@@ -1,6 +1,7 @@
 //! The configuration file. tfm changes only its own settings in it, and leaves alone a file that
 //! it can't read.
 
+use crate::sftp::address;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,13 +13,24 @@ use toml_edit::{
 pub struct Config {
     /// The name of the theme.
     pub theme: Option<String>,
+    /// Whether to ask GitHub regularly for a new version.
+    pub check_for_updates: bool,
+    /// Whether the Git panel shows changed files as a tree.
+    pub git_tree: bool,
     /// In the user's order.
     pub favorites: Vec<Favorite>,
+    pub servers: Vec<Server>,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { theme: None, favorites: vec![Favorite::new("~".into())] }
+        Config {
+            theme: None,
+            check_for_updates: true,
+            git_tree: true,
+            favorites: vec![Favorite::new("~".into())],
+            servers: Vec::new(),
+        }
     }
 }
 
@@ -42,15 +54,44 @@ impl Favorite {
     }
 }
 
+/// A server for SFTP, or tfm's own settings for one of the user's ssh configuration. What is `None`
+/// is up to ssh.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Server {
+    /// The name in paths. `None` for a server of the ssh configuration, which has one there.
+    pub id: Option<String>,
+    pub host: String,
+    /// What the user sees.
+    pub name: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub key: Option<String>,
+    /// The folder to begin in.
+    pub start: Option<String>,
+}
+
+impl Server {
+    /// The name in paths.
+    pub fn address(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.host)
+    }
+
+    pub fn title(&self) -> &str {
+        self.name.as_deref().unwrap_or(self.address())
+    }
+}
+
+/// The folder in an environment variable.
+pub(crate) fn folder_from(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
 /// Where the file is, unless the system doesn't say where the user's folder is.
 pub fn default_path() -> Option<PathBuf> {
-    let folder = |name: &str| {
-        std::env::var_os(name).map(PathBuf::from).filter(|p: &PathBuf| p.is_absolute())
-    };
     let base = if cfg!(windows) {
-        folder("APPDATA")
+        folder_from("APPDATA")
     } else {
-        folder("XDG_CONFIG_HOME").or_else(|| Some(folder("HOME")?.join(".config")))
+        folder_from("XDG_CONFIG_HOME").or_else(|| Some(folder_from("HOME")?.join(".config")))
     };
     Some(base?.join("tfm").join("config.toml"))
 }
@@ -58,7 +99,13 @@ pub fn default_path() -> Option<PathBuf> {
 /// Reads the settings. Without a file, all have their defaults.
 pub fn load(path: &Path) -> Result<Config, String> {
     let file = read(path)?;
-    let mut config = Config { theme: theme(&file)?, ..Config::default() };
+    let mut config = Config { theme: theme(&file)?, servers: servers(&file)?, ..Config::default() };
+    if let Some(check) = on_or_off(&file, UPDATES)? {
+        config.check_for_updates = check;
+    }
+    if let Some(tree) = on_or_off(&file, GIT_TREE)? {
+        config.git_tree = tree;
+    }
     if let Some(favorites) = favorites(&file)? {
         config.favorites = favorites;
     }
@@ -76,13 +123,41 @@ pub fn save_theme(path: &Path, name: &str) -> Result<(), String> {
     let mut file = read(path)?;
     // Something else under this name may be the user's work as well.
     theme(&file)?;
-    let mut value = Value::from(name);
-    if let Some(old) = file.get("theme").and_then(Item::as_value) {
-        // Spaces and a comment around the old value.
+    set(&mut file, "theme", name.into());
+    write(path, &file.to_string()).map_err(|e| e.to_string())
+}
+
+const UPDATES: &str = "check_for_updates";
+const GIT_TREE: &str = "git_tree";
+
+fn on_or_off(file: &DocumentMut, key: &str) -> Result<Option<bool>, String> {
+    let Some(item) = file.get(key) else { return Ok(None) };
+    item.as_bool().map(Some).ok_or(format!("{key} must be true or false"))
+}
+
+fn save_on_or_off(path: &Path, key: &str, on: bool) -> Result<(), String> {
+    let mut file = read(path)?;
+    on_or_off(&file, key)?;
+    set(&mut file, key, on.into());
+    write(path, &file.to_string()).map_err(|e| e.to_string())
+}
+
+/// Saves whether to look for new versions, as `save_theme` does the theme.
+pub fn save_check_for_updates(path: &Path, on: bool) -> Result<(), String> {
+    save_on_or_off(path, UPDATES, on)
+}
+
+/// Saves whether the Git panel shows a tree.
+pub fn save_git_tree(path: &Path, on: bool) -> Result<(), String> {
+    save_on_or_off(path, GIT_TREE, on)
+}
+
+/// Sets a value, and keeps the spaces and the comment around the old one.
+fn set(file: &mut DocumentMut, key: &str, mut value: Value) {
+    if let Some(old) = file.get(key).and_then(Item::as_value) {
         *value.decor_mut() = old.decor().clone();
     }
-    file["theme"] = Item::Value(value);
-    write(path, &file.to_string()).map_err(|e| e.to_string())
+    file[key] = Item::Value(value);
 }
 
 /// The favorites, or `None` if the user never changed them.
@@ -106,7 +181,7 @@ fn favorite(entry: &dyn TableLike) -> Result<Favorite, String> {
     let below_home = path.strip_prefix('~');
     let in_home =
         below_home.is_some_and(|p| p.is_empty() || p.starts_with(std::path::is_separator));
-    if !in_home && !Path::new(path).is_absolute() {
+    if !in_home && !Path::new(path).is_absolute() && !address::is_remote(Path::new(path)) {
         return Err(format!("the favorite \"{path}\" must be a full path"));
     }
     let mut favorite = Favorite::new(path.into());
@@ -283,6 +358,126 @@ fn changed_array(old: &Array, list: &[Favorite], sources: &[Option<usize>]) -> A
     array
 }
 
+fn servers(file: &DocumentMut) -> Result<Vec<Server>, String> {
+    match file.get("servers") {
+        None => Ok(Vec::new()),
+        Some(Item::ArrayOfTables(tables)) => tables.iter().map(server).collect(),
+        Some(_) => Err("servers must be written as [[servers]]".into()),
+    }
+}
+
+fn server(table: &Table) -> Result<Server, String> {
+    let text = |key: &str| match table.get(key) {
+        None => Ok(None),
+        Some(item) => match item.as_str() {
+            Some(text) => Ok(Some(text.to_string()).filter(|t| !t.is_empty())),
+            None => Err(format!("a server's {key} must be in quotes")),
+        },
+    };
+    let host = text("host")?.ok_or("servers must have a host")?;
+    let id = text("id")?;
+    for name in [Some(&host), id.as_ref()].into_iter().flatten() {
+        if !address::is_server_name(name) {
+            return Err(format!("\"{}\" can't be a server", name.escape_debug()));
+        }
+    }
+    let port = match table.get("port") {
+        None => None,
+        Some(item) => {
+            let port = item.as_integer().and_then(|n| u16::try_from(n).ok()).filter(|n| *n > 0);
+            Some(port.ok_or("a server's port must be a number from 1 to 65535")?)
+        }
+    };
+    let (name, user, key, start) = (text("name")?, text("user")?, text("key")?, text("start")?);
+    Ok(Server { id, host, name, user, port, key, start })
+}
+
+/// Changes the servers. Reads the file again first, because another tfm may have changed them. What
+/// else the file has for a server stays with it.
+pub fn change_servers(path: &Path, change: impl FnOnce(&mut Vec<Server>)) -> Result<(), String> {
+    let mut file = read(path)?;
+    let old = servers(&file)?;
+    let mut list = old.clone();
+    change(&mut list);
+    if list == old {
+        return Ok(());
+    }
+    let mut tables = match file.get_mut("servers") {
+        Some(Item::ArrayOfTables(tables)) => std::mem::take(tables),
+        _ => ArrayOfTables::new(),
+    };
+    // Those that are gone, from the end so that the others keep their numbers.
+    for i in (0..old.len()).rev() {
+        if !list.iter().any(|s| s.address() == old[i].address()) {
+            tables.remove(i);
+        }
+    }
+    for new in &list {
+        let there = |t: &Table| server(t).is_ok_and(|s| s.address() == new.address());
+        if let Some(table) = tables.iter_mut().find(|t| there(t)) {
+            update_server(table, new);
+        } else {
+            let mut table = Table::new();
+            // Right behind the last one, and not at the end of the file.
+            let last = tables.iter().last().and_then(Table::position);
+            table.set_position(last);
+            table.decor_mut().set_prefix(if last.is_some() || !file.is_empty() {
+                "\n"
+            } else {
+                ""
+            });
+            update_server(&mut table, new);
+            tables.push(table);
+        }
+    }
+    if tables.is_empty() {
+        file.remove("servers");
+    } else {
+        file["servers"] = Item::ArrayOfTables(tables);
+    }
+    write(path, &file.to_string()).map_err(|e| e.to_string())
+}
+
+/// Writes what is different into a server's entry.
+fn update_server(table: &mut Table, new: &Server) {
+    let text = |value: &Option<String>| value.as_deref().map(Value::from);
+    let port = new.port.map(|n| Value::from(i64::from(n)));
+    for (key, value) in [
+        ("id", text(&new.id)),
+        ("host", Some(Value::from(&*new.host))),
+        ("name", text(&new.name)),
+        ("port", port),
+        ("user", text(&new.user)),
+        ("key", text(&new.key)),
+        ("start", text(&new.start)),
+    ] {
+        let Some(mut value) = value else {
+            table.remove(key);
+            continue;
+        };
+        match table.get(key).and_then(Item::as_value) {
+            Some(old) if old.as_str().is_some() && old.as_str() == value.as_str() => continue,
+            Some(old) if old.as_integer().is_some() && old.as_integer() == value.as_integer() => {
+                continue;
+            }
+            Some(old) => *value.decor_mut() = old.decor().clone(),
+            None => {}
+        }
+        table.insert(key, Item::Value(value));
+    }
+}
+
+/// A name for the paths of a new server, that none of the `taken` ones has.
+pub fn new_id(name: &str, taken: &[&str]) -> String {
+    let plain = |c: char| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' };
+    let id: String = name.to_ascii_lowercase().chars().map(plain).collect();
+    let parts: Vec<_> = id.split('-').filter(|p| !p.is_empty()).collect();
+    let id = if parts.is_empty() { "server".into() } else { parts.join("-") };
+    let numbered = (2u32..).map(|n| format!("{id}-{n}"));
+    let free = |id: &String| address::is_server_name(id) && !taken.contains(&&**id);
+    std::iter::once(id.clone()).chain(numbered).find(free).unwrap_or(id)
+}
+
 fn read(path: &Path) -> Result<DocumentMut, String> {
     match fs::read_to_string(path) {
         Ok(text) => text.parse().map_err(|e: toml_edit::TomlError| {
@@ -297,7 +492,7 @@ fn read(path: &Path) -> Result<DocumentMut, String> {
 }
 
 /// Replaces the file in one step, so that it is never half written.
-fn write(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write(path: &Path, text: &str) -> io::Result<()> {
     // The file may be a link, for example into a folder with all the user's settings.
     let path = match fs::canonicalize(path) {
         Ok(real) => real,
@@ -308,7 +503,8 @@ fn write(path: &Path, text: &str) -> io::Result<()> {
     };
     let folder = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(folder)?;
-    let tmp = folder.join(format!(".config.toml.{}.tmp", std::process::id()));
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = folder.join(format!(".{name}.{}.tmp", std::process::id()));
     let written = fs::write(&tmp, text).and_then(|()| {
         if let Ok(old) = path.metadata() {
             fs::set_permissions(&tmp, old.permissions())?;
@@ -347,6 +543,24 @@ mod tests {
         fs::write(&path, "[later]\nx = 1\n").unwrap();
         save_theme(&path, "Nord").unwrap();
         assert_eq!(load(&path).unwrap().theme.as_deref(), Some("Nord"));
+    }
+
+    #[test]
+    fn checks_for_updates_unless_told_not_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(load(&path).unwrap().check_for_updates);
+        fs::write(&path, "check_for_updates = true # mine\n").unwrap();
+        save_check_for_updates(&path, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "check_for_updates = false # mine\n");
+        assert!(!load(&path).unwrap().check_for_updates);
+        fs::write(&path, "check_for_updates = \"no\"\n").unwrap();
+        assert_eq!(load(&path).unwrap_err(), "check_for_updates must be true or false");
+        assert!(save_check_for_updates(&path, false).is_err());
+        fs::write(&path, "").unwrap();
+        assert!(load(&path).unwrap().git_tree);
+        save_git_tree(&path, false).unwrap();
+        assert!(!load(&path).unwrap().git_tree);
     }
 
     #[test]
@@ -521,5 +735,108 @@ mod tests {
     fn names_favorites_after_their_folder() {
         let name = |path: &str| Favorite::new(path.into()).name;
         assert_eq!(["~", "~/", "/", "~/a/b/"].map(name), ["Home", "Home", "/", "b"]);
+    }
+
+    #[test]
+    fn a_favorite_can_be_on_a_server() {
+        let (_dir, path) = config("favorites = [{ path = \"sftp://web/var/www\" }]\n");
+        assert_eq!(names(&path), ["www"]);
+        assert_eq!(Favorite::new("sftp://web".into()).name, "web");
+    }
+
+    const SERVERS: &str = "\
+# Mine
+[[servers]]
+host = \"nas\" # a Host
+name = \"Backup\"
+start = \"/volume1/photos\"
+later = 1
+
+[[servers]]
+id = \"customer\"
+host = \"203.0.113.7\"
+port = 2222
+user = \"ftpuser\"
+key = \"~/.ssh/customer\"
+
+[other]
+x = 1
+";
+
+    #[test]
+    fn servers_round_trip() {
+        let (_dir, path) = config(SERVERS);
+        let servers = load(&path).unwrap().servers;
+        let some = |s: &str| Some(s.to_string());
+        let nas = Server {
+            host: "nas".into(),
+            name: some("Backup"),
+            start: some("/volume1/photos"),
+            ..Server::default()
+        };
+        let customer = Server {
+            id: some("customer"),
+            host: "203.0.113.7".into(),
+            port: Some(2222),
+            user: some("ftpuser"),
+            key: some("~/.ssh/customer"),
+            ..Server::default()
+        };
+        assert_eq!(servers, [nas, customer]);
+        assert_eq!((servers[0].address(), servers[0].title()), ("nas", "Backup"));
+        assert_eq!((servers[1].address(), servers[1].title()), ("customer", "customer"));
+
+        change_servers(&path, |_| {}).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), SERVERS);
+        change_servers(&path, |all| {
+            all[0].start = Some("/x".into());
+            all[1].port = None;
+            all.push(Server { host: "web".into(), user: Some("me".into()), ..Server::default() });
+        })
+        .unwrap();
+        let changed = SERVERS
+            .replace("/volume1/photos", "/x")
+            .replace("port = 2222\n", "")
+            .replace("\n[other]", "\n[[servers]]\nhost = \"web\"\nuser = \"me\"\n\n[other]");
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    }
+
+    #[test]
+    fn removing_servers() {
+        let (_dir, path) = config(SERVERS);
+        change_servers(&path, |all| drop(all.remove(0))).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("nas") && text.contains("[[servers]]\nid = \"customer\""), "{text}");
+        change_servers(&path, Vec::clear).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("servers") && text.contains("[other]\nx = 1"), "{text}");
+        assert!(load(&path).unwrap().servers.is_empty());
+    }
+
+    #[test]
+    fn rejects_wrong_servers() {
+        let long = "[[servers]]\nhost = \"a\"\n";
+        for wrong in [
+            "servers = 5\n".to_string(),
+            "[[servers]]\nname = \"x\"\n".into(),
+            "[[servers]]\nhost = \"-oProxyCommand=x\"\n".into(),
+            format!("{long}id = \"a/b\"\n"),
+            format!("{long}port = 0\n"),
+            format!("{long}port = 70000\n"),
+            format!("{long}user = 1\n"),
+        ] {
+            let (_dir, path) = config(&wrong);
+            assert!(load(&path).is_err(), "{wrong}");
+            assert!(change_servers(&path, Vec::clear).is_err(), "{wrong}");
+            assert_eq!(fs::read_to_string(&path).unwrap(), wrong);
+        }
+    }
+
+    #[test]
+    fn ids_are_unique() {
+        assert_eq!(new_id("My NAS", &[]), "my-nas");
+        assert_eq!(new_id("My NAS", &["my-nas", "my-nas-2"]), "my-nas-3");
+        assert_eq!(new_id("--\u{1f600}--", &[]), "server");
+        assert_eq!(new_id("203.0.113.7", &[]), "203.0.113.7");
     }
 }

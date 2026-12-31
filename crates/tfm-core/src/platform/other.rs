@@ -1,5 +1,4 @@
-//! Windows and everything else, on top of the standard library. Enough to build and test;
-//! proper Windows support comes after v1.
+//! Windows and everything else. What needs functions of Windows is in the modules beside this one.
 
 use super::{CopyProgress, Platform, Volume};
 use std::ffi::OsStr;
@@ -8,7 +7,10 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 #[cfg(windows)]
-use {super::windowed, std::process::Stdio};
+use {
+    super::{win, windowed},
+    std::process::Stdio,
+};
 
 pub struct Other;
 
@@ -21,18 +23,7 @@ fn is_program_name(path: &Path) -> bool {
 impl Platform for Other {
     fn volumes(&self) -> io::Result<Vec<Volume>> {
         #[cfg(windows)]
-        {
-            #[link(name = "kernel32")]
-            unsafe extern "system" {
-                safe fn GetLogicalDrives() -> u32;
-            }
-            // One bit for each letter.
-            let drives = GetLogicalDrives();
-            let letters = ('A'..='Z').enumerate().filter(|(i, _)| drives & (1 << i) != 0);
-            let volume =
-                |c| Volume { name: format!("{c}:"), path: format!("{c}:\\").into(), space: None };
-            Ok(letters.map(|(_, c)| volume(c)).collect())
-        }
+        return win::volumes();
         #[cfg(not(windows))]
         Ok(vec![Volume { name: "/".into(), path: "/".into(), space: None }])
     }
@@ -49,13 +40,39 @@ impl Platform for Other {
                 std::os::windows::fs::symlink_file(target, dst)
             };
         }
-        let copied = fs::copy(src, dst)?;
-        progress(copied);
+        #[cfg(windows)]
+        return win::copy_file(src, dst, progress);
+        #[cfg(not(windows))]
+        {
+            let copied = fs::copy(src, dst)?;
+            progress(copied);
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    fn copy_dir_metadata(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        win::copy_dir_metadata(src, dst)
+    }
+
+    #[cfg(not(windows))]
+    fn copy_dir_metadata(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
         Ok(())
     }
 
-    fn copy_dir_metadata(&self, _src: &Path, _dst: &Path) -> io::Result<()> {
-        Ok(())
+    #[cfg(windows)]
+    fn keep_metadata(&self, old: &Path, new: &Path) -> io::Result<()> {
+        win::keep_metadata(old, new)
+    }
+
+    #[cfg(windows)]
+    fn mark_origin(&self, archive: &Path, copy: &Path) -> io::Result<()> {
+        win::mark_origin(archive, copy)
+    }
+
+    #[cfg(windows)]
+    fn is_offline(&self, meta: &Metadata) -> bool {
+        win::is_offline(meta)
     }
 
     fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
@@ -65,10 +82,21 @@ impl Platform for Other {
         fs::rename(src, dst)
     }
 
+    #[cfg(windows)]
+    fn remove_dir(&self, path: &Path) -> io::Result<()> {
+        win::remove_dir(path)
+    }
+
+    #[cfg(windows)]
+    fn trash(&self, path: &Path) -> io::Result<()> {
+        super::recycle::recycle(path).map(drop)
+    }
+
+    #[cfg(not(windows))]
     fn trash(&self, _path: &Path) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "The Recycle Bin isn't supported on this system yet. Use Shift+F8 (or Ctrl+W) to delete permanently.",
+            "The Trash isn't supported on this system yet. Use Shift+F8 (or Ctrl+W) to delete permanently.",
         ))
     }
 
@@ -117,6 +145,10 @@ impl Platform for Other {
     }
 
     fn explain_error(&self, _path: &Path, error: &io::Error) -> String {
+        #[cfg(windows)]
+        if let Some(text) = win::explain(_path, error) {
+            return text.into();
+        }
         error.to_string()
     }
 

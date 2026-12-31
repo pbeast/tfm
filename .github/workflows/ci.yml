@@ -3,19 +3,62 @@ name: CI
 # `master` requires a branch to be up to date with it, so what a pull request tested is exactly what lands there. It runs
 # on `master` only for the cache: a pull request can use the compiled libraries of `master`, but not of another one.
 # The version bump is reported by version.yml.
+# Pull requests that change only documentation (README.md, LICENSE, docs/) aren't built or tested.
 on:
   pull_request:
   push:
     branches: [master]
+    paths-ignore: [README.md, LICENSE, docs/**]
 
 permissions:
   contents: read
+  pull-requests: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.look.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Look for changes in the code
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          code=true
+          if [ -n "$NUMBER" ]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/files.txt"
+            code=$(python3 scripts/bump_version.py code < "$RUNNER_TEMP/files.txt")
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  # `master` requires the checks of `test` and `build` by name, and a skipped matrix job doesn't report the names of its
+  # checks. So this reports them when there is nothing to test.
+  documentation-only:
+    needs: changes
+    if: needs.changes.outputs.code == 'false'
+    name: ${{ matrix.check }}
+    strategy:
+      matrix:
+        check: [test-macos, test-windows, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "Only documentation changed, so there is nothing to test."
+
   test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     # `master` requires these checks by name.
     name: ${{ matrix.check }}
     strategy:
@@ -48,6 +91,8 @@ jobs:
 
   # On its own, so that it runs at the same time as the tests.
   build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     # `master` requires these checks by name.
     name: ${{ matrix.check }}
     strategy:

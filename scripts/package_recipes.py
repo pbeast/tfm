@@ -66,7 +66,6 @@ def manifest(version: str, sums: dict[str, str]) -> str:
         "description": "Two-panel terminal file manager in the spirit of FAR",
         "homepage": HOMEPAGE,
         "license": "MIT",
-        "notes": "Windows support is early: the Recycle Bin isn't supported yet, so tfm can only delete permanently.",
         "architecture": {"64bit": {"url": url(version, WINDOWS), "hash": sums[WINDOWS]}},
         "bin": "tfm.exe",
     }

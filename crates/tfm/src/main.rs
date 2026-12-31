@@ -2,14 +2,22 @@
 
 mod app;
 mod archives;
+mod commands;
 mod dialog;
 mod draw;
+mod draw_git;
 mod format;
+mod git;
+mod git_tree;
 mod images;
 mod input;
 mod paint;
+mod palette;
 mod places;
+mod remote;
+mod servers;
 mod transfer;
+mod updates;
 
 use app::{App, Effect};
 use ratatui::DefaultTerminal;
@@ -33,14 +41,19 @@ use std::io::{self, Write, stdout};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
+use tfm_core::update;
 
 const USAGE: &str = "Usage: tfm [LEFT FOLDER] [RIGHT FOLDER]";
 
 fn main() -> ExitCode {
+    // ssh starts tfm to ask for a password.
+    if let Some(code) = tfm_core::sftp::askpass::answer_if_asked() {
+        return code;
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.first().and_then(|a| a.to_str()) {
         Some("-h" | "--help") => {
-            println!("{USAGE}\n\nPress F1 or Ctrl+G in tfm for the keys.");
+            println!("{USAGE}\n\nPress F1 in tfm for all commands and their keys.");
             return ExitCode::SUCCESS;
         }
         Some("-V" | "--version") => {
@@ -80,6 +93,7 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
     // In a remote session, the keyboard in use isn't this computer's.
     app.watch_shift = std::env::var_os("SSH_CONNECTION").is_none();
     app.configure(tfm_core::config::default_path());
+    app.start_updates(update::default_state_path(), update::now, update::fetch_latest);
 
     ignore_interrupts();
     // If tfm panics, ratatui restores the screen and then calls this hook for the rest.
@@ -95,8 +109,12 @@ fn start(args: Vec<PathBuf>) -> io::Result<()> {
     ratatui::restore();
     if !app.jobs.is_empty() {
         println!("Cancelling running operations…");
+        app.finish(Duration::from_secs(5));
     }
-    result
+    if let Some(text) = result? {
+        println!("{text}");
+    }
+    Ok(())
 }
 
 /// Asks the terminal to report pastes, the focus, the mouse, and Ctrl+I as something else than Tab.
@@ -137,7 +155,8 @@ fn ignore_interrupts() {
     }
 }
 
-fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
+/// Returns what to tell the user after quitting.
+fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<Option<String>> {
     loop {
         if app.preview.is_some() {
             app.images.detect();
@@ -177,7 +196,14 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
         }
         match effect {
             None => {}
-            Some(Effect::Quit) => return Ok(()),
+            Some(Effect::Quit) => return Ok(None),
+            Some(Effect::QuitWith(text)) => return Ok(Some(text)),
+            Some(Effect::Update { title, command, program, version }) => {
+                let folder = app.panel().path().display().to_string();
+                on_normal_screen(terminal, || run_command(&folder, &title, command))?;
+                app.reload();
+                app.update_finished(version, update::version_of(&program));
+            }
             Some(Effect::ShowOutput) => on_normal_screen(terminal, || {
                 enable_raw_mode()?;
                 wait_for_key()
@@ -186,6 +212,17 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
                 let folder = app.panel().path().display().to_string();
                 on_normal_screen(terminal, || run_command(&folder, &title, command))?;
                 app.reload();
+            }
+            Some(Effect::Git { title, commands, button }) => {
+                let folder = app.panel().path().display().to_string();
+                let mut ok = false;
+                on_normal_screen(terminal, || {
+                    println!("{folder}> {title}");
+                    ok = run_all(commands)?;
+                    Ok(())
+                })?;
+                app.reload();
+                app.git_finished(button, ok);
             }
             Some(Effect::Edit(mut command)) => {
                 let mut result = None;
@@ -245,11 +282,30 @@ fn on_normal_screen(
 
 fn run_command(folder: &str, title: &str, mut command: Command) -> io::Result<()> {
     println!("{folder}> {title}");
-    let outcome = match command.status() {
-        Ok(s) if s.success() => "Done".to_string(),
-        Ok(s) => format!("Ended with {s}"),
-        Err(e) => format!("Can't run: {e}"),
-    };
+    wait_after(&outcome(&mut command).err().unwrap_or_else(|| "Done".into()))
+}
+
+/// Runs commands until one fails, and then waits for a key. Returns whether all worked.
+fn run_all(commands: Vec<Command>) -> io::Result<bool> {
+    for mut command in commands {
+        if let Err(problem) = outcome(&mut command) {
+            wait_after(&problem)?;
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn outcome(command: &mut Command) -> Result<(), String> {
+    match command.status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("Ended with {s}")),
+        Err(e) => Err(format!("Can't run: {e}")),
+    }
+}
+
+/// Lets the user read what a command wrote.
+fn wait_after(outcome: &str) -> io::Result<()> {
     print!("\n\x1b[7m {outcome} · press any key \x1b[0m");
     stdout().flush()?;
     enable_raw_mode()?;
