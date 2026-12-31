@@ -11,6 +11,9 @@ repository.workspace = true
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+# Without "svgz", which unpacks without a limit.
+resvg = { version = "0.51", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts", "text"] }
+
 sha2 = "0.10"
 unicode-normalization = "0.1"
 x509-parser = "0.18"

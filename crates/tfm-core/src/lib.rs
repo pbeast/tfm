@@ -18,6 +18,7 @@ pub mod render;
 pub mod secrets;
 pub mod sftp;
 pub mod store;
+pub mod svg;
 pub mod theme;
 pub mod update;
 pub mod viewer;

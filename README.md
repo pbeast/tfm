@@ -26,7 +26,7 @@ so you can still run any command.
   there stays intact. Deleted files go to the Trash, or to the
   Recycle Bin on Windows.
 - **See what's in a file without opening it.** Press Ctrl+Q, and the other panel shows the file under the cursor: text,
-  code in colour, formatted Markdown or a picture. For a folder, it shows the total size.
+  code in colour, formatted Markdown or a picture, also from an SVG file. For a folder, it shows the total size.
 - **Use ZIP files like folders.** Press Enter on one to look inside, and copy files in or out. You can also create ZIP
   files, with a password if you like.
 - **Work with files on a server.** Open an SFTP server in one panel and copy between it and your computer. Your existing
@@ -102,8 +102,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
   it. The first nine have the keys 1 to 9. `0` opens the SFTP servers: there, Enter connects, `+` adds a server, `-`
   disconnects, F4 changes or saves one, and F8 removes it.
 - **Command line:** Enter runs the command. `cd sftp://name/folder` opens a folder on a server, and `cd ~` comes back.
-- **Viewer** (F3): F2 or `w` wraps lines, F4 or `h` shows bytes, F5 or `r` switches between source and rendered Markdown, F7
-  or `/` searches, `n` finds the next match, and Esc or `q` closes it.
+- **Viewer** (F3): F2 or `w` wraps lines, F4 or `h` shows bytes, F5 or `r` switches between source and rendered view of
+  Markdown and SVG files, F7 or `/` searches, `n` finds the next match, and Esc or `q` closes it.
 - **Mouse:** click to move, double-click to open, right-click to select, and drag with the right button to select several.
   The F-keys, dialog buttons and the sort order in a panel's corner can be clicked. To select text, hold Shift, Option
   or Fn, depending on the terminal.
@@ -154,6 +154,7 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **New versions:** every few hours, TFM asks GitHub whether there is one, and tells you. It sends nothing about you or
   your files. You can turn this off with Shift+F9. To update, press F1 and choose "Update TFM".
 - **Pictures** need a terminal that can show them, such as Ghostty, iTerm2, kitty or WezTerm.
+  In others, SVG files are shown as source.
 
 ## Licence
 
