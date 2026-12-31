@@ -621,3 +621,70 @@ fn respects_that_new_files_are_hidden() {
         assert_eq!(r.files(Section::Changes), ["U new.txt"]);
     }
 }
+
+#[test]
+fn a_diff_shows_names_as_they_are() {
+    let r = Repository::with_commit();
+    r.commit("日本.txt", "a\n");
+    r.write("日本.txt", "b\n");
+    let changes = r.status().changes;
+    let diff = git::diff(&r.root(), &changes[0], Section::Changes, &GO_ON).unwrap();
+    let diff = String::from_utf8(diff).unwrap();
+    assert!(diff.contains("+++ b/日本.txt\n"), "{diff}");
+}
+
+#[test]
+fn knows_the_commit_of_the_upstream() {
+    let r = Repository::with_remote();
+    let before = r.status();
+    assert_eq!(before.upstream_oid, before.oid);
+    // Someone replaces the latest commit.
+    let clone = r.clone();
+    run(&clone, &["commit", "--quiet", "--amend", "--message", "rewritten"]);
+    run(&clone, &["push", "--quiet", "--force"]);
+    r.fetch().unwrap();
+    let first = r.status();
+    run(&clone, &["commit", "--quiet", "--amend", "--message", "again"]);
+    run(&clone, &["push", "--quiet", "--force"]);
+    r.fetch().unwrap();
+    let second = r.status();
+    assert_eq!(first.upstream, second.upstream);
+    assert_ne!(first.upstream_oid, second.upstream_oid);
+    r.git(&["branch", "--quiet", "--unset-upstream"]);
+    assert_eq!(r.status().upstream_oid, None);
+}
+
+#[test]
+fn a_submodule_with_changes_only_inside() {
+    let r = Repository::with_remote();
+    let add = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "../remote", "m"];
+    r.git(&add);
+    r.git(&["commit", "--quiet", "--message", "module"]);
+    r.settings(&r.root().join("m"));
+    r.write("m/a.txt", "changed\n");
+    assert!(r.file(Section::Changes, "m").only_inside);
+    r.write("m/new.txt", "new\n");
+    assert!(r.file(Section::Changes, "m").only_inside);
+    // With another commit, there is something to stage.
+    run(&r.root().join("m"), &["commit", "--quiet", "--all", "--message", "inside"]);
+    assert!(!r.file(Section::Changes, "m").only_inside);
+    r.stage("m");
+    assert!(!r.file(Section::Staged, "m").only_inside);
+    assert!(r.file(Section::Changes, "m").only_inside, "the new file");
+}
+
+#[test]
+fn unstaging_a_copy_leaves_the_original_staged() {
+    let r = Repository::new();
+    r.git(&["config", "status.renames", "copies"]);
+    let text = "one\ntwo\nthree\nfour\nfive\n";
+    r.commit("a.txt", text);
+    r.write("a.txt", &format!("{text}six\n"));
+    r.write("copy.txt", text);
+    r.git(&["add", "--all"]);
+    assert!(r.git(&["status", "--porcelain=v2"]).contains(" C100 "), "git sees a copy");
+    assert_eq!(r.files(Section::Staged), ["M a.txt", "A copy.txt"]);
+    r.unstage("copy.txt");
+    assert_eq!(r.files(Section::Staged), ["M a.txt"]);
+    assert_eq!(r.files(Section::Changes), ["U copy.txt"]);
+}

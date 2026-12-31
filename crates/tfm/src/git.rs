@@ -93,10 +93,40 @@ impl Drop for Work {
 }
 
 /// What the history and pull requests depend on: the branch, its commit and how it compares with its upstream.
-type Point = (Head, Option<String>, Upstream);
+type Point = (Head, Option<String>, Upstream, Option<String>);
 
 fn point(status: &Status) -> Point {
-    (status.head.clone(), status.oid.clone(), status.upstream)
+    let Status { head, oid, upstream, upstream_oid, .. } = status;
+    (head.clone(), oid.clone(), *upstream, upstream_oid.clone())
+}
+
+/// What the servers said about a repository, and when they were asked.
+#[derive(Default)]
+struct Online {
+    fetch: Option<Fetch>,
+    /// When the last fetch began. None: fetch as soon as the panel is open.
+    fetched: Option<Instant>,
+    fetch_failed: bool,
+    pulls: Option<Pulls>,
+    pulls_query: Option<Receiver<Pulls>>,
+    /// When the last reading of the pull requests began. None: read them as soon as the panel is
+    /// open.
+    pulls_read: Option<Instant>,
+    /// What the branch was then. When it changes, someone may have pushed.
+    pulls_of: Option<Point>,
+}
+
+impl Online {
+    /// Called when the user leaves the repository. Nobody needs its fetch now, but on Windows, git
+    /// couldn't remove its locks.
+    fn leave(&mut self) {
+        if !cfg!(windows)
+            && let Some(fetch) = self.fetch.take()
+        {
+            fetch.cancel.store(true, Ordering::Relaxed);
+            self.fetched = None;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -112,17 +142,9 @@ pub struct Git {
     again: bool,
     /// When to look next. None: now.
     due: Option<Instant>,
-    fetch: Option<Fetch>,
-    /// When the last fetch began. None: fetch as soon as the panel is open.
-    fetched: Option<Instant>,
-    pub fetch_failed: bool,
-    pulls: Option<Pulls>,
-    pulls_query: Option<Receiver<Pulls>>,
-    /// When the last reading of the pull requests began. None: read them as soon as the panel is
-    /// open.
-    pulls_read: Option<Instant>,
-    /// What the branch was then. When it changes, someone may have pushed.
-    pulls_of: Option<Point>,
+    online: Online,
+    /// The same for the repositories that the user left, so that returning doesn't ask again.
+    left: HashMap<PathBuf, Online>,
     history: Option<Result<Vec<Commit>, Problem>>,
     history_query: Option<Receiver<Result<Vec<Commit>, Problem>>>,
     /// What the history was last read for. None: read it as soon as the panel is open.
@@ -346,7 +368,7 @@ impl Git {
     }
 
     fn add_pulls<'a>(&'a self, items: &mut Vec<Item<'a>>) {
-        let text = match &self.pulls {
+        let text = match &self.online.pulls {
             None | Some(Pulls::NotGitHub) => return,
             Some(Pulls::Open(list)) if !list.is_empty() => {
                 items.push(Item::Rule(format!("Pull requests {}", list.len())));
@@ -363,7 +385,7 @@ impl Git {
     /// The pull requests, as soon as they are known.
     #[cfg(test)]
     pub fn pulls(&self) -> Option<&Pulls> {
-        self.pulls.as_ref()
+        self.online.pulls.as_ref()
     }
 
     #[cfg(test)]
@@ -374,22 +396,22 @@ impl Git {
     /// As if the pull requests had been read longer ago.
     #[cfg(test)]
     pub fn age_pulls(&mut self, by: Duration) {
-        self.pulls_read = self.pulls_read.and_then(|t| t.checked_sub(by));
+        self.online.pulls_read = self.online.pulls_read.and_then(|t| t.checked_sub(by));
     }
 
     fn update_pulls(&mut self) {
-        if let Some(query) = &self.pulls_query {
-            self.pulls = Some(match query.try_recv() {
+        if let Some(query) = &self.online.pulls_query {
+            self.online.pulls = Some(match query.try_recv() {
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => Pulls::Failed("gh gave no answer".into()),
                 Ok(pulls) => pulls,
             });
-            self.pulls_query = None;
+            self.online.pulls_query = None;
         }
         let Some(status) = &self.status else { return };
         let (root, point) = (status.root.clone(), point(status));
-        let recent = self.pulls_read.is_some_and(|t| t.elapsed() < PULLS_INTERVAL);
-        if recent && self.pulls_of.as_ref() == Some(&point) {
+        let recent = self.online.pulls_read.is_some_and(|t| t.elapsed() < PULLS_INTERVAL);
+        if recent && self.online.pulls_of.as_ref() == Some(&point) {
             return;
         }
         let (sender, result) = mpsc::channel();
@@ -398,9 +420,9 @@ impl Git {
             // Nobody listens any more if the user went to another repository.
             let _ = sender.send(read(&root));
         });
-        self.pulls_read = Some(Instant::now());
-        self.pulls_of = Some(point);
-        self.pulls_query = Some(result);
+        self.online.pulls_read = Some(Instant::now());
+        self.online.pulls_of = Some(point);
+        self.online.pulls_query = Some(result);
     }
 
     /// Reads the history again when the branch or its upstream changes. The old one stays until
@@ -439,28 +461,32 @@ impl Git {
         [Row::Message, Row::Buttons].into_iter().chain(items.iter().filter_map(Item::row)).collect()
     }
 
+    pub fn fetch_failed(&self) -> bool {
+        self.online.fetch_failed
+    }
+
     pub fn fetch_soon(&mut self) {
-        self.fetched = None;
+        self.online.fetched = None;
     }
 
     /// Asks the remote from time to time what is new, so that the number of commits to pull is
     /// right.
     fn update_fetch(&mut self) {
-        if let Some(fetch) = &self.fetch {
+        if let Some(fetch) = &self.online.fetch {
             let result = match fetch.result.try_recv() {
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => Err(Problem::Failed(String::new())),
                 Ok(result) => result,
             };
-            self.fetch = None;
-            self.fetch_failed = result.is_err();
+            self.online.fetch = None;
+            self.online.fetch_failed = result.is_err();
             self.refresh();
         }
         let Some(root) = self.status.as_ref().map(|s| s.root.clone()) else { return };
         if !self.repository.as_ref().is_some_and(|r| self.trusted.contains(r)) {
             return;
         }
-        if self.fetched.is_some_and(|t| t.elapsed() < FETCH_INTERVAL) {
+        if self.online.fetched.is_some_and(|t| t.elapsed() < FETCH_INTERVAL) {
             return;
         }
         let (sender, result) = mpsc::channel();
@@ -470,20 +496,20 @@ impl Git {
             // Nobody listens any more if the user went to another repository.
             let _ = sender.send(git::fetch(&root, &cancelled));
         });
-        self.fetched = Some(Instant::now());
-        self.fetch = Some(Fetch { result, cancel });
+        self.online.fetched = Some(Instant::now());
+        self.online.fetch = Some(Fetch { result, cancel });
     }
 
     /// Ends a fetch, so that it isn't in the way of a command of the user. Not on Windows, where
     /// git couldn't remove its locks.
     fn stop_fetch(&mut self) {
-        if let Some(fetch) = &self.fetch
+        if let Some(fetch) = &self.online.fetch
             && !cfg!(windows)
         {
             fetch.cancel.store(true, Ordering::Relaxed);
             let _ = fetch.result.recv_timeout(Duration::from_secs(2));
-            self.fetch = None;
-            self.fetched = None;
+            self.online.fetch = None;
+            self.online.fetched = None;
         }
     }
 
@@ -504,6 +530,12 @@ impl Git {
             let (folder, flat, tools) = (self.folder.take(), self.flat, self.tools);
             let trusted = std::mem::take(&mut self.trusted);
             let engaged = self.engaged;
+            let mut left = std::mem::take(&mut self.left);
+            if let Some(old) = self.repository.take() {
+                self.online.leave();
+                left.insert(old, std::mem::take(&mut self.online));
+            }
+            let online = repository.as_ref().and_then(|r| left.remove(r)).unwrap_or_default();
             *self = Git {
                 folder,
                 repository,
@@ -512,6 +544,8 @@ impl Git {
                 tools,
                 trusted,
                 engaged,
+                online,
+                left,
                 ..Git::default()
             };
         }
@@ -602,7 +636,7 @@ impl App {
 
     pub fn toggle_git_panel(&mut self) {
         self.preview = None;
-        if self.git.fetched.is_some_and(|t| t.elapsed() > FETCH_AGAIN) {
+        if self.git.online.fetched.is_some_and(|t| t.elapsed() > FETCH_AGAIN) {
             self.git.fetch_soon();
         }
         // The status doesn't tell about new tags and other branches.
@@ -616,7 +650,7 @@ impl App {
         self.git.refresh();
         self.git.engaged = true;
         self.git.fetch_soon();
-        self.git.pulls_read = None;
+        self.git.online.pulls_read = None;
         self.git.history_of = None;
         self.notice = Some("Refreshing".into());
     }
@@ -780,7 +814,7 @@ impl App {
                 None
             }
             Row::Pull(number) => {
-                if let Some(Pulls::Open(list)) = &self.git.pulls
+                if let Some(Pulls::Open(list)) = &self.git.online.pulls
                     && let Some(url) =
                         list.iter().find(|p| p.number == number).map(|p| p.url.clone())
                 {
@@ -929,7 +963,7 @@ impl App {
             GitButton::Pull => "Pulled",
             GitButton::Push => {
                 // The checks of a pull request start again.
-                self.git.pulls_read = None;
+                self.git.online.pulls_read = None;
                 "Pushed"
             }
         };
@@ -1110,6 +1144,10 @@ impl App {
         if self.refuse_while_working() {
             return;
         }
+        if section == Section::Changes && files.iter().all(|f| f.only_inside) {
+            self.notice = Some("Commit the changes inside the submodule first".into());
+            return;
+        }
         let unresolved = |f: &&Changed| git::has_conflict_markers(&root.join(&f.path));
         if section == Section::Conflicts
             && let Some(file) = files.iter().find(unresolved)
@@ -1117,7 +1155,10 @@ impl App {
             self.dialog = Some(Dialog::Choice(Choice {
                 title: "Conflict markers".into(),
                 lines: vec![
-                    format!("{} still has the marks of a conflict.", file.path.display()),
+                    format!(
+                        "{} still has the marks of a conflict.",
+                        display(file.path.as_os_str())
+                    ),
                     "Staging it tells Git that the conflict is resolved.".into(),
                 ],
                 buttons: vec![
