@@ -8,6 +8,7 @@ use crate::transfer::TransferDialog;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
 use tfm_core::config::{Favorite, Server};
+use tfm_core::git::{Changed, Section};
 use tfm_core::mask::MaskMode;
 use tfm_core::ops::{Answer, OpKind};
 use tfm_core::panel::SortKey;
@@ -28,9 +29,6 @@ pub enum Dialog {
     /// GitHub is being asked for the latest version.
     CheckingUpdates,
     Secret(SecretDialog),
-    Help {
-        scroll: u16,
-    },
     Palette(Palette),
     Settings(Settings),
     Places(Places),
@@ -208,6 +206,11 @@ pub enum Reply {
     },
     /// Install this version of tfm.
     Update(Version),
+    /// Stage these files of a repository, although one has conflict markers.
+    GitStage(PathBuf, Section, Vec<Changed>),
+    GitCommitAll,
+    /// Push the branch to a remote that doesn't have it.
+    GitPublish(String),
     Quit,
 }
 

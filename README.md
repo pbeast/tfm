@@ -31,12 +31,16 @@ so you can still run any command.
   files, with a password if you like.
 - **Work with files on a server.** Open an SFTP server in one panel and copy between it and your computer. Your existing
   ssh settings and keys work.
+- **Commit without leaving.** In a Git repository, the command line shows the branch and what has changed. Press Shift+F2
+  to see the changed files, commit, pull and push, and to look at open pull requests and the history.
 - **Keep working during a long copy.** Press Enter to hide the progress window, and go on using TFM while the copy runs.
   Ctrl+B brings it back.
 
 You can also save favorite folders, use the mouse, and choose from 18 colour themes.
 
 ![TFM showing a rendered Markdown file in the other panel](docs/images/preview.svg)
+
+![TFM with the Git panel on the right: a commit message, changed files, open pull requests and the history with its graph](docs/images/git.svg)
 
 ## Install
 
@@ -59,8 +63,8 @@ Then start it with `tfm`, or with the folders to show: `tfm ~/Downloads ~/Docume
 
 ## Keys
 
-You don't have to remember them: **F1** (or Ctrl+P) finds any command by name, and **Ctrl+G** lists all keys. If your
-keyboard has no easy F-keys, use the ones in the second column.
+You don't have to remember them: **F1** (or Ctrl+P) finds any command by name and shows its keys. If your keyboard
+has no easy F-keys, use the ones in the second column.
 
 | Main key | Or | What it does |
 |----------|----|--------------|
@@ -68,8 +72,8 @@ keyboard has no easy F-keys, use the ones in the second column.
 | Enter | | Open the folder, file or ZIP file |
 | Space | Ctrl+T | Select |
 | F1 | Ctrl+P | Palette: find and run any command |
-| Ctrl+G | | Show all keys |
 | F2 | Ctrl+Z | Places: favorite folders and volumes |
+| Shift+F2 | Ctrl+G | Git panel |
 | F3 | Ctrl+V | View |
 | F4 | Ctrl+E | Edit in `$EDITOR` |
 | F5 | Ctrl+C | Copy |
@@ -79,6 +83,32 @@ keyboard has no easy F-keys, use the ones in the second column.
 | Ctrl+Q | | Preview in the other panel |
 | Shift+F9 | | Settings: the theme |
 | F10 | `exit` | Quit |
+
+### More keys
+
+F1 lists the keys of all commands. These are the ones it doesn't show.
+
+- **Panels:** Enter on a ZIP file goes inside; the command `open name.zip` opens it in its application instead. With the
+  preview open, Tab goes there and back, to scroll it.
+- **Selecting:** Shift+↑/↓ also selects. Space does it only while the command line is empty.
+- **Selecting by mask** (Ctrl+A): masks look like `*.jpg,*.png|draft*`, where exclusions come after the `|`. Tab switches
+  to deselecting and inverting, and Ctrl+F includes folders.
+- **Git panel** (Shift+F2): Tab goes to the file panel and back. ← and → go between the buttons, and from one list to the
+  next. Space stages or unstages a file or folder. Enter shows the changes of a file or commit, folds a folder, or opens a
+  pull request in the browser. F9 switches between a tree and a list of the files, and Ctrl+R refreshes everything. If Git
+  takes long, Esc stops it.
+- **Quick find:** Ctrl+S, or Alt and a letter. Then Ctrl+S goes to the next match and Ctrl+P to the previous one.
+- **Places** (F2): `+` adds the panel's folder to the favorites, F6 renames a favorite, F8 removes it, and Shift+↑/↓ moves
+  it. The first nine have the keys 1 to 9. `0` opens the SFTP servers: there, Enter connects, `+` adds a server, `-`
+  disconnects, F4 changes or saves one, and F8 removes it.
+- **Command line:** Enter runs the command. `cd sftp://name/folder` opens a folder on a server, and `cd ~` comes back.
+- **Viewer** (F3): F2 or `w` wraps lines, F4 or `h` shows bytes, F5 or `r` switches between source and rendered Markdown, F7
+  or `/` searches, `n` finds the next match, and Esc or `q` closes it.
+- **Mouse:** click to move, double-click to open, right-click to select, and drag with the right button to select several.
+  The F-keys, dialog buttons and the sort order in a panel's corner can be clicked. To select text, hold Shift, Option
+  or Fn, depending on the terminal.
+- **In some terminals**, Ctrl+I is the same as Tab, and Ctrl+Enter the same as Enter. Use Alt+Enter for Properties, and
+  Ctrl+J and Ctrl+F to insert the name and the path.
 
 ## Good to know
 
@@ -103,6 +133,20 @@ keyboard has no easy F-keys, use the ones in the second column.
 - **Deleting on a server is permanent.** Editing files and running commands don't work there yet.
 - **Passwords** are saved only if you ask for it, in the Keychain or Windows Credential Manager. After an update of TFM,
   macOS may ask again for access to them: choose Always Allow.
+
+### Git
+
+- **TFM uses the `git` of your system**, with your settings, hooks and passwords. It must be installed.
+- **The command line** shows the branch, then `↑` commits to push, `↓` commits to pull, `●` changed files and `!`
+  conflicts.
+- **To commit**, stage files with Space, type a message and press Enter. If nothing is staged, TFM offers to commit
+  everything. Without a message, your editor opens for one.
+- **Open pull requests** on GitHub need [`gh`](https://cli.github.com), signed in with `gh auth login`.
+- **While the panel is open**, TFM asks GitHub for pull requests every minute, and the server for new commits every 5
+  minutes. It asks for commits only in repositories where you have used the panel, because the settings of an unknown
+  repository could start programs. This never changes your files.
+- **For anything else**, such as switching branches or discarding changes, use the command line.
+- **On servers and in ZIP files**, Git isn't available.
 
 ### Settings and pictures
 
