@@ -1,5 +1,6 @@
 //! The one interface to operating-system specific behaviour.
 
+use crate::apple_double::Attributes;
 use std::ffi::OsStr;
 use std::fs::Metadata;
 use std::io;
@@ -43,6 +44,14 @@ pub trait Platform: Send + Sync {
 
     /// Copies permissions, dates and extended attributes of a folder.
     fn copy_dir_metadata(&self, src: &Path, dst: &Path) -> io::Result<()>;
+
+    /// The extended attributes of a file or folder that an archive should keep.
+    fn attributes(&self, _path: &Path) -> io::Result<Attributes> {
+        Ok(Attributes::new())
+    }
+
+    /// Gives a copy extended attributes, as far as its disk can store them.
+    fn set_attributes(&self, _copy: &Path, _attributes: &Attributes) {}
 
     /// Marks something copied out of an archive the way the archive itself is marked, so that the
     /// system is as careful with it as with other files from the internet.

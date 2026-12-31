@@ -4,6 +4,7 @@ use super::change::Change;
 use super::{
     Answer, Cancelled, Choices, Conflict, Destination, Question, Step, Worker, lock_progress,
 };
+use crate::apple_double;
 use crate::files::{FileKind, Meta, is_zip_name};
 use crate::pack::{OnError, Protection, entry_name};
 use crate::sftp::disconnected_server;
@@ -269,6 +270,15 @@ impl Worker {
         let Some(mut meta) = self.attempt(src, |w| w.files.metadata(src, false))? else {
             return Ok(false);
         };
+        if place.starts_with(apple_double::FOLDER) && !meta.is_dir() && change.has_added(&place) {
+            // These attributes came with their file already. On a disk they may be others.
+            if !self.files.is_inside(src) {
+                return Ok(self.skip(&meta));
+            }
+            self.item_done(&meta);
+            packed.push((src.to_path_buf(), meta));
+            return Ok(true);
+        }
         let Some(merge) = self.find_room(change, src, &meta, &mut place)? else {
             return Ok(false);
         };
@@ -288,6 +298,9 @@ impl Worker {
                     Ok(children)
                 })?;
                 let Some(children) = children else { return Ok(false) };
+                if !merge {
+                    complete &= self.pack_attributes(change, src, &place, &meta)?;
+                }
                 for child in children {
                     let place = place.join(child.file_name().unwrap_or_default());
                     complete &= self.pack_item(change, &child, place, packed)?;
@@ -313,14 +326,51 @@ impl Worker {
                 complete = false;
             }
         }
+        if complete && !meta.is_dir() {
+            change.added(&place, &meta);
+            if meta.kind == FileKind::File {
+                complete = self.pack_attributes(change, src, &place, &meta)?;
+            }
+        }
         self.item_done(&meta);
         if complete {
-            if !meta.is_dir() {
-                change.added(&place, &meta);
-            }
             packed.push((src.to_path_buf(), meta));
         }
         Ok(complete)
+    }
+
+    /// Adds the extended attributes of an item that is in the archive now, if it has any.
+    fn pack_attributes(
+        &mut self,
+        change: &mut Change,
+        src: &Path,
+        item: &Path,
+        meta: &Meta,
+    ) -> Step {
+        let Some(place) = apple_double::place(item).filter(|p| !change.has_added(p)) else {
+            return Ok(true);
+        };
+        let Some(attributes) = self.attempt(src, |w| w.files.attributes(src))? else {
+            return Ok(false);
+        };
+        if attributes.is_empty() {
+            return Ok(true);
+        }
+        // They can tell as much as the content.
+        self.protect(change)?;
+        let data = apple_double::write(&attributes);
+        let (size, mode) = (data.len() as u64, Some(0o644));
+        let meta = Meta { kind: FileKind::File, size, mode, ..*meta };
+        let added = self.attempt(src, |w| {
+            let name = entry_name(&place)?;
+            change.packer()?.add_file(&name, &meta, &mut &data[..], &mut |_| {
+                !w.shared.cancel.load(Ordering::Relaxed)
+            })
+        })?;
+        if added.is_some() {
+            change.added(&place, &meta);
+        }
+        Ok(added.is_some())
     }
 
     /// Moves an item to another place in the same archive.

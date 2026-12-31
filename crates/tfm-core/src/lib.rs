@@ -1,6 +1,7 @@
 //! Everything in tfm that doesn't draw: panels, masks, file operations, the viewer model,
 //! previews, archives, themes, the configuration file, and the platform interface.
 
+pub mod apple_double;
 pub mod archive;
 pub mod certificate;
 pub mod config;
