@@ -1,19 +1,17 @@
 name: CI
 
-# `master` requires a branch to be up to date with it, so what a pull request tested is exactly what lands there. It runs
-# on `master` only for the cache: a pull request can use the compiled libraries of `master`, but not of another one.
+# `master` requires a branch to be up to date with it, so what a pull request tested is exactly what lands there, and
+# nothing has to be tested or built again: release.yml publishes the programs built here. cache.yml fills the cache.
 # The version bump is reported by version.yml.
 # Pull requests that change only documentation (README.md, LICENSE, docs/) aren't built or tested.
 on:
   pull_request:
-  push:
-    branches: [master]
-    paths-ignore: [README.md, LICENSE, docs/**]
 
 permissions:
   contents: read
   pull-requests: read
 
+# Part of the caches' names, so it must be as in cache.yml.
 env:
   CARGO_TERM_COLOR: always
 
@@ -34,12 +32,9 @@ jobs:
           NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          code=true
-          if [ -n "$NUMBER" ]; then
-            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files" \
-              --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/files.txt"
-            code=$(python3 scripts/bump_version.py code < "$RUNNER_TEMP/files.txt")
-          fi
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/files.txt"
+          code=$(python3 scripts/bump_version.py code < "$RUNNER_TEMP/files.txt")
           echo "code=$code" | tee -a "$GITHUB_OUTPUT"
 
   # `master` requires the checks of `test` and `build` by name, and a skipped matrix job doesn't report the names of its
@@ -82,6 +77,7 @@ jobs:
       # Keeps the compiled libraries between runs. By commit, because a tag of someone else's action can be moved.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
+          shared-key: tests
           cache-on-failure: true
       - if: runner.os == 'macOS'
         run: python3 -m unittest discover scripts/tests
@@ -89,7 +85,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
-  # On its own, so that it runs at the same time as the tests.
+  # On its own, so that it runs at the same time as the tests. The programs of a pull request into `master` are those that
+  # release.yml publishes.
   build:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -101,37 +98,15 @@ jobs:
         include:
           - os: macos-15
             check: build-macos
-            name: tfm-macos-arm64
+            targets: aarch64-apple-darwin
+            # Only for a release, because it takes longer.
+            release: x86_64-apple-darwin
           - os: windows-latest
             check: build-windows
-            name: tfm-windows-x64
-            # As in release.yml.
-            rustflags: -C target-feature=+crt-static
+            targets: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
-    env:
-      RUSTFLAGS: ${{ matrix.rustflags }}
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal
-      - run: rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - uses: ./.github/actions/programs
         with:
-          cache-on-failure: true
-      - run: cargo build --release --locked
-      # Artifacts don't keep the executable permission, but a tar file does.
-      - if: runner.os == 'macOS'
-        run: tar -czf ${{ matrix.name }}.tar.gz -C target/release tfm
-      # At the top level, so that the download has no folders inside.
-      - if: runner.os == 'Windows'
-        run: cp target/release/tfm.exe .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.name }}
-          path: |
-            ${{ matrix.name }}.tar.gz
-            tfm.exe
-          if-no-files-found: error
-          retention-days: 14
+          targets: ${{ matrix.targets }} ${{ github.base_ref == 'master' && matrix.release || '' }}

@@ -1,0 +1,92 @@
+name: Cache
+
+# Compiles the libraries on `master`, because a pull request can use the cache of `master`, but not of another pull request.
+# Only if that cache isn't there: after a change of the libraries or a new version of Rust, or when GitHub has deleted it.
+# The pull request has tested the code already.
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+# Part of the caches' names, so it must be as in ci.yml.
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+      hit: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Name the libraries
+        id: key
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          # Everything but the packages of tfm itself, whose version changes with every release.
+          libraries=$(awk 'BEGIN { RS = "" } /\nsource = /' Cargo.lock)
+          test -n "$libraries"
+          key=$({ echo "$libraries"; rustc +stable --version; cat .github/actions/programs/action.yml; } | sha256sum | cut -c1-16)
+          echo "key=libraries-$key" | tee -a "$GITHUB_OUTPUT"
+          echo "$key" > libraries.txt
+      # Only a small file, which says that the caches were filled.
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: libraries.txt
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+  tests:
+    needs: look
+    if: needs.look.outputs.hit != 'true'
+    strategy:
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: tests
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked --no-run
+
+  programs:
+    needs: look
+    if: needs.look.outputs.hit != 'true'
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+          - os: windows-latest
+            targets: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/programs
+        with:
+          targets: ${{ matrix.targets }}
+
+  remember:
+    needs: [look, tests, programs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          KEY: ${{ needs.look.outputs.key }}
+        run: echo "${KEY#libraries-}" > libraries.txt
+      - uses: actions/cache/save@v4
+        with:
+          path: libraries.txt
+          key: ${{ needs.look.outputs.key }}
