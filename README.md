@@ -91,8 +91,11 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **Panels:** Enter on a ZIP file goes inside; the command `open name.zip` opens it in its application instead. With the
   preview open, Tab goes there and back, to scroll it.
 - **Selecting:** Shift+↑/↓ also selects. Space does it only while the command line is empty.
-- **Selecting by mask** (Ctrl+A): masks look like `*.jpg,*.png|draft*`, where exclusions come after the `|`. Tab switches
-  to deselecting and inverting, and Ctrl+F includes folders.
+- **Dialogs:** Tab and Shift+Tab go through the fields, options and buttons, and ←/→ from button to button. Enter or
+  Space presses a button. Enter in a field means OK, and Esc cancels. While TFM waits, for example for a server, only
+  Esc and Space cancel.
+- **Selecting by mask** (Ctrl+A): masks look like `*.jpg,*.png|draft*`, where exclusions come after the `|`. "Mode"
+  switches to deselecting and inverting with ←/→, and Ctrl+F includes folders.
 - **Git panel** (Shift+F2): Tab goes to the file panel and back. ← and → go between the buttons, and from one list to the
   next. Space stages or unstages a file or folder. Enter shows the changes of a file or commit, folds a folder, or opens a
   pull request in the browser. F9 switches between a tree and a list of the files, and Ctrl+R refreshes everything. If Git
@@ -103,7 +106,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
   disconnects, F4 changes or saves one, and F8 removes it.
 - **Command line:** Enter runs the command. `cd sftp://name/folder` opens a folder on a server, and `cd ~` comes back.
 - **Viewer** (F3): F2 or `w` wraps lines, F4 or `h` shows bytes, F5 or `r` switches between source and rendered view of
-  Markdown and SVG files, F7 or `/` searches, `n` finds the next match, and Esc or `q` closes it.
+  Markdown and SVG files, F7 or `/` searches, `n` or Shift+F7 finds the next match, `N` or
+  Alt+F7 the previous one, and Esc or `q` closes it.
 - **Mouse:** click to move, double-click to open, right-click to select, and drag with the right button to select several.
   The F-keys, dialog buttons and the sort order in a panel's corner can be clicked. To select text, hold Shift, Option
   or Fn, depending on the terminal.

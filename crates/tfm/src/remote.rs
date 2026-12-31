@@ -2,7 +2,7 @@
 //! threads, and `poll_remote` collects the results.
 
 use crate::app::{App, expand_home, normalize};
-use crate::dialog::{Choice, Dialog, JobId, Reply, SecretDialog, button};
+use crate::dialog::{Choice, Dialog, InputFocus, JobId, Reply, SecretDialog, button};
 use crate::input::TextInput;
 use crate::servers::{self, FormAction, Group, ServerForm, Servers, ServersAction};
 use std::io;
@@ -741,5 +741,11 @@ fn question(ask: &Ask, save: Option<bool>, wrong: bool) -> Dialog {
         lines.insert(0, "That didn't work. Try again.".into());
     }
     let input = TextInput::default();
-    Dialog::Secret(SecretDialog { title: title.into(), lines, input, save })
+    Dialog::Secret(SecretDialog {
+        title: title.into(),
+        lines,
+        input,
+        save,
+        focus: InputFocus::Field,
+    })
 }

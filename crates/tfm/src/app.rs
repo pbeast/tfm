@@ -4,8 +4,8 @@
 use crate::archives::{Opening, Unpacked};
 use crate::commands::{self, Action};
 use crate::dialog::{
-    Choice, Dialog, InputDialog, JobId, Purpose, Reply, Settings, SettingsAction, SettingsFocus,
-    button,
+    Choice, Dialog, InputDialog, InputFocus, JobId, Pressed, ProgressFocus, Purpose, Reply,
+    Settings, SettingsAction, SettingsFocus, button,
 };
 use crate::git::{Git, GitButton, GitView};
 use crate::images::Images;
@@ -39,7 +39,7 @@ use tfm_core::sftp::address;
 use tfm_core::svg::{self, Drawing};
 use tfm_core::theme::{self, Theme};
 use tfm_core::update::Version;
-use tfm_core::viewer::Viewer;
+use tfm_core::viewer::{Search, Viewer};
 
 const MIN_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(500);
@@ -127,6 +127,8 @@ pub struct ViewerState {
     pub page: Page,
     pub path: PathBuf,
     pub last_search: String,
+    /// Whether the last search found something, so that there may be more.
+    pub has_match: bool,
     pub notice: Option<String>,
     /// The copy that is shown, for a file in an archive.
     _unpacked: Option<Unpacked>,
@@ -475,13 +477,13 @@ impl App {
             self.job_finished(r, &summary);
         }
         // Only a dialog the user is already looking at may turn into a question.
-        if let Some(Dialog::Progress(id)) = self.dialog {
+        if let Some(Dialog::Progress(id, _)) = self.dialog {
             self.show_job(id);
         }
     }
 
     fn job_finished(&mut self, r: RunningJob, s: &Summary) {
-        if matches!(self.dialog, Some(Dialog::Progress(id)) if id == r.id) {
+        if matches!(self.dialog, Some(Dialog::Progress(id, _)) if id == r.id) {
             self.dialog = None;
         }
         if let Some(unpacked) = r.unpacked {
@@ -550,7 +552,11 @@ impl App {
             return;
         };
         let Some(q) = &r.question else {
-            self.dialog = Some(Dialog::Progress(id));
+            let focus = match self.dialog {
+                Some(Dialog::Progress(_, focus)) => focus,
+                _ => ProgressFocus::default(),
+            };
+            self.dialog = Some(Dialog::Progress(id, focus));
             return;
         };
         if let (Some(unpacked), Question::Error { message, disconnected: None, .. }) =
@@ -710,9 +716,9 @@ impl App {
             return self.git.message().insert(text);
         }
         match &mut self.dialog {
-            Some(Dialog::Input(d)) => d.input.insert(text),
+            Some(Dialog::Input(d)) if d.focus == InputFocus::Field => d.input.insert(text),
             Some(Dialog::Palette(p)) => p.insert(text),
-            Some(Dialog::Secret(d)) => d.input.insert(text),
+            Some(Dialog::Secret(d)) if d.focus == InputFocus::Field => d.input.insert(text),
             Some(Dialog::ServerForm(d)) => {
                 if let Some(input) = d.input() {
                     input.insert(text);
@@ -1355,8 +1361,8 @@ impl App {
 
     pub fn ask(&mut self, title: &str, label: String, text: &str, purpose: Purpose) {
         let input = TextInput::prefilled(text);
-        self.dialog =
-            Some(Dialog::Input(InputDialog { title: title.into(), label, input, purpose }));
+        let (title, focus) = (title.into(), InputFocus::Field);
+        self.dialog = Some(Dialog::Input(InputDialog { title, label, input, purpose, focus }));
     }
 
     fn current_file(&mut self) -> Option<PathBuf> {
@@ -1407,6 +1413,7 @@ impl App {
                     page: Page::default(),
                     path,
                     last_search: String::new(),
+                    has_match: false,
                     notice,
                     _unpacked: unpacked,
                 });
@@ -1669,52 +1676,49 @@ impl App {
     // --- Dialogs ---
 
     fn dialog_key(&mut self, key: KeyEvent) -> Option<Effect> {
+        // Where Cancel is the only button. Not Enter, which often opened the dialog: pressed once
+        // too often, it would stop what the user has just started.
+        let cancels = matches!(key.code, KeyCode::Esc | KeyCode::Char(' '));
         match self.dialog.as_mut()? {
             Dialog::Opening => {
-                if key.code == KeyCode::Esc {
+                if cancels {
                     self.stop_opening();
                 }
             }
             Dialog::Connecting => {
-                if key.code == KeyCode::Esc {
+                if cancels {
                     self.stop_trip();
                 }
             }
             Dialog::CheckingUpdates => {
-                if key.code == KeyCode::Esc {
+                if cancels {
                     self.dialog = None;
                 }
             }
-            Dialog::Secret(d) => match key.code {
-                KeyCode::Esc => self.stop_trip(),
-                KeyCode::Enter => {
+            Dialog::Secret(d) => match d.key(key) {
+                None => {}
+                Some(Pressed::Cancel) => self.stop_trip(),
+                Some(Pressed::Ok) => {
                     let (secret, save) = (Secret(d.input.text().into()), d.save);
                     self.answer_server(secret, save);
                 }
-                KeyCode::Char('s') if key.modifiers == KeyModifiers::CONTROL => {
-                    d.save = d.save.map(|save| !save);
-                }
-                _ => {
-                    d.input.key(key);
-                }
             },
-            Dialog::Progress(id) => {
+            Dialog::Progress(id, focus) => {
                 let id = *id;
-                let unpacking = self.job(id).is_some_and(|r| r.unpacked.is_some());
-                match key.code {
-                    // Showing a file later, while the user does something else, would disturb.
-                    KeyCode::Esc if unpacking => self.cancel_job(id),
-                    KeyCode::Enter | KeyCode::Char('b') if unpacking => {}
-                    KeyCode::Char('c') => self.cancel_job(id),
-                    KeyCode::Enter | KeyCode::Esc | KeyCode::Char('b') => self.dialog = None,
-                    KeyCode::Tab => {
+                let jobs = self.jobs.len();
+                let job = self.jobs.iter().find(|r| r.id == id);
+                let unpacking = job.is_some_and(|r| r.unpacked.is_some());
+                match focus.key(ProgressFocus::buttons(unpacking, jobs), key) {
+                    None => {}
+                    Some(ProgressFocus::Background) => self.dialog = None,
+                    Some(ProgressFocus::Cancel) => self.cancel_job(id),
+                    Some(ProgressFocus::Next) => {
                         let i = self.jobs.iter().position(|r| r.id == id).unwrap_or(0);
-                        let next = self.jobs.get((i + 1) % self.jobs.len().max(1)).map(|r| r.id);
+                        let next = self.jobs.get((i + 1) % jobs.max(1)).map(|r| r.id);
                         if let Some(next) = next {
                             self.show_job(next);
                         }
                     }
-                    _ => {}
                 }
             }
             Dialog::Settings(settings) => match settings.key(key) {
@@ -1794,8 +1798,9 @@ impl App {
                     }
                 }
             },
-            Dialog::Input(d) => match key.code {
-                KeyCode::Esc => {
+            Dialog::Input(d) => match d.key(key) {
+                None => {}
+                Some(Pressed::Cancel) => {
                     let purpose = match self.dialog.take() {
                         Some(Dialog::Input(d)) => Some(d.purpose),
                         _ => None,
@@ -1814,24 +1819,10 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Enter => {
+                Some(Pressed::Ok) => {
                     if let Some(Dialog::Input(d)) = self.dialog.take() {
                         self.submit(d);
                     }
-                }
-                KeyCode::Tab => {
-                    if let Purpose::Mask { mode, .. } = &mut d.purpose {
-                        *mode = mode.next();
-                        d.title = mode.title().into();
-                    }
-                }
-                KeyCode::Char('f') if key.modifiers == KeyModifiers::CONTROL => {
-                    if let Purpose::Mask { folders, .. } = &mut d.purpose {
-                        *folders = !*folders;
-                    }
-                }
-                _ => {
-                    d.input.key(key);
                 }
             },
         }
@@ -1878,7 +1869,7 @@ impl App {
     fn submit(&mut self, d: InputDialog) {
         let text = d.input.text().to_string();
         match d.purpose {
-            Purpose::ViewerSearch => return self.viewer_search(text),
+            Purpose::ViewerSearch => return self.viewer_search(text, false),
             Purpose::ConflictName(id) => {
                 let one_name = Path::new(&text).file_name().is_some_and(|n| n == text.as_str());
                 let question = self.job(id).and_then(|r| r.question.as_ref());
@@ -2056,7 +2047,7 @@ impl App {
             | KeyCode::Right
             | KeyCode::Char(' ')
                 if drawn => {}
-            KeyCode::F(2 | 7) | KeyCode::Char('2' | 'w' | '7' | '/' | 'n') if drawn => {
+            KeyCode::F(2 | 7) | KeyCode::Char('2' | 'w' | '7' | '/' | 'n' | 'N') if drawn => {
                 state.notice = Some("This works in the source view. F5 goes there".into());
             }
             KeyCode::Up if rendered => state.page.scroll(-1),
@@ -2090,14 +2081,18 @@ impl App {
                     state.page.go_to(state.viewer.top());
                 }
             }
+            // macOS keeps Ctrl+F7 for itself, unless that is turned off.
+            KeyCode::F(7) if !key.modifiers.is_empty() => {
+                let (ctrl_shift, alt) =
+                    (KeyModifiers::CONTROL | KeyModifiers::SHIFT, KeyModifiers::ALT);
+                let backwards = key.modifiers.contains(ctrl_shift) || key.modifiers.contains(alt);
+                self.viewer_search_again(backwards);
+            }
             KeyCode::F(7) | KeyCode::Char('7' | '/') => {
                 let last = state.last_search.clone();
                 self.ask("Search", "Find text:".into(), &last, Purpose::ViewerSearch);
             }
-            KeyCode::Char('n') => {
-                let last = state.last_search.clone();
-                self.viewer_search(last);
-            }
+            KeyCode::Char(c @ ('n' | 'N')) => self.viewer_search_again(c == 'N'),
             KeyCode::F(3 | 10) | KeyCode::Esc | KeyCode::Char('q' | '3' | '0') => {
                 self.viewer = None;
             }
@@ -2105,7 +2100,18 @@ impl App {
         }
     }
 
-    fn viewer_search(&mut self, text: String) {
+    /// Finds the next or previous match of the last search, or asks what to search for.
+    fn viewer_search_again(&mut self, backwards: bool) {
+        let Some(state) = &self.viewer else { return };
+        let last = state.last_search.clone();
+        if last.is_empty() {
+            self.ask("Search", "Find text:".into(), "", Purpose::ViewerSearch);
+        } else {
+            self.viewer_search(last, backwards);
+        }
+    }
+
+    fn viewer_search(&mut self, text: String, backwards: bool) {
         let width = self.view_size.0;
         let rendered = self.rendered;
         let Some(state) = self.viewer.as_mut() else { return };
@@ -2116,25 +2122,27 @@ impl App {
             state.viewer.found = None;
             state.page.forget_match();
         }
-        if state.is_rendered(rendered) {
-            state.notice = (!state.page.search(&text)).then(|| "Not found".into());
-            state.last_search = text;
-            return;
-        }
-        // Between blocks of a long search, look whether the user pressed Esc.
-        let mut stopped = false;
-        let found = state.viewer.search(&text, width, |_| {
-            while event::poll(Duration::ZERO).unwrap_or(false) {
-                if let Ok(Event::Key(k)) = event::read() {
-                    stopped |= k.code == KeyCode::Esc;
+        let found = if state.is_rendered(rendered) {
+            Ok(state.page.search(&text, backwards))
+        } else {
+            // Between blocks of a long search, look whether the user pressed Esc.
+            let mut stopped = false;
+            state.viewer.search(&text, width, backwards, || {
+                while event::poll(Duration::ZERO).unwrap_or(false) {
+                    if let Ok(Event::Key(k)) = event::read() {
+                        stopped |= k.code == KeyCode::Esc;
+                    }
                 }
-            }
-            !stopped
-        });
+                !stopped
+            })
+        };
+        state.has_match = matches!(found, Ok(Search::Found | Search::Continued));
         state.notice = match found {
-            Ok(true) => None,
-            Ok(false) if stopped => Some("Search stopped".into()),
-            Ok(false) => Some("Not found".into()),
+            Ok(Search::Found) => None,
+            Ok(Search::Continued) if backwards => Some("Continued from the end".into()),
+            Ok(Search::Continued) => Some("Continued from the top".into()),
+            Ok(Search::NotFound) => Some("Not found".into()),
+            Ok(Search::Stopped) => Some("Search stopped".into()),
             Err(e) => Some(e.to_string()),
         };
         state.last_search = text;

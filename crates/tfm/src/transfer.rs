@@ -1,5 +1,6 @@
 //! The dialog for copying and moving, also into a new ZIP file.
 
+use crate::dialog::{Navigation, Pressed, navigate};
 use crate::input::TextInput;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::PathBuf;
@@ -14,6 +15,8 @@ pub enum TransferFocus {
     Password,
     Repeat,
     Encryption,
+    Ok,
+    Cancel,
 }
 
 pub struct TransferDialog {
@@ -67,9 +70,9 @@ impl TransferDialog {
         self.encrypts().then_some(Protection { method: self.encryption, password })
     }
 
-    /// The fields that are shown, in order.
+    /// What can have the focus, in order.
     fn fields(&self) -> Vec<TransferFocus> {
-        use TransferFocus::{Encryption, Password, Repeat, Target, Zip};
+        use TransferFocus::{Cancel, Encryption, Ok, Password, Repeat, Target, Zip};
         let mut fields = vec![Target, Zip];
         if self.zip {
             fields.extend([Password, Repeat]);
@@ -77,14 +80,8 @@ impl TransferDialog {
         if self.encrypts() {
             fields.push(Encryption);
         }
+        fields.extend([Ok, Cancel]);
         fields
-    }
-
-    fn move_focus(&mut self, back: bool) {
-        let fields = self.fields();
-        let at = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
-        let step = if back { fields.len() - 1 } else { 1 };
-        self.focus = fields[(at + step) % fields.len()];
     }
 
     fn toggle_zip(&mut self) {
@@ -109,20 +106,25 @@ impl TransferDialog {
             TransferFocus::Target => Some(&mut self.target),
             TransferFocus::Password => Some(&mut self.password),
             TransferFocus::Repeat => Some(&mut self.repeat),
-            TransferFocus::Zip | TransferFocus::Encryption => None,
+            _ => None,
         }
     }
 
     pub fn key(&mut self, key: KeyEvent) -> Option<TransferAction> {
         self.problem = None;
-        match key.code {
-            KeyCode::Esc => return Some(TransferAction::Cancel),
-            KeyCode::Enter if self.zip && self.password.text() != self.repeat.text() => {
-                self.problem = Some("The passwords are different.".into());
+        match navigate(&self.fields(), &mut self.focus, key) {
+            Navigation::Pressed(Pressed::Cancel) => return Some(TransferAction::Cancel),
+            Navigation::Pressed(Pressed::Ok) => {
+                if self.zip && self.password.text() != self.repeat.text() {
+                    self.problem = Some("The passwords are different.".into());
+                    return None;
+                }
+                return Some(TransferAction::Start);
             }
-            KeyCode::Enter => return Some(TransferAction::Start),
-            KeyCode::Tab | KeyCode::Down => self.move_focus(false),
-            KeyCode::BackTab | KeyCode::Up => self.move_focus(true),
+            Navigation::Moved => return None,
+            Navigation::Other => {}
+        }
+        match key.code {
             KeyCode::Char('t') if key.modifiers == KeyModifiers::CONTROL => self.toggle_zip(),
             KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
                 self.toggle_encryption();
