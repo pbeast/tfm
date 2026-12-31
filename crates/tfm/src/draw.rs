@@ -1322,6 +1322,29 @@ fn viewer_line(row: &Row, left: usize) -> Line<'static> {
     Line::from(spans)
 }
 
+/// Shows the keys for the other matches after the first `used` columns, like the F-keys: with both
+/// keys, or only the letters, if there is room. Returns where they can be clicked.
+fn draw_search_keys(f: &mut Frame, area: Rect, used: usize) -> Vec<(Rect, KeyEvent)> {
+    let room = (area.width as usize).saturating_sub(used);
+    let variants = [["Shift+F7/n", "Alt+F7/N"], ["n", "N"]].map(|[next, previous]| {
+        [(next, "Next", 'n'), (previous, "Previous", 'N')].map(|(name, label, key)| {
+            let name = Span::from(format!(" {name} ")).fg(ACCENT).bold();
+            (Line::from(vec![name, label.into(), " ".into()]), KeyCode::Char(key).into())
+        })
+    });
+    let fits =
+        |keys: &[(Line, KeyEvent); 2]| keys.iter().map(|k| k.0.width()).sum::<usize>() <= room;
+    let mut x = area.x + used as u16;
+    let mut buttons = Vec::new();
+    for (line, key) in variants.into_iter().find(fits).into_iter().flatten() {
+        let place = Rect { x, width: line.width() as u16, ..area };
+        f.render_widget(line, place);
+        buttons.push((place, key));
+        x += place.width;
+    }
+    buttons
+}
+
 /// Returns the parts of the screen, for the theme.
 fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     let [header, body, footer] =
@@ -1377,7 +1400,12 @@ fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
     }
 
     let bottom = if let Some(n) = &state.notice {
-        f.render_widget(Line::from(format!(" {n}")).fg(ACCENT), footer);
+        let line = Line::from(format!(" {n} ")).fg(ACCENT);
+        let used = line.width();
+        f.render_widget(line, footer);
+        if state.has_match {
+            app.buttons = draw_search_keys(f, footer, used);
+        }
         Part::Command
     } else {
         let mut labels = vec![(2, "Wrap"), (4, "Hex"), (7, "Search"), (10, "Close")];
@@ -1392,6 +1420,10 @@ fn draw_viewer(f: &mut Frame, app: &mut App) -> Vec<(Rect, Part)> {
         }
         let labels: Vec<KeyLabel> = labels.iter().map(plain_key).collect();
         app.buttons = draw_keys(f, &labels, footer);
+        if state.has_match && !drawn {
+            let used = app.buttons.iter().map(|(place, _)| place.width as usize).sum();
+            app.buttons.extend(draw_search_keys(f, footer, used));
+        }
         Part::Keys
     };
     vec![(header, Part::Main), (body, Part::Main), (footer, bottom)]

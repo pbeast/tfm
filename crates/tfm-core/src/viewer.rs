@@ -11,6 +11,17 @@ const BLOCK: u64 = 64 * 1024;
 const MAX_LINE: u64 = 16 * 1024;
 const TAB: usize = 8;
 pub const HEX_BYTES: u64 = 16;
+const SEARCH_BLOCK: u64 = 4 * 1024 * 1024;
+
+/// How a search ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    Found,
+    /// Found after continuing from the other end of the file.
+    Continued,
+    NotFound,
+    Stopped,
+}
 
 pub struct Viewer {
     file: File,
@@ -334,45 +345,74 @@ impl Viewer {
             if self.hex { self.top / HEX_BYTES * HEX_BYTES } else { self.line_start(self.top) };
     }
 
-    /// Finds text after the last match, or from the top of the screen, ignoring ASCII case.
-    /// `keep_going` is called between blocks with the current offset; returning false stops.
+    /// Finds the next match after the last one, or from the top of the screen, ignoring ASCII case;
+    /// or the previous one before that place. Continues from the other end of the file.
+    /// `keep_going` is called between blocks; returning false stops.
     pub fn search(
         &mut self,
         text: &str,
         width: usize,
-        mut keep_going: impl FnMut(u64) -> bool,
-    ) -> io::Result<bool> {
+        backwards: bool,
+        mut keep_going: impl FnMut() -> bool,
+    ) -> io::Result<Search> {
         let needle = text.as_bytes().to_ascii_lowercase();
         if needle.is_empty() {
-            return Ok(false);
+            return Ok(Search::NotFound);
         }
-        const CHUNK: usize = 4 * 1024 * 1024;
-        let mut start = self.found.map_or(self.top, |(f, _)| f + 1);
-        let mut buffer = Vec::new();
-        loop {
-            self.file.seek(SeekFrom::Start(start))?;
-            buffer.clear();
-            (&self.file).take((CHUNK + needle.len()) as u64).read_to_end(&mut buffer)?;
-            buffer.make_ascii_lowercase();
-            let first = needle[0];
-            let hit =
-                buffer.windows(needle.len()).position(|w| w[0] == first && w == needle.as_slice());
-            if let Some(i) = hit {
-                let offset = start + i as u64;
-                self.found = Some((offset, needle.len() as u64));
-                self.top = if self.hex {
-                    offset / HEX_BYTES * HEX_BYTES
+        let from = match self.found {
+            Some((found, _)) if backwards => found,
+            Some((found, _)) => found + 1,
+            None => self.top,
+        };
+        let (before, after) = ((0, from), (from, self.size));
+        let parts = if backwards { [before, after] } else { [after, before] };
+        let mut scanned = 0;
+        for (part, result) in parts.into_iter().zip([Search::Found, Search::Continued]) {
+            // The matches that start in this part.
+            let (mut start, mut end) = part;
+            while start < end {
+                if scanned >= SEARCH_BLOCK && !keep_going() {
+                    return Ok(Search::Stopped);
+                }
+                let len = SEARCH_BLOCK.min(end - start);
+                let block = if backwards { end - len } else { start };
+                if let Some(offset) = self.find_in_block(&needle, block, len, backwards)? {
+                    self.found = Some((offset, needle.len() as u64));
+                    self.top = if self.hex {
+                        offset / HEX_BYTES * HEX_BYTES
+                    } else {
+                        // The row containing the match, not just its line.
+                        self.previous_row(offset + 1, width)
+                    };
+                    return Ok(result);
+                }
+                scanned += len;
+                if backwards {
+                    end = block;
                 } else {
-                    // The row containing the match, not just its line.
-                    self.previous_row(offset + 1, width)
-                };
-                return Ok(true);
+                    start += len;
+                }
             }
-            if buffer.len() < CHUNK + needle.len() || !keep_going(start) {
-                return Ok(false);
-            }
-            start += CHUNK as u64;
         }
+        Ok(Search::NotFound)
+    }
+
+    /// The first or last match that starts in the `len` bytes from `start`.
+    fn find_in_block(
+        &mut self,
+        needle: &[u8],
+        start: u64,
+        len: u64,
+        last: bool,
+    ) -> io::Result<Option<u64>> {
+        let mut buffer = Vec::new();
+        self.file.seek(SeekFrom::Start(start))?;
+        (&self.file).take(len + needle.len() as u64 - 1).read_to_end(&mut buffer)?;
+        buffer.make_ascii_lowercase();
+        let hit = |w: &[u8]| w[0] == needle[0] && w == needle;
+        let mut windows = buffer.windows(needle.len());
+        let i = if last { windows.rposition(hit) } else { windows.position(hit) };
+        Ok(i.map(|i| start + i as u64))
     }
 }
 
@@ -464,12 +504,56 @@ mod tests {
     #[test]
     fn search_finds_next_and_highlights() {
         let (_d, mut v) = view(b"one Two\nthree two\n");
-        assert!(v.search("two", 80, |_| true).unwrap());
+        assert_eq!(v.search("two", 80, false, || true).unwrap(), Search::Found);
         assert_eq!(v.found, Some((4, 3)));
         assert_eq!(v.rows(80, 1)[0].highlight, Some((4, 7)));
-        assert!(v.search("two", 80, |_| true).unwrap());
+        assert_eq!(v.search("two", 80, false, || true).unwrap(), Search::Found);
         assert_eq!(v.top(), 8);
-        assert!(!v.search("two", 80, |_| true).unwrap());
+        assert_eq!(v.search("two", 80, false, || true).unwrap(), Search::Continued);
+        assert_eq!((v.found, v.top()), (Some((4, 3)), 0));
+        assert_eq!(v.search("four", 80, false, || true).unwrap(), Search::NotFound);
+    }
+
+    #[test]
+    fn search_goes_back() {
+        let (_d, mut v) = view(b"aaa\nb\naa\n");
+        let back = |v: &mut Viewer| (v.search("aa", 80, true, || true).unwrap(), v.found);
+        assert_eq!(back(&mut v), (Search::Continued, Some((6, 2))));
+        assert_eq!(v.top(), 6);
+        // Matches may overlap, as when searching forwards.
+        assert_eq!(back(&mut v), (Search::Found, Some((1, 2))));
+        assert_eq!(back(&mut v), (Search::Found, Some((0, 2))));
+        assert_eq!(back(&mut v), (Search::Continued, Some((6, 2))));
+        v.toggle_hex();
+        assert_eq!((back(&mut v), v.top()), ((Search::Found, Some((1, 2))), 0));
+        // The only match is found again.
+        assert_eq!(v.search("b", 80, true, || true).unwrap(), Search::Continued);
+        assert_eq!(v.search("b", 80, true, || true).unwrap(), Search::Continued);
+        assert_eq!(v.found, Some((4, 1)));
+    }
+
+    #[test]
+    fn search_crosses_blocks_and_stops() {
+        let block = SEARCH_BLOCK as usize;
+        let mut data = vec![b'.'; 2 * block + 100];
+        // Across the edge of a block from the start, and of one from the end.
+        for at in [block - 1, data.len() - block - 1] {
+            data[at..at + 3].copy_from_slice(b"two");
+        }
+        let places = [block as u64 - 1, (data.len() - block) as u64 - 1];
+        let (_d, mut v) = view(&data);
+        for (backwards, expected) in [(false, places), (true, [places[1], places[0]])] {
+            v.found = None;
+            v.top = if backwards { v.size } else { 0 };
+            for place in expected {
+                assert_eq!(v.search("two", 80, backwards, || true).unwrap(), Search::Found);
+                assert_eq!(v.found, Some((place, 3)));
+            }
+            let before = (v.found, v.top());
+            assert_eq!(v.search("none", 80, backwards, || true).unwrap(), Search::NotFound);
+            assert_eq!(v.search("none", 80, backwards, || false).unwrap(), Search::Stopped);
+            assert_eq!((v.found, v.top()), before);
+        }
     }
 
     #[test]

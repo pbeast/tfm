@@ -1184,6 +1184,76 @@ fn viewer_shows_syntax_and_search_matches() {
 }
 
 #[test]
+fn viewer_finds_next_and_previous() {
+    let (shift, ctrl, alt) = (KeyModifiers::SHIFT, KeyModifiers::CONTROL, KeyModifiers::ALT);
+    let mut t = Test::new();
+    fs::write(t.path("left/two.rs"), "x1\nx2\nx3\n").unwrap();
+    fs::write(t.path("left/a.md"), "x1\n\nx2\n\nx3\n").unwrap();
+    t.app.reload();
+    let keys = "Shift+F7/n Next  Alt+F7/N Previous";
+    for (name, hex) in [("two.rs", false), ("two.rs", true), ("a.md", false)] {
+        t.on(name);
+        t.press(KeyCode::F(3));
+        if hex {
+            t.press(KeyCode::Char('h'));
+        }
+        assert!(!t.screen(100, 3).contains(keys));
+        // Without a search yet, they ask what to find.
+        t.app.key(KeyEvent::new(KeyCode::F(7), alt));
+        t.text("x");
+        t.press(KeyCode::Enter);
+        let screen = t.screen(100, 3);
+        assert!(screen.contains("Search") && screen.contains(keys), "{screen}");
+        let place = |t: &Test| {
+            let state = t.app.viewer.as_ref().unwrap();
+            let notice = state.notice.clone().unwrap_or_default();
+            (state.viewer.found.map(|f| f.0), state.page.top, notice)
+        };
+        let first = place(&t);
+        let (n, back) = (KeyCode::Char('n'), KeyCode::Char('N'));
+        let f7 = KeyCode::F(7);
+        t.press(n);
+        let second = place(&t);
+        assert_ne!(first, second);
+        t.app.key(KeyEvent::new(f7, shift));
+        let third = place(&t);
+        assert_ne!(second, third);
+        for (key, expected) in [
+            (KeyEvent::new(back, shift), &second),
+            (KeyEvent::new(f7, alt), &first),
+            (KeyEvent::new(f7, ctrl), &second),
+            (KeyEvent::new(f7, ctrl | shift), &first),
+        ] {
+            t.app.key(key);
+            assert_eq!(&place(&t), expected, "{name} {key:?}");
+        }
+        t.press(back);
+        assert_eq!(place(&t), (third.0, third.1, "Continued from the end".into()));
+        t.press(n);
+        assert_eq!(place(&t), (first.0, first.1, "Continued from the top".into()));
+        let screen = t.screen(100, 3);
+        assert!(screen.contains("Continued from the top") && screen.contains(keys), "{screen}");
+        t.click_text("n Next");
+        assert_eq!(place(&t), second);
+        t.screen(100, 3);
+        t.click_text("N Previous");
+        assert_eq!(place(&t), first);
+        // With less room, only the letters.
+        let screen = t.screen(70, 3);
+        assert!(screen.contains(" n Next  N Previous") && !screen.contains("Alt"), "{screen}");
+        assert!(!t.screen(50, 3).contains("Next"));
+        // Nothing to go to.
+        t.press(f7);
+        t.text("yy");
+        t.press(KeyCode::Enter);
+        assert!(!t.screen(100, 3).contains(keys));
+        t.press(KeyCode::Up);
+        assert!(!t.screen(100, 3).contains(keys));
+        t.press(KeyCode::Esc);
+    }
+}
+
+#[test]
 fn markdown_switches_between_source_and_rendered() {
     let mut t = Test::new();
     let filler = "word\n\n".repeat(30);

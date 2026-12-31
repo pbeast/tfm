@@ -5,6 +5,7 @@
 //! switching between source and rendered view.
 
 use crate::highlight::Style;
+use crate::viewer::Search;
 use crate::{markdown, viewer};
 use std::fs::File;
 use std::io::Read;
@@ -424,19 +425,24 @@ impl Page {
         .collect()
     }
 
-    /// Finds text after the last match, or from the first visible row, ignoring ASCII case. Text
-    /// is found also where it is broken between rows.
-    pub fn search(&mut self, text: &str) -> bool {
+    /// Finds the next match after the last one, or from the first visible row, ignoring ASCII case;
+    /// or the previous one before that place. Continues from the other end. Text is found also
+    /// where it is broken between rows.
+    pub fn search(&mut self, text: &str, backwards: bool) -> Search {
         let needle: Vec<char> = text.to_ascii_lowercase().chars().collect();
         if needle.is_empty() {
-            return false;
+            return Search::NotFound;
         }
-        let from = self.found.first().map_or((self.top, 0), |f| (f.0, f.1 + 1));
-        let mut row = from.0.min(self.rows.len());
-        while row > 0 && self.rows.get(row).is_some_and(|r| r.joined.is_some()) {
-            row -= 1;
-        }
-        while row < self.rows.len() {
+        let from = match self.found.first() {
+            Some(f) if backwards => (f.0, f.1),
+            Some(f) => (f.0, f.1 + 1),
+            None => (self.top, 0),
+        };
+        // The match to go to, and the one to continue with from the other end.
+        let mut hit: Option<Vec<(char, usize, usize)>> = None;
+        let mut other = None;
+        let mut row = 0;
+        while row < self.rows.len() && (hit.is_none() || backwards && row <= from.0) {
             // One line of text, with the place of each character.
             let mut line: Vec<(char, usize, usize)> = Vec::new();
             loop {
@@ -450,22 +456,29 @@ impl Page {
                     break;
                 }
             }
-            let hit = line.windows(needle.len()).find(|w| {
-                (w[0].1, w[0].2) >= from && w.iter().map(|p| p.0).eq(needle.iter().copied())
-            });
-            if let Some(hit) = hit {
-                self.found.clear();
-                for &(_, row, i) in hit {
-                    match self.found.last_mut() {
-                        Some(f) if f.0 == row => f.2 = i + 1,
-                        _ => self.found.push((row, i, i + 1)),
-                    }
+            for w in line.windows(needle.len()) {
+                if !w.iter().map(|p| p.0).eq(needle.iter().copied()) {
+                    continue;
                 }
-                self.top = self.found[0].0;
-                return true;
+                let wanted = ((w[0].1, w[0].2) < from) == backwards;
+                let place = if wanted { &mut hit } else { &mut other };
+                // Backwards, the last one counts.
+                if backwards || place.is_none() {
+                    *place = Some(w.to_vec());
+                }
             }
         }
-        false
+        let result = if hit.is_some() { Search::Found } else { Search::Continued };
+        let Some(hit) = hit.or(other) else { return Search::NotFound };
+        self.found.clear();
+        for (_, row, i) in hit {
+            match self.found.last_mut() {
+                Some(f) if f.0 == row => f.2 = i + 1,
+                _ => self.found.push((row, i, i + 1)),
+            }
+        }
+        self.top = self.found[0].0;
+        result
     }
 
     pub fn forget_match(&mut self) {
@@ -613,11 +626,25 @@ mod tests {
     #[test]
     fn search_crosses_row_breaks() {
         let mut p = page(b"one Two three\n\n- two **th**ree\n", 8);
-        assert!(p.search("two th"));
-        assert_eq!(p.found, [(0, 4, 7), (1, 0, 2)]);
-        assert!(p.search("two th"));
-        assert_eq!(p.found, [(3, 2, 5), (4, 2, 4)]);
-        assert!(!p.search("two th"));
+        let (first, second) = ([(0, 4, 7), (1, 0, 2)], [(3, 2, 5), (4, 2, 4)]);
+        for (backwards, result, found) in [
+            (false, Search::Found, first),
+            (false, Search::Found, second),
+            (false, Search::Continued, first),
+            (true, Search::Continued, second),
+            (true, Search::Found, first),
+        ] {
+            assert_eq!(p.search("two th", backwards), result);
+            assert_eq!((&p.found[..], p.top), (&found[..], found[0].0));
+        }
+        assert_eq!(p.search("four", true), Search::NotFound);
+        // Several in one line.
+        p.forget_match();
+        p.top = 1;
+        for (backwards, found) in [(true, (0, 6, 7)), (true, (0, 0, 1)), (false, (0, 6, 7))] {
+            assert_eq!(p.search("o", backwards), Search::Found);
+            assert_eq!(p.found, [found]);
+        }
     }
 
     #[test]
