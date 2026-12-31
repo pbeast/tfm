@@ -8,6 +8,7 @@ use crate::panel::Kind;
 use crate::platform::Platform;
 use crate::render::{self, Document};
 use crate::sftp::address;
+use crate::svg::{self, Drawing};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::fs::{self, File, Metadata};
@@ -65,6 +66,8 @@ pub enum Content {
         cut: bool,
         /// The rendered view, for types that have one.
         rendered: Option<Arc<Document>>,
+        /// For an SVG file, the rendered view as a picture, if asked for.
+        drawing: Option<Drawing>,
     },
     Folder(FolderInfo),
     Image {
@@ -159,6 +162,14 @@ impl Preview {
     pub fn document(&self) -> Option<Arc<Document>> {
         self.with(|content, _| match content {
             Content::Text { rendered, .. } => rendered.clone(),
+            _ => None,
+        })
+    }
+
+    /// The rendered view of an SVG file, if it was asked for.
+    pub fn drawing(&self) -> Option<Drawing> {
+        self.with(|content, _| match content {
+            Content::Text { drawing, .. } => drawing.clone(),
             _ => None,
         })
     }
@@ -298,7 +309,8 @@ impl Worker {
         if let Some(found) = certificate::describe(path, &bytes, now.as_secs() as i64) {
             let line = |l: &certificate::Line| clean(l.iter().map(|(s, text)| (*s, text.as_str())));
             let lines = found.lines.iter().map(line).collect();
-            return Ok(Content::Text { lines, language: found.kind, cut, rendered: None });
+            let language = found.kind;
+            return Ok(Content::Text { lines, language, cut, rendered: None, drawing: None });
         }
         if bytes.contains(&0) {
             return Ok(self.image(path).unwrap_or(Content::Binary));
@@ -308,8 +320,9 @@ impl Worker {
         let mut highlighter = Highlighter::new(path, text.lines().next().unwrap_or_default());
         let language = highlighter.language().to_string();
         let plain = || text.split_inclusive('\n').map(|l| clean([(Style::default(), l)])).collect();
-        if highlighter.is_plain() {
-            return Ok(Content::Text { lines: plain(), language, cut, rendered: None });
+        let mut drawing = (self.pictures && svg::is_svg(path)).then_some(Drawing::Pending);
+        if highlighter.is_plain() && drawing.is_none() {
+            return Ok(Content::Text { lines: plain(), language, cut, rendered: None, drawing });
         }
         let render = render::renderer(path);
         let rendered = |colours| {
@@ -322,7 +335,18 @@ impl Worker {
             language: language.clone(),
             cut,
             rendered: rendered(false),
+            drawing: drawing.clone(),
         });
+        if drawing.is_some() {
+            drawing = Some(self.draw(path));
+            self.show(Content::Text {
+                lines: plain(),
+                language: language.clone(),
+                cut,
+                rendered: None,
+                drawing: drawing.clone(),
+            });
+        }
         let mut lines = Vec::new();
         for line in text.split_inclusive('\n') {
             if self.shared.cancelled() {
@@ -330,7 +354,20 @@ impl Worker {
             }
             lines.push(clean(highlighter.line(line)));
         }
-        Ok(Content::Text { lines, language, cut, rendered: rendered(true) })
+        Ok(Content::Text { lines, language, cut, rendered: rendered(true), drawing })
+    }
+
+    fn draw(&self, path: &Path) -> Drawing {
+        let mut bytes = Vec::new();
+        let limit = render::MAX_BYTES + 1;
+        let read = self.files.read(path, &mut |r| r.take(limit).read_to_end(&mut bytes).map(drop));
+        match read {
+            Err(e) => Drawing::Failed(e.to_string()),
+            Ok(()) if bytes.len() as u64 > render::MAX_BYTES => {
+                Drawing::Failed("It is over 4 MB".into())
+            }
+            Ok(()) => svg::draw(bytes, &self.shared.cancelled),
+        }
     }
 }
 
@@ -560,6 +597,32 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
         assert!(matches!(preview(&path), Content::Image { picture: None, problem: Some(_), .. }));
+    }
+
+    #[test]
+    fn svg_files_have_a_source_and_a_drawing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.SVG");
+        // The preview shows only the start of the source, but draws all of it.
+        let filler = "<!-- filler -->\n".repeat(20_000);
+        let start = "<svg xmlns='http://www.w3.org/2000/svg' width='30' height='10'>\n";
+        fs::write(&path, format!("{start}{filler}<path d='M0 0h9v9z'/></svg>")).unwrap();
+        let content = preview(&path);
+        let (lines, language, cut) = text(&content);
+        assert_eq!((lines[0].as_str(), language, cut), (start.trim_end(), "XML", true));
+        let Content::Text { drawing, .. } = &content else { unreachable!() };
+        assert!(matches!(drawing, Some(Drawing::Ready { width: 30, height: 10, .. })));
+        let Content::Text { drawing: None, .. } = preview_with(&path, false) else {
+            panic!("nobody asked for a picture")
+        };
+        fs::write(&path, "<svg").unwrap();
+        let Content::Text { drawing: Some(Drawing::Failed(_)), .. } = preview(&path) else {
+            panic!("it is damaged")
+        };
+        // Other text has none.
+        let path = dir.path().join("a.xml");
+        fs::write(&path, "<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+        assert!(matches!(preview(&path), Content::Text { drawing: None, .. }));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use super::{CopyProgress, Platform, Volume, unix};
+use crate::apple_double::{self, Attributes};
 use objc2_app_kit::{NSPasteboard, NSPasteboardTypeFileURL, NSPerformService};
 use objc2_foundation::{NSFileManager, NSString, NSURL};
 use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
@@ -35,6 +36,30 @@ const COPYFILE_CONTINUE: c_int = 0;
 const COPYFILE_QUIT: c_int = 2;
 
 const LOCKED: u32 = libc::UF_IMMUTABLE | libc::SF_IMMUTABLE;
+
+/// Calls `f` for the size, and again with a buffer. What it reads may grow in between.
+fn read_sized(f: impl Fn(*mut u8, usize) -> isize) -> io::Result<Vec<u8>> {
+    loop {
+        let size = f(ptr::null_mut(), 0);
+        let size = usize::try_from(size).map_err(|_| io::Error::last_os_error())?;
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let mut buf = vec![0; size];
+        match usize::try_from(f(buf.as_mut_ptr(), size)) {
+            Ok(len) => {
+                buf.truncate(len);
+                return Ok(buf);
+            }
+            Err(_) => {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ERANGE) {
+                    return Err(e);
+                }
+            }
+        }
+    }
+}
 
 struct State(CopyState);
 
@@ -177,6 +202,61 @@ impl Platform for MacOs {
         self.mark_origin(old, new)?;
         let now = std::time::SystemTime::now();
         std::fs::File::options().write(true).open(new)?.set_modified(now)
+    }
+
+    fn attributes(&self, path: &Path) -> io::Result<Attributes> {
+        let path = cstr(path)?;
+        let names = read_sized(|buf, len| {
+            // SAFETY: the path is a valid C string, and the buffer has the given size.
+            unsafe { libc::listxattr(path.as_ptr(), buf.cast(), len, libc::XATTR_NOFOLLOW) }
+        });
+        let names = match names {
+            Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => return Ok(Attributes::new()),
+            names => names?,
+        };
+        let mut found = Attributes::new();
+        let mut size = 0;
+        for name in names.split(|b| *b == 0) {
+            let Ok(name) = std::str::from_utf8(name) else { continue };
+            if !apple_double::is_kept(name) {
+                continue;
+            }
+            let c_name = CString::new(name)?;
+            let get = |buf: *mut u8, len| {
+                // SAFETY: as above, and the name is a valid C string.
+                unsafe {
+                    let (path, name) = (path.as_ptr(), c_name.as_ptr());
+                    libc::getxattr(path, name, buf.cast(), len, 0, libc::XATTR_NOFOLLOW)
+                }
+            };
+            let len = u64::try_from(get(ptr::null_mut(), 0)).unwrap_or(0);
+            // Half, because the names and the list need room as well.
+            if size + len > apple_double::MAX_SIZE / 2 {
+                continue;
+            }
+            size += len;
+            match read_sized(get) {
+                Ok(value) => found.push((name.into(), value)),
+                // Removed in the meantime.
+                Err(e) if e.raw_os_error() == Some(libc::ENOATTR) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(found)
+    }
+
+    fn set_attributes(&self, copy: &Path, attributes: &Attributes) {
+        let Ok(copy) = cstr(copy) else { return };
+        for (name, value) in attributes {
+            let Ok(name) = CString::new(&**name) else { continue };
+            // SAFETY: the path and the name are valid C strings, and the value has the given size.
+            // One that can't be stored is no reason to refuse the file.
+            unsafe {
+                let (path, name) = (copy.as_ptr(), name.as_ptr());
+                let options = libc::XATTR_NOFOLLOW;
+                libc::setxattr(path, name, value.as_ptr().cast(), value.len(), 0, options);
+            }
+        }
     }
 
     fn mark_origin(&self, archive: &Path, copy: &Path) -> io::Result<()> {

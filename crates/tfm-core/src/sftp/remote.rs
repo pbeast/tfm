@@ -84,6 +84,37 @@ impl RemoteFs {
         }
     }
 
+    /// Whether two names in one folder, of which `b` was found, are the same item because the server
+    /// doesn't tell capitals apart. Then its list has only one of them.
+    pub(crate) fn is_other_case(&self, a: &Path, b: &Path) -> bool {
+        let (Some(folder), Some(old), Some(new)) = (a.parent(), a.file_name(), b.file_name())
+        else {
+            return false;
+        };
+        old != new
+            && a.parent() == b.parent()
+            && crate::ops::differs_in_case_only(a, b)
+            && self.names(folder).is_ok_and(|names| {
+                names.iter().any(|n| n == old) && !names.iter().any(|n| n == new)
+            })
+    }
+
+    /// Changes the capitals of a name. The server would say that the new name is taken, so this
+    /// takes another name in between.
+    fn rename_case(&self, client: &Client, from: &[u8], to: &[u8]) -> io::Result<()> {
+        let name = crate::ops::temporary_name(Path::new("x"));
+        let between = joined(parent(to).unwrap_or(b"/"), name.as_os_str().as_encoded_bytes());
+        let set_aside = |e: io::Error| io::Error::new(e.kind(), SetAside { reason: e, name });
+        if let Err(e) = client.rename(from, &between) {
+            // Without a reply, it may have happened.
+            return Err(if client.is_closed() { set_aside(e) } else { e });
+        }
+        client.rename(&between, to).map_err(|e| match client.rename(&between, from) {
+            Ok(()) => e,
+            Err(_) => set_aside(e),
+        })
+    }
+
     /// Replaces a file on a server that can't do it in one step.
     fn replace(&self, client: &Client, from: &[u8], to: &[u8]) -> io::Result<()> {
         if client.lstat(to).is_err() {
@@ -241,7 +272,11 @@ impl Store for RemoteFs {
 
     fn rename(&self, src: &Path, dst: &Path, replace: bool) -> io::Result<()> {
         let (_, from) = split(src).ok_or(io::ErrorKind::InvalidInput)?;
+        let case_only = crate::ops::differs_in_case_only(src, dst) && src != dst;
         self.on(dst, |client, to| {
+            if case_only && client.lstat(to).is_ok() && self.is_other_case(src, dst) {
+                return self.rename_case(client, &from, to);
+            }
             if replace && client.has(POSIX_RENAME) {
                 return client.posix_rename(&from, to);
             }

@@ -4,6 +4,7 @@ use super::{
     Answer, Cancelled, Destination, FileInfo, Question, Secret, Worker, lock_progress,
     temporary_name,
 };
+use crate::apple_double;
 use crate::archive::{Archive, Stored};
 use crate::files::{ArchiveLock, Entered, FileKind, Meta};
 use crate::pack::{Packer, Protection, entry_name};
@@ -92,17 +93,42 @@ impl Change {
         self.origin(path).map(|(_, meta)| ((&meta).into(), true))
     }
 
-    /// Removes an old entry and everything below it.
+    /// Removes an old entry and everything below it, with the attributes that macOS has put into
+    /// the archive for them.
     pub fn remove(&mut self, path: &Path) {
-        if let Some((old, _)) = self.origin(path) {
-            self.fates.insert(old, None);
+        let attributes = [apple_double::place(path), apple_double::folder_of(path)];
+        for path in [Some(path.to_path_buf())].into_iter().chain(attributes).flatten() {
+            if let Some((old, _)) = self.origin(&path) {
+                self.fates.insert(old, None);
+            }
         }
     }
 
-    /// Gives an old entry and everything below it another path, which has to be free.
+    /// Gives an old entry and everything below it another path, which has to be free. The
+    /// attributes go with them.
     pub fn rename(&mut self, from: &Path, to: &Path) {
+        // Some may be left from an item that isn't there any more.
+        self.remove(to);
+        self.set_path(from, to);
+        for part in [apple_double::place, apple_double::folder_of] {
+            let Some(from) = part(from).filter(|from| self.origin(from).is_some()) else {
+                continue;
+            };
+            match part(to) {
+                Some(to) => self.set_path(&from, &to),
+                None => _ = self.fates.insert(from, None),
+            }
+        }
+    }
+
+    fn set_path(&mut self, from: &Path, to: &Path) {
         self.fates.insert(from.to_path_buf(), Some(to.to_path_buf()));
         self.renamed.insert(to.to_path_buf(), from.to_path_buf());
+    }
+
+    /// Whether this operation has already written this path.
+    pub fn has_added(&self, path: &Path) -> bool {
+        self.added.contains_key(path)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -188,7 +214,23 @@ impl Change {
                 }
             }
         }
+        self.drop_empty(&mut remaining);
         Ok(remaining)
+    }
+
+    /// Leaves out the folders for attributes that this change has emptied.
+    fn drop_empty(&self, remaining: &mut Vec<(Stored, Option<String>)>) {
+        let ours = |path: &Path| path.starts_with(apple_double::FOLDER);
+        if !self.fates.keys().any(|path| ours(path)) {
+            return;
+        }
+        let place = |s: &Stored| self.fate(s.path.as_ref()?).filter(|path| ours(path));
+        let files = remaining.iter().filter(|(s, _)| !s.is_dir).filter_map(|(s, _)| place(s));
+        let used: HashSet<PathBuf> = files
+            .chain(self.added.keys().cloned())
+            .flat_map(|path| path.ancestors().map(Path::to_path_buf).collect::<Vec<_>>())
+            .collect();
+        remaining.retain(|(s, _)| !s.is_dir || place(s).is_none_or(|path| used.contains(&path)));
     }
 
     /// Folders that would vanish because the archive has no entry for them, and nothing is left in
@@ -202,6 +244,10 @@ impl Change {
         let mut vanishing: Vec<PathBuf> = Vec::new();
         for old in self.fates.keys() {
             let Some(folder) = old.parent().and_then(|p| self.fate(p)) else { continue };
+            // Nobody misses an empty folder for attributes.
+            if folder.starts_with(apple_double::FOLDER) {
+                continue;
+            }
             if !folder.as_os_str().is_empty() && !there.contains(&folder) {
                 there.extend(folder.ancestors().map(Path::to_path_buf));
                 vanishing.push(folder);

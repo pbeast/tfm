@@ -63,6 +63,9 @@ pub struct Changed {
     /// The name before renaming.
     pub old_path: Option<PathBuf>,
     pub change: Change,
+    /// A submodule with changes that aren't committed in it, but with the commit that this
+    /// repository expects. Staging it does nothing.
+    pub only_inside: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +94,8 @@ pub struct Status {
     /// The current commit. None before the first one.
     pub oid: Option<String>,
     pub upstream: Upstream,
+    /// The latest known commit of the upstream.
+    pub upstream_oid: Option<String>,
     pub conflicts: Vec<Changed>,
     pub staged: Vec<Changed>,
     /// Changes that aren't staged, and new files.
@@ -192,7 +197,18 @@ pub fn status(folder: &Path) -> Result<Option<Status>, Problem> {
     command.args(["status", "--porcelain=v2", "--branch", "-z"]);
     command.arg(format!("--untracked-files={untracked}"));
     let out = output(command)?;
-    Ok(Some(parse(root, &out)))
+    let mut status = parse(root, &out);
+    if matches!(status.upstream, Upstream::At { .. }) {
+        status.upstream_oid = upstream_oid(&status.root);
+    }
+    Ok(Some(status))
+}
+
+/// `git status` doesn't tell this.
+fn upstream_oid(root: &Path) -> Option<String> {
+    let mut command = query(root).ok()?;
+    command.args(["rev-parse", "--quiet", "--verify", "@{upstream}"]);
+    Some(String::from_utf8_lossy(&output(command).ok()?).trim().into())
 }
 
 /// Whether the user doesn't want to see files that git doesn't know, for example in a home folder.
@@ -250,7 +266,7 @@ pub fn diff(
 ) -> Result<Vec<u8>, Problem> {
     let mut command = query(root)?;
     allow_network(&mut command, root);
-    command.arg("diff").args(PLAIN);
+    command.args(["-c", "core.quotePath=false", "diff"]).args(PLAIN);
     if section == Section::Staged {
         command.arg("--cached");
     }
@@ -493,6 +509,7 @@ fn parse(root: PathBuf, out: &[u8]) -> Status {
         head: Head::Detached(String::new()),
         oid: None,
         upstream: Upstream::None,
+        upstream_oid: None,
         conflicts: Vec::new(),
         staged: Vec::new(),
         changes: Vec::new(),
@@ -503,20 +520,22 @@ fn parse(root: PathBuf, out: &[u8]) -> Status {
         let field = |n: usize| record.splitn(n + 1, |b| *b == b' ').nth(n).unwrap_or_default();
         match record.first() {
             Some(b'#') => header(&mut status, &String::from_utf8_lossy(record)),
-            Some(b'1') => add(&mut status, field(1), path(field(8)), None),
+            Some(b'1') => add(&mut status, field(1), field(2), path(field(8)), None),
             Some(b'2') => {
                 let old = records.next().map(path);
-                add(&mut status, field(1), path(field(9)), old);
+                add(&mut status, field(1), field(2), path(field(9)), old);
             }
             Some(b'u') => status.conflicts.push(Changed {
                 path: path(field(10)),
                 old_path: None,
                 change: Change::Conflict,
+                only_inside: false,
             }),
             Some(b'?') => status.changes.push(Changed {
                 path: path(field(1)),
                 old_path: None,
                 change: Change::New,
+                only_inside: false,
             }),
             _ => {}
         }
@@ -547,23 +566,26 @@ fn header(status: &mut Status, line: &str) {
     }
 }
 
-/// Adds a file by git's two letters for it: what is staged, and what isn't.
-fn add(status: &mut Status, letters: &[u8], path: PathBuf, old: Option<PathBuf>) {
+/// Adds a file by git's two letters for it: what is staged, and what isn't. `submodule` is `N...`
+/// for a file, or else `S` and what changed: the commit (`C`), files (`M`), new files (`U`).
+fn add(status: &mut Status, letters: &[u8], submodule: &[u8], path: PathBuf, old: Option<PathBuf>) {
     let change = |letter: Option<&u8>| {
         Some(match letter? {
             b'.' => return None,
-            b'A' => Change::Added,
+            // A copy is a new file: what happens to it doesn't concern the original.
+            b'A' | b'C' => Change::Added,
             b'D' => Change::Deleted,
-            b'R' | b'C' => Change::Renamed,
+            b'R' => Change::Renamed,
             _ => Change::Modified,
         })
     };
     let file = |change: Change| {
         let old_path = old.clone().filter(|_| change == Change::Renamed);
-        Changed { path: path.clone(), old_path, change }
+        Changed { path: path.clone(), old_path, change, only_inside: false }
     };
     status.staged.extend(change(letters.first()).map(file));
-    status.changes.extend(change(letters.get(1)).map(file));
+    let only_inside = letters.get(1) == Some(&b'M') && submodule.starts_with(b"S.");
+    status.changes.extend(change(letters.get(1)).map(|c| Changed { only_inside, ..file(c) }));
 }
 
 #[cfg(test)]

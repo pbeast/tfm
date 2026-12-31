@@ -38,6 +38,7 @@ fn main() -> ExitCode {
         ("secrets_are_not_in_arguments_or_environment", secrets_stay_out_of_sight),
         ("an_interrupt_for_our_group_does_not_reach_ssh", ssh_has_its_own_group),
         ("a_missing_ssh_is_explained", a_missing_ssh_is_explained),
+        ("ssh_stays_in_the_foreground", ssh_stays_in_the_foreground),
     ];
     let threads: Vec<_> =
         cases.iter().map(|(name, case)| (name, std::thread::spawn(*case))).collect();
@@ -74,6 +75,9 @@ fn fake_ssh(args: &[String]) -> ExitCode {
     if args.iter().any(|a| a == "-G") {
         println!("host {host}\nuser pavel\nhostname 127.0.0.1\nport 4504");
         println!("stricthostkeychecking ask\nidentityfile ~/.ssh/id_rsa");
+        if host == "background" {
+            println!("forkafterauthentication yes\nstdinnull no");
+        }
         return ExitCode::SUCCESS;
     }
     let mut notes = format!("pid {}\n", std::process::id());
@@ -278,6 +282,15 @@ fn ssh_has_its_own_group() {
         let ours = format!("group {}\n", unsafe { libc::getpgid(0) });
         assert!(t.notes().contains("group ") && !t.notes().contains(&ours));
     }
+}
+
+fn ssh_stays_in_the_foreground() {
+    let setting = "ForkAfterAuthentication=no";
+    let t = Try::new("background", &["yes", PASSWORD]);
+    assert!(t.result.is_ok() && t.notes().contains(setting));
+    // Older versions don't know the setting, so they must not get it.
+    let t = Try::new("web", &["yes", PASSWORD]);
+    assert!(t.result.is_ok() && !t.notes().contains(setting));
 }
 
 fn a_missing_ssh_is_explained() {

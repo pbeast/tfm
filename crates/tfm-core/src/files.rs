@@ -4,6 +4,7 @@
 //! disk can be below a file, so such a path can't mean anything else. [`Files`] finds the
 //! [`Source`] that a path belongs to; panels, previews and copying don't know the difference.
 
+use crate::apple_double::Attributes;
 use crate::archive::{Archive, Unlock};
 use crate::panel::{Entry, Kind};
 use crate::platform::{CopyProgress, Platform};
@@ -72,6 +73,11 @@ pub trait Source: Send + Sync {
     fn is_stale(&self, dir: &Path, listing: &Listing) -> bool;
 
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<Meta>;
+
+    /// The extended attributes of a file or folder that an archive should keep.
+    fn attributes(&self, _path: &Path) -> io::Result<Attributes> {
+        Ok(Attributes::new())
+    }
 
     /// Where a link leads, as it is stored.
     fn link_target(&self, path: &Path) -> io::Result<PathBuf>;
@@ -180,6 +186,10 @@ impl Source for Disk {
 
     fn read(&self, path: &Path, f: &mut ReadWith) -> io::Result<()> {
         f(&mut File::open(path)?)
+    }
+
+    fn attributes(&self, path: &Path) -> io::Result<Attributes> {
+        self.0.attributes(path)
     }
 
     fn copy_file(
@@ -429,6 +439,11 @@ impl Files {
         source.metadata(&path, follow)
     }
 
+    pub fn attributes(&self, path: &Path) -> io::Result<Attributes> {
+        let (source, path) = self.item(path)?;
+        source.attributes(&path)
+    }
+
     pub fn link_target(&self, path: &Path) -> io::Result<PathBuf> {
         let (source, path) = self.item(path)?;
         source.link_target(&path)
@@ -568,7 +583,17 @@ impl Files {
             return self.platform.same_file(a, b);
         }
         let folder = |path: &Path| path.parent().and_then(|p| self.real(p).ok());
-        self.same_account(a, b) && a.file_name() == b.file_name() && folder(a) == folder(b)
+        self.same_account(a, b)
+            && folder(a) == folder(b)
+            && (a.file_name() == b.file_name() || self.is_other_case(a, b))
+    }
+
+    /// Whether `b` is the name of `a` in other capitals, on a server that doesn't tell them apart.
+    /// `b` must have been found.
+    pub(crate) fn is_other_case(&self, a: &Path, b: &Path) -> bool {
+        self.same_place(a, b)
+            && a.parent() == b.parent()
+            && self.remote(a).is_some_and(|r| r.is_ok_and(|r| r.is_other_case(a, b)))
     }
 
     /// Whether a new item is also there in another place, which then is the same place under

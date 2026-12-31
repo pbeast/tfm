@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
+use tfm_core::apple_double;
 use tfm_core::files::{Entered, FileKind, Files, Meta};
 use tfm_core::ops::*;
 use tfm_core::pack::{Encryption, Packer, Protection};
@@ -813,4 +814,199 @@ fn the_unfinished_archive_is_private() {
     t.just(OpKind::Copy, &["src/new"], new);
     let mode = |p: &str| t.path(p).metadata().unwrap().permissions().mode();
     assert_eq!(mode("new.zip"), mode("src/new"));
+}
+
+// --- Extended attributes ---
+
+/// The names of the attributes that an archive has for an item.
+fn attributes(t: &Test, path: &str) -> Vec<String> {
+    let found = t.files.attributes(&t.path(path)).unwrap();
+    found.into_iter().map(|(name, _)| name).collect()
+}
+
+impl Test {
+    /// Writes an archive as Archive Utility does. Every item has an attribute with its own name.
+    fn mac_zip(&self, zip: &str, protection: Option<Protection>, names: &[&str]) {
+        let _ = fs::remove_file(self.path(zip));
+        let file = File::options().read(true).write(true).create_new(true).open(self.path(zip));
+        let mut p = Packer::new(file.unwrap(), protection, Box::new(|e| panic!("{e}")));
+        p.add_dir("__MACOSX", &meta(FileKind::Dir)).unwrap();
+        for name in names {
+            let item = Path::new(name.trim_end_matches('/'));
+            if name.ends_with('/') {
+                p.add_dir(item.to_str().unwrap(), &meta(FileKind::Dir)).unwrap();
+                p.add_dir(&format!("__MACOSX/{}", item.display()), &meta(FileKind::Dir)).unwrap();
+            } else {
+                let mut body = name.as_bytes();
+                p.add_file(name, &meta(FileKind::File), &mut body, &mut |_| true).unwrap();
+            }
+            let data = apple_double::write(&vec![(item.display().to_string(), vec![1])]);
+            let place = apple_double::place(item).unwrap();
+            let place = tfm_core::pack::entry_name(&place).unwrap();
+            p.add_file(&place, &meta(FileKind::File), &mut &data[..], &mut |_| true).unwrap();
+        }
+        p.finish().unwrap();
+    }
+}
+
+#[test]
+fn attributes_follow_renamed_items() {
+    let t = Test::empty();
+    t.mac_zip("a.zip", None, &["d/", "d/one", "d/two", "x"]);
+    t.just(OpKind::Move, &["a.zip/d"], t.exact("a.zip/new"));
+    t.just(OpKind::Move, &["a.zip/new/one"], t.to("a.zip"));
+    assert_eq!(attributes(&t, "a.zip/new"), ["d"]);
+    assert_eq!(attributes(&t, "a.zip/new/two"), ["d/two"]);
+    assert_eq!(attributes(&t, "a.zip/one"), ["d/one"]);
+    // Replacing a file replaces its attributes.
+    t.run(OpKind::Move, &["a.zip/one"], t.exact("a.zip/x"), &[OVERWRITE]);
+    assert_eq!(attributes(&t, "a.zip/x"), ["d/one"]);
+    let expected = [
+        "__MACOSX/",
+        "__MACOSX/._new",
+        "__MACOSX/._x",
+        "__MACOSX/new/",
+        "__MACOSX/new/._two",
+        "new/",
+        "new/two",
+        "x",
+    ];
+    assert_eq!(t.stored(), expected);
+}
+
+#[test]
+fn attributes_go_with_deleted_items() {
+    let t = Test::empty();
+    t.mac_zip("a.zip", None, &["d/", "d/one", "x"]);
+    t.just(OpKind::Delete, &["a.zip/d/one"], None);
+    assert_eq!(t.stored(), ["__MACOSX/", "__MACOSX/._d", "__MACOSX/._x", "d/", "x"]);
+    t.just(OpKind::Delete, &["a.zip/d", "a.zip/x"], None);
+    assert!(t.stored().is_empty(), "{:?}", t.stored());
+}
+
+#[test]
+fn a_replaced_file_loses_the_old_attributes() {
+    let t = Test::empty();
+    t.mac_zip("a.zip", None, &["d/", "d/new"]);
+    fs::write(t.path("new"), "other").unwrap();
+    t.run(OpKind::Copy, &["new"], t.to("a.zip/d"), &[OVERWRITE]);
+    assert_eq!((t.read("a.zip/d/new"), attributes(&t, "a.zip/d/new")), ("other".into(), vec![]));
+}
+
+#[test]
+fn attributes_go_into_other_archives() {
+    let t = Test::empty();
+    t.mac_zip("b.zip", None, &["d/", "d/one", "x"]);
+    t.zip(aes(), &["top"]);
+    t.files.enter(&t.path("a.zip"), Some("x".into())).unwrap();
+    // Also if the folder with them is copied as well, in either order.
+    let both = [["b.zip/d", "b.zip/__MACOSX"], ["b.zip/__MACOSX", "b.zip/d"]];
+    for (sources, to) in both.iter().zip([t.to("a.zip/first"), t.to("a.zip")]) {
+        t.just(OpKind::Copy, sources, to);
+    }
+    assert_eq!(attributes(&t, "a.zip/d/one"), ["d/one"]);
+    assert_eq!(attributes(&t, "a.zip/first/d"), ["d"]);
+    let mut zip = zip::ZipArchive::new(File::open(t.path("a.zip")).unwrap()).unwrap();
+    let index = zip.index_for_name("__MACOSX/d/._one").unwrap();
+    assert!(zip.by_index_raw(index).unwrap().encrypted());
+    t.just(OpKind::Move, &["b.zip/d"], t.to("a.zip/moved"));
+    assert_eq!(attributes(&t, "a.zip/moved/d/one"), ["d/one"]);
+    assert_eq!(t.tree("b.zip"), ["__MACOSX/", "__MACOSX/._x", "x"]);
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::*;
+    use std::process::Command;
+
+    const TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
+
+    fn does(program: &str, args: &[&str], path: &Path) -> String {
+        let out = Command::new(program).args(args).arg(path).output().unwrap();
+        assert!(out.status.success(), "{program} {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn xattr(args: &[&str], path: &Path) -> String {
+        does("/usr/bin/xattr", args, path).trim().into()
+    }
+
+    /// The folder src from `Test::new`, with attributes.
+    fn tagged() -> Test {
+        let t = Test::new();
+        xattr(&["-w", TAGS, "Red"], &t.path("src/new"));
+        xattr(&["-w", "com.apple.metadata:kMDItemWhereFroms", "secret"], &t.path("src/new"));
+        xattr(&["-w", "user.x", "deep"], &t.path("src/dir/deep/c"));
+        xattr(&["-w", "com.apple.ResourceFork", "fork"], &t.path("src/dir/deep/c"));
+        xattr(&["-w", TAGS, "Blue"], &t.path("src/dir"));
+        fs::set_permissions(t.path("src/new"), std::os::unix::fs::PermissionsExt::from_mode(0o444))
+            .unwrap();
+        t
+    }
+
+    fn check(t: &Test, folder: &str) {
+        let at = |p: &str| t.path(&format!("{folder}/{p}"));
+        assert_eq!(xattr(&["-p", TAGS], &at("new")), "Red");
+        assert_eq!(xattr(&["-p", TAGS], &at("dir")), "Blue");
+        assert_eq!(xattr(&["-p", "user.x"], &at("dir/deep/c")), "deep");
+        assert_eq!(xattr(&["-p", "com.apple.ResourceFork"], &at("dir/deep/c")), "fork");
+        assert_eq!(fs::read_to_string(at("new")).unwrap(), "new");
+    }
+
+    /// Not for what `ditto` unpacks, whose dates are an hour off in the other half of the year.
+    fn check_date(t: &Test, folder: &str) {
+        let at = |p: &str| t.path(&format!("{folder}/{p}"));
+        let modified = |p: PathBuf| {
+            let time = p.metadata().unwrap().modified().unwrap();
+            time.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs()
+        };
+        assert_eq!(modified(at("dir/deep/c")), modified(t.path("reference")));
+    }
+
+    fn with_date(t: &Test) {
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        fs::write(t.path("reference"), "").unwrap();
+        for p in ["src/dir/deep/c", "reference"] {
+            File::options().write(true).open(t.path(p)).unwrap().set_modified(old).unwrap();
+        }
+    }
+
+    #[test]
+    fn tags_survive_a_zip_file() {
+        for protection in [None, aes()] {
+            let t = tagged();
+            with_date(&t);
+            let to = Destination::Zip { path: t.path("n.zip"), protection };
+            t.just(OpKind::Copy, &["src/new", "src/dir"], Some(to));
+            t.files.enter(&t.path("n.zip"), Some("x".into())).unwrap();
+            assert_eq!(attributes(&t, "n.zip/dir/b"), Vec::<String>::new());
+            fs::create_dir(t.path("out")).unwrap();
+            t.just(OpKind::Copy, &["n.zip/new", "n.zip/dir"], t.to("out"));
+            check(&t, "out");
+            check_date(&t, "out");
+            assert!(!xattr(&[], &t.path("out/new")).contains("WhereFroms"));
+        }
+    }
+
+    #[test]
+    fn macos_reads_the_tags() {
+        let t = tagged();
+        let to = Destination::Zip { path: t.path("n.zip"), protection: None };
+        t.just(OpKind::Move, &["src/new", "src/dir"], Some(to));
+        let zip = t.path("n.zip");
+        does("/usr/bin/ditto", &["-x", "-k", zip.to_str().unwrap()], &t.path("out"));
+        check(&t, "out");
+        assert!(!t.path("out/__MACOSX").exists());
+    }
+
+    #[test]
+    fn reads_the_tags_from_macos() {
+        let t = tagged();
+        let src = t.path("src");
+        let args = ["-c", "-k", "--sequesterRsrc", src.to_str().unwrap()];
+        does("/usr/bin/ditto", &args, &t.path("n.zip"));
+        fs::create_dir(t.path("out")).unwrap();
+        t.just(OpKind::Copy, &["n.zip/new", "n.zip/dir"], t.to("out"));
+        check(&t, "out");
+    }
 }

@@ -122,6 +122,9 @@ pub fn connection(host: &str, client: Client) -> Connection {
         port: 22,
         strict: false,
         keys: Vec::new(),
+        alias: None,
+        attempts: 3,
+        detaches: false,
     };
     Connection::from_client(client, resolved)
 }

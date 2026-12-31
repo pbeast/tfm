@@ -68,6 +68,12 @@ impl Images {
         self.current.as_ref().is_some_and(|c| c.waiting.is_some())
     }
 
+    /// Whether this picture was prepared, even if that failed.
+    pub fn is_ready(&self, picture: &Arc<Picture>) -> bool {
+        self.current.as_ref().is_some_and(|c| Arc::ptr_eq(&c.picture, picture))
+            && !self.is_waiting()
+    }
+
     /// Prepares the wanted picture for a space of `room`. Returns whether a picture has to
     /// disappear from the screen, which takes clearing it.
     pub fn update(&mut self, wanted: Option<(Arc<Picture>, Size)>) -> bool {

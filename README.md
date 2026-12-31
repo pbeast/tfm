@@ -5,7 +5,7 @@
 <p>
   <a href="https://github.com/pbeast/tfm/releases"><img src="https://img.shields.io/github/v/release/pbeast/tfm?color=7dcfff&label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/macOS-Apple%20silicon%20%C2%B7%20Intel-5a5a5a" alt="macOS on Apple silicon and Intel">
-  <img src="https://img.shields.io/badge/Windows-early-ffa62b" alt="Windows support is early">
+  <img src="https://img.shields.io/badge/Windows-x64-5a5a5a" alt="Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-28c840" alt="MIT licence"></a>
 </p>
 
@@ -26,7 +26,7 @@ so you can still run any command.
   there stays intact. Deleted files go to the Trash, or to the
   Recycle Bin on Windows.
 - **See what's in a file without opening it.** Press Ctrl+Q, and the other panel shows the file under the cursor: text,
-  code in colour, formatted Markdown or a picture. For a folder, it shows the total size.
+  code in colour, formatted Markdown or a picture, also from an SVG file. For a folder, it shows the total size.
 - **Use ZIP files like folders.** Press Enter on one to look inside, and copy files in or out. You can also create ZIP
   files, with a password if you like.
 - **Work with files on a server.** Open an SFTP server in one panel and copy between it and your computer. Your existing
@@ -50,7 +50,7 @@ You can also save favorite folders, use the mouse, and choose from 18 colour the
 brew install pbeast/tap/tfm
 ```
 
-**Windows**, with [Scoop](https://scoop.sh). Support is newer there than on macOS.
+**Windows**, with [Scoop](https://scoop.sh):
 
 ```sh
 scoop bucket add pbeast https://github.com/pbeast/scoop-bucket
@@ -102,8 +102,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
   it. The first nine have the keys 1 to 9. `0` opens the SFTP servers: there, Enter connects, `+` adds a server, `-`
   disconnects, F4 changes or saves one, and F8 removes it.
 - **Command line:** Enter runs the command. `cd sftp://name/folder` opens a folder on a server, and `cd ~` comes back.
-- **Viewer** (F3): F2 or `w` wraps lines, F4 or `h` shows bytes, F5 or `r` switches between source and rendered Markdown, F7
-  or `/` searches, `n` finds the next match, and Esc or `q` closes it.
+- **Viewer** (F3): F2 or `w` wraps lines, F4 or `h` shows bytes, F5 or `r` switches between source and rendered view of
+  Markdown and SVG files, F7 or `/` searches, `n` finds the next match, and Esc or `q` closes it.
 - **Mouse:** click to move, double-click to open, right-click to select, and drag with the right button to select several.
   The F-keys, dialog buttons and the sort order in a panel's corner can be clicked. To select text, hold Shift, Option
   or Fn, depending on the terminal.
@@ -122,7 +122,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **To create one**, copy (F5) or move (F6) and turn on "Create a ZIP file" with Ctrl+T.
 - **A password** encrypts the files with AES-256, which some apps can't open. Ctrl+E switches to Legacy, which almost
   every app opens, but which is easy to crack. File names stay visible either way.
-- **Finder tags** and other extended attributes aren't kept, so moving files into a ZIP file loses them.
+- **Finder tags** and other extended attributes are kept on macOS, the same way as Finder does it. On other systems, a
+  ZIP file with such files has a folder `__MACOSX`, which can be ignored. TFM leaves out where a file was downloaded.
 - **Deleting inside a ZIP file is permanent.**
 
 ### Servers (SFTP)
@@ -130,6 +131,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **To connect**, press F2 and then `0` for the list of servers. It has the hosts of `~/.ssh/config`, which TFM never
   changes, and those you add. Or type `cd sftp://name/folder`.
 - **TFM uses the `ssh` of your system.** On Windows, you may have to [install it first](docs/windows-sftp.md).
+- **Unknown servers:** TFM shows the server's fingerprint and asks before it connects. A jump host is the exception: if
+  your `~/.ssh/config` has `StrictHostKeyChecking no` for it, `ssh` accepts its key without asking.
 - **Deleting on a server is permanent.** Editing files and running commands don't work there yet.
 - **Passwords** are saved only if you ask for it, in the Keychain or Windows Credential Manager. After an update of TFM,
   macOS may ask again for access to them: choose Always Allow.
@@ -154,6 +157,7 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **New versions:** every few hours, TFM asks GitHub whether there is one, and tells you. It sends nothing about you or
   your files. You can turn this off with Shift+F9. To update, press F1 and choose "Update TFM".
 - **Pictures** need a terminal that can show them, such as Ghostty, iTerm2, kitty or WezTerm.
+  In others, SVG files are shown as source.
 
 ## Licence
 

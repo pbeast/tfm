@@ -711,6 +711,64 @@ fn a_connection_lost_while_replacing_says_where_the_old_file_is() {
     assert!(matches!(&asked[1], Question::Error { disconnected: Some(s), .. } if s == "web"));
 }
 
+/// Whether the folder for tests doesn't tell capitals apart, as usual on a Mac.
+fn ignores_case(t: &Setup) -> bool {
+    t.write("probe", "");
+    t.path("PROBE").exists()
+}
+
+fn names(folder: PathBuf) -> Vec<String> {
+    let items = fs::read_dir(folder).unwrap();
+    let mut names: Vec<_> = items.map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn capitals_of_a_name_can_change() {
+    for extensions in [true, false] {
+        let t = Setup::with(client_through(extensions, |_, _| Fate::Pass));
+        t.write("there/photos/a", "a");
+        t.write("there/file", "b");
+        fs::create_dir(t.path("there/empty")).unwrap();
+        for (from, to) in [("photos", "Photos"), ("file", "File"), ("empty", "EMPTY")] {
+            let to = Destination::Typed(t.web(&format!("there/{to}")));
+            t.does(OpKind::Move, &[t.web(&format!("there/{from}"))], Some(to));
+        }
+        assert_eq!(names(t.path("there")), ["EMPTY", "File", "Photos"]);
+        assert_eq!((t.read("there/Photos/a"), t.read("there/File")), ("a".into(), "b".into()));
+        t.no_leftovers();
+    }
+}
+
+#[test]
+fn another_file_with_other_capitals_is_a_conflict() {
+    // The server's list has both names, as on Linux.
+    let t = Setup::new();
+    if ignores_case(&t) {
+        return;
+    }
+    t.write("there/a", "a");
+    t.write("there/A", "other");
+    let to = Some(Destination::Exact(t.web("there/A")));
+    let (s, asked) = t.run(OpKind::Move, &[t.web("there/a")], to, &[SKIP]);
+    assert!(s.skipped == 1 && matches!(asked[0], Question::Conflict { .. }));
+    assert_eq!((t.read("there/a"), t.read("there/A")), ("a".into(), "other".into()));
+}
+
+#[test]
+fn a_connection_lost_while_changing_capitals_says_where_the_folder_is() {
+    let t = Setup::with(cut_at_rename(2));
+    if !ignores_case(&t) {
+        return;
+    }
+    t.write("there/photos/a", "a");
+    let to = Some(Destination::Typed(t.web("there/Photos")));
+    let (_, asked) = t.run(OpKind::Move, &[t.web("there/photos")], to, &[SKIP]);
+    let [now] = &names(t.path("there"))[..] else { panic!("one folder") };
+    assert!(now.ends_with(".partial") && message(&asked[0]).contains(now), "{asked:?}");
+}
+
 #[test]
 fn replacing_goes_on_after_connecting_again() {
     for n in [1, 2] {

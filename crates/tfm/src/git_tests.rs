@@ -50,7 +50,12 @@ fn wait_for_git(t: &mut Test) {
 fn status(branch: &str, upstream: Upstream, changes: usize, conflicts: usize) -> Status {
     let files = |n: usize, change| {
         (0..n)
-            .map(|i| Changed { path: format!("{change:?}{i}").into(), old_path: None, change })
+            .map(|i| Changed {
+                path: format!("{change:?}{i}").into(),
+                old_path: None,
+                change,
+                only_inside: false,
+            })
             .collect()
     };
     Status {
@@ -58,6 +63,7 @@ fn status(branch: &str, upstream: Upstream, changes: usize, conflicts: usize) ->
         head: Head::Branch(branch.into()),
         oid: Some("1234567890".into()),
         upstream,
+        upstream_oid: None,
         conflicts: files(conflicts, Change::Conflict),
         staged: Vec::new(),
         changes: files(changes, Change::Modified),
@@ -1155,4 +1161,65 @@ fn a_wide_graph_leaves_room_for_the_titles() {
     let graph = line.split("[main]").next().unwrap().rsplit("│ ").next().unwrap();
     // Eight lanes, with a column between them.
     assert_eq!(graph.trim_end().chars().count(), 15, "{line}");
+}
+
+#[test]
+fn returning_to_a_repository_doesnt_ask_again() {
+    counted!(t, count);
+    let right = t.path("right");
+    init(&right);
+    t.press(KeyCode::Tab);
+    t.app.open_dir(&right);
+    wait_until(&mut t, |_| count() == 2);
+    wait_until(&mut t, |app| app.git.pulls().is_some());
+    let left = t.path("left");
+    t.app.open_dir(&left);
+    wait_for_git(&mut t);
+    assert!(t.app.git.pulls().is_some(), "still known");
+    t.app.tick();
+    assert_eq!(count(), 2);
+    // After a minute, it does.
+    t.app.git.age_pulls(Duration::from_secs(61));
+    wait_until(&mut t, |_| count() == 3);
+}
+
+#[test]
+fn the_history_notices_a_rewritten_upstream() {
+    let mut t = panel();
+    t.remote("origin");
+    let left = t.path("left");
+    git(&left, &["push", "--quiet", "--set-upstream", "origin", "main"]);
+    // The same numbers each time: one commit ahead, one behind.
+    let rewrite = |message: &str| {
+        git(&left, &["commit", "--quiet", "--allow-empty", "--message", message]);
+        git(&left, &["push", "--quiet", "--force"]);
+        git(&left, &["reset", "--quiet", "--soft", "HEAD~1"]);
+    };
+    for message in ["their first", "their second"] {
+        rewrite(message);
+        wait_for_git(&mut t);
+        wait_for_git(&mut t);
+        assert!(t.app.git.history().unwrap().iter().any(|c| c.title == message), "{message}");
+    }
+}
+
+#[test]
+fn explains_changes_inside_a_submodule() {
+    let mut t = panel();
+    let left = t.path("left");
+    let source = t.path("source");
+    fs::create_dir(&source).unwrap();
+    init(&source);
+    fs::write(source.join("inside.txt"), "a\n").unwrap();
+    git(&source, &["add", "--all"]);
+    git(&source, &["commit", "--quiet", "--message", "source"]);
+    let from = source.to_str().unwrap();
+    let add = ["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", from, "module"];
+    git(&left, &add);
+    git(&left, &["commit", "--quiet", "--message", "module"]);
+    fs::write(left.join("module/inside.txt"), "b\n").unwrap();
+    wait_for_git(&mut t);
+    t.put(file(Changes, "module"));
+    t.press(KeyCode::Char(' '));
+    assert_eq!(t.notice(), "Commit the changes inside the submodule first");
 }

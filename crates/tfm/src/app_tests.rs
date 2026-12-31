@@ -1054,6 +1054,108 @@ fn terminals_without_images_get_a_description() {
     assert!(screen.contains("PNG, 20 × 10") && screen.contains("can't show images"), "{screen}");
 }
 
+const SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='30' height='20'>\n\
+    <path d='M0 0h9v9z'/>\n</svg>\n";
+
+/// The cursor is on an SVG file, in a terminal that can show images.
+fn svg() -> Test {
+    let mut t = Test::new();
+    fs::write(t.path("left/a.svg"), SVG).unwrap();
+    t.app.reload();
+    t.app.images.pretend(ratatui_image::picker::ProtocolType::Kitty);
+    t.on("a.svg");
+    t
+}
+
+#[test]
+fn the_preview_draws_svg_files() {
+    let mut t = svg();
+    t.ctrl('q');
+    t.picture();
+    assert!(t.picture_visible());
+    let screen = t.preview();
+    assert!(screen.contains("SVG, 30 × 20 · rendered") && !screen.contains("<path"), "{screen}");
+    // The source, and back with the mouse.
+    t.ctrl(']');
+    assert!(t.picture() && !t.picture_visible());
+    let screen = t.preview();
+    assert!(screen.contains("<path") && screen.contains("XML · source"), "{screen}");
+    t.click_text("source");
+    t.picture();
+    assert!(t.picture_visible());
+    // A damaged one shows its source.
+    fs::write(t.path("left/a.svg"), "<svg damaged").unwrap();
+    t.app.reload();
+    let screen = t.preview();
+    assert!(screen.contains("<svg damaged") && screen.contains("can't be drawn"), "{screen}");
+    t.ctrl(']');
+    assert!(t.app.notice.as_ref().unwrap().starts_with("Can't show it: "));
+}
+
+impl Test {
+    /// Draws the viewer until its picture is ready.
+    fn drawn_viewer(&mut self) -> String {
+        let start = Instant::now();
+        while !self.app.viewer.as_ref().unwrap().drawing.as_ref().unwrap().is_done() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        self.screen(100, 20);
+        self.app.update_images();
+        while self.app.images.is_waiting() {
+            std::thread::sleep(Duration::from_millis(2));
+            self.app.update_images();
+        }
+        self.screen(100, 20)
+    }
+}
+
+#[test]
+fn the_viewer_draws_svg_files() {
+    let mut t = svg();
+    t.press(KeyCode::F(3));
+    let screen = t.drawn_viewer();
+    assert!(t.picture_visible());
+    assert!(screen.contains("rendered · 30 × 20") && screen.contains("F5 Source"), "{screen}");
+    assert!(!screen.contains("<path") && !screen.contains("Search"), "{screen}");
+    assert_eq!(t.app.refresh_interval(), Duration::from_millis(500), "nothing left to do");
+    // Without a text, there is nothing to search or scroll.
+    t.press(KeyCode::Down);
+    t.press(KeyCode::Char('/'));
+    assert!(t.app.dialog.is_none());
+    assert!(t.screen(100, 20).contains("F5 goes there"));
+    t.press(KeyCode::F(5));
+    let screen = t.drawn_viewer();
+    assert!(!t.picture_visible() && screen.contains("<path"), "{screen}");
+    assert!(screen.contains("F5 Rendered") && screen.contains("Search"), "{screen}");
+    // From the bytes to the picture.
+    t.press(KeyCode::Char('h'));
+    assert!(t.drawn_viewer().contains("hex"));
+    t.press(KeyCode::Char('r'));
+    t.drawn_viewer();
+    assert!(t.picture_visible());
+    t.press(KeyCode::Esc);
+    assert!(t.app.viewer.is_none() && t.app.update_images() && !t.picture_visible());
+}
+
+#[test]
+fn without_images_svg_files_show_their_source() {
+    let mut t = Test::new();
+    fs::write(t.path("left/a.svg"), SVG).unwrap();
+    t.app.reload();
+    t.on("a.svg");
+    t.ctrl('q');
+    let screen = t.preview();
+    assert!(screen.contains("<path") && !screen.contains("rendered"), "{screen}");
+    t.ctrl(']');
+    assert_eq!(t.app.notice.as_deref(), Some("This terminal can't show images"));
+    t.press(KeyCode::F(3));
+    let screen = t.screen(100, 20);
+    assert!(screen.contains("<path") && !screen.contains("F5"), "{screen}");
+    t.press(KeyCode::F(5));
+    assert!(t.screen(100, 20).contains("This terminal can't show images"));
+}
+
 #[test]
 fn viewer_shows_syntax_and_search_matches() {
     use ratatui::style::Color;
@@ -1132,7 +1234,7 @@ fn markdown_switches_between_source_and_rendered() {
     t.press(KeyCode::F(3));
     t.press(KeyCode::Char('r'));
     assert!(t.app.rendered);
-    assert!(t.screen(100, 20).contains("Only Markdown files"));
+    assert!(t.screen(100, 20).contains("Only Markdown and SVG files"));
 }
 
 #[test]
@@ -2231,4 +2333,18 @@ fn ctrl_enter_inserts_the_name_and_with_shift_the_path() {
 
 fn enter_with(modifiers: KeyModifiers) -> KeyEvent {
     KeyEvent::new(KeyCode::Enter, modifiers)
+}
+
+/// It would be a hidden part of a file "ab".
+#[cfg(windows)]
+#[test]
+fn a_zip_file_needs_a_name_that_windows_can_store() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.ctrl('t');
+    t.text("ab:c.zip");
+    t.press(KeyCode::Enter);
+    assert!(t.transfer().problem.as_ref().unwrap().contains("Windows can't store"));
+    assert!(t.app.jobs.is_empty() && !t.path("right/ab").exists());
 }

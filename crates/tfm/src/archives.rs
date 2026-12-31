@@ -147,10 +147,19 @@ impl App {
             let file = unpacked.file.clone();
             return self.view_file(&file, unpacked.path.clone(), Some(unpacked));
         }
+        if self.platform.is_program(&unpacked.file) {
+            return self.refuse_program(&unpacked.path);
+        }
         // Changes wouldn't get back into the archive or to the server, so let the application know.
         let locked = unpacked.file.metadata().and_then(|m| {
             let mut permissions = m.permissions();
             permissions.set_readonly(true);
+            // The system runs some files instead of opening them if they are executable.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                permissions.set_mode(permissions.mode() & !0o111);
+            }
             std::fs::set_permissions(&unpacked.file, permissions)
         });
         if let Err(e) = locked {

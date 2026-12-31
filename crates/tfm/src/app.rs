@@ -36,6 +36,7 @@ use tfm_core::platform::{Platform, TRASH};
 use tfm_core::preview::{Content, Preview};
 use tfm_core::render::{self, Page, Rendering};
 use tfm_core::sftp::address;
+use tfm_core::svg::{self, Drawing};
 use tfm_core::theme::{self, Theme};
 use tfm_core::update::Version;
 use tfm_core::viewer::Viewer;
@@ -119,6 +120,10 @@ pub struct ViewerState {
     pub viewer: Viewer,
     /// The rendered view, if there is one for this type of file.
     pub rendering: Option<Rendering>,
+    /// The same for an SVG file, which is shown as a picture.
+    pub drawing: Option<svg::Rendering>,
+    /// Space for the picture; kept up to date by drawing.
+    pub room: Size,
     pub page: Page,
     pub path: PathBuf,
     pub last_search: String,
@@ -130,6 +135,12 @@ pub struct ViewerState {
 impl PreviewView {
     fn has_rendered(&self) -> bool {
         self.preview.as_ref().is_some_and(|p| p.document().is_some())
+    }
+
+    /// The picture of an SVG file, which can be shown instead of its source.
+    fn has_drawing(&self) -> bool {
+        let drawing = self.preview.as_ref().and_then(|p| p.drawing());
+        drawing.is_some_and(|d| !matches!(d, Drawing::Failed(_)))
     }
 
     /// First visible line or row of the view that is shown.
@@ -154,6 +165,14 @@ impl ViewerState {
         // Without a document after all, the file couldn't be read.
         let available = |r: &Rendering| !r.is_done() || r.document().is_some();
         preferred && !self.viewer.hex && self.rendering.as_ref().is_some_and(available)
+    }
+
+    /// The picture that is shown instead of text, if that is what the user prefers and the
+    /// terminal can. It may still be on its way.
+    pub fn drawing(&self, preferred: bool, images: &Images) -> Option<Drawing> {
+        let wanted = preferred && !self.viewer.hex && images.supported();
+        let drawing = self.drawing.as_ref().filter(|_| wanted)?.drawing();
+        (!matches!(drawing, Drawing::Failed(_))).then_some(drawing)
     }
 }
 
@@ -373,6 +392,13 @@ impl App {
         if self.viewer.as_ref().is_some_and(working) {
             return Duration::from_millis(50);
         }
+        if let Some(drawing) =
+            self.viewer.as_ref().and_then(|v| v.drawing(self.rendered, &self.images))
+            && self.dialog.is_none()
+        {
+            let shown = drawing.picture().is_some_and(|p| self.images.is_ready(p));
+            return Duration::from_millis(if shown { 500 } else { 20 });
+        }
         let preview = self.preview.as_ref().and_then(|v| v.preview.as_ref());
         Duration::from_millis(match preview {
             Some(p) if !p.is_done() => 50,
@@ -388,16 +414,24 @@ impl App {
     /// to remove the one that is there.
     pub fn update_images(&mut self) -> bool {
         // Text drawn over a picture would be covered by it, or cut a hole into it.
-        let covered = self.dialog.is_some() || self.viewer.is_some();
-        let view = self.preview.as_ref().filter(|_| !covered);
-        let wanted = view.and_then(|v| {
-            let picture = v.preview.as_ref()?.with(|content, _| match content {
-                Content::Image { picture, .. } => picture.clone(),
-                _ => None,
-            })?;
-            (v.room.width > 0 && v.room.height > 0).then_some((picture, v.room))
-        });
-        self.images.update(wanted)
+        let wanted = if self.dialog.is_some() {
+            None
+        } else if let Some(viewer) = &self.viewer {
+            let drawing = viewer.drawing(self.rendered, &self.images);
+            drawing.and_then(|d| Some((d.picture()?.clone(), viewer.room)))
+        } else {
+            self.preview.as_ref().and_then(|v| {
+                let picture = v.preview.as_ref()?.with(|content, _| match content {
+                    Content::Image { picture, .. } => picture.clone(),
+                    Content::Text { drawing, .. } if self.rendered => {
+                        drawing.as_ref()?.picture().cloned()
+                    }
+                    _ => None,
+                })?;
+                Some((picture, v.room))
+            })
+        };
+        self.images.update(wanted.filter(|(_, room)| room.width > 0 && room.height > 0))
     }
 
     /// Makes the preview follow the cursor, and changes to the file.
@@ -919,6 +953,21 @@ impl App {
         let (width, height) = self.view_size;
         let rendered = self.rendered;
         if let Some(state) = &mut self.viewer {
+            if let Some(drawing) = &state.drawing {
+                state.notice = match drawing.drawing() {
+                    _ if !self.images.supported() => Some(NO_IMAGES.into()),
+                    Drawing::Failed(why) => Some(format!("Can't show it: {why}")),
+                    _ => None,
+                };
+                if state.notice.is_some() {
+                    return;
+                }
+                let hex = state.viewer.hex;
+                if hex {
+                    state.viewer.toggle_hex();
+                }
+                return self.set_rendered(hex || !rendered);
+            }
             if state.rendering.is_none() {
                 state.notice = Some(no_rendering(&state.path, state.viewer.size()));
                 return;
@@ -935,9 +984,14 @@ impl App {
                 self.set_rendered(true);
                 return;
             }
-        } else if !self.preview.as_ref().is_some_and(|v| v.has_rendered()) {
-            self.notice = Some(match self.preview {
-                Some(_) => "Only Markdown files have a rendered view".into(),
+        } else if !self.preview.as_ref().is_some_and(|v| v.has_rendered() || v.has_drawing()) {
+            let preview = self.preview.as_ref().map(|v| v.preview.as_ref());
+            self.notice = Some(match preview {
+                Some(Some(p)) if svg::is_svg(&p.path) => match p.drawing() {
+                    Some(Drawing::Failed(why)) => format!("Can't show it: {why}"),
+                    _ => NO_IMAGES.into(),
+                },
+                Some(_) => NO_RENDERED_VIEW.into(),
                 None => "Open the preview (Ctrl+Q) or the viewer (F3) first".into(),
             });
             return;
@@ -1087,13 +1141,13 @@ impl App {
         match kind {
             Kind::Dir | Kind::LinkToDir => self.open_dir(&path),
             Kind::File | Kind::LinkToFile if self.in_archive() || self.in_remote() => {
-                if self.panel().current().is_some_and(|e| e.executable) {
-                    let text = if self.in_remote() {
-                        "Copy this program to this computer first (F5) to run it"
-                    } else {
-                        "Copy this program out first (F5) to run it"
-                    };
-                    self.notice = Some(text.into());
+                // Some servers call every file executable. Then its content tells, once it is here.
+                let files = || self.panel().entries().filter(|e| e.kind == Kind::File);
+                let marked = self.panel().current().is_some_and(|e| e.executable)
+                    && files().any(|e| !e.executable);
+                // On Windows, the name says it.
+                if marked || (cfg!(windows) && self.platform.is_program(&path)) {
+                    self.refuse_program(&path);
                 } else {
                     self.unpack(path, false);
                 }
@@ -1113,6 +1167,16 @@ impl App {
             Kind::Special | Kind::Parent => {}
         }
         None
+    }
+
+    /// Says why a program in an archive or on a server doesn't run.
+    pub fn refuse_program(&mut self, path: &Path) {
+        let text = if address::is_remote(path) {
+            "Copy this program to this computer first (F5) to run it"
+        } else {
+            "Copy this program out first (F5) to run it"
+        };
+        self.notice = Some(text.into());
     }
 
     fn start_windowed(&mut self, path: &Path, mut command: Command) {
@@ -1322,20 +1386,24 @@ impl App {
                 let renderer = render::renderer(&path).filter(|_| !viewer.hex);
                 let rendering =
                     renderer.filter(|_| small).map(|r| Rendering::start(file.to_path_buf(), r));
-                let refused = renderer.is_some() && !small && self.rendered;
+                let drawn = svg::is_svg(&path) && !viewer.hex;
+                let drawing = (drawn && small).then(|| svg::Rendering::start(file.to_path_buf()));
+                let refused = (renderer.is_some() || drawn) && !small && self.rendered;
                 let notice = refused.then(|| no_rendering(&path, viewer.size()));
                 // Usually it takes no time, so don't draw an empty screen before.
                 let start = Instant::now();
-                while let Some(r) = &rendering
-                    && r.document().is_none()
-                    && !r.is_done()
-                    && start.elapsed() < Duration::from_millis(50)
-                {
+                let waits = || {
+                    rendering.as_ref().is_some_and(|r| r.document().is_none() && !r.is_done())
+                        || drawing.as_ref().is_some_and(|d| !d.is_done())
+                };
+                while waits() && start.elapsed() < Duration::from_millis(50) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 self.viewer = Some(ViewerState {
                     viewer,
                     rendering,
+                    drawing,
+                    room: Size::default(),
                     page: Page::default(),
                     path,
                     last_search: String::new(),
@@ -1708,6 +1776,10 @@ impl App {
                         if zip && self.is_in_archive(&path, &text) {
                             return Err("tfm can't create a ZIP file inside another one.".into());
                         }
+                        if zip {
+                            let file = zip_path(&text, path.clone());
+                            self.files.check_name(&file).map_err(|e| e.to_string())?;
+                        }
                         Ok(path)
                     });
                     // It stays open with a problem, so that nothing has to be typed again.
@@ -1968,10 +2040,25 @@ impl App {
         let Some(state) = self.viewer.as_mut() else { return };
         state.notice = None;
         let rendered = state.is_rendered(self.rendered);
+        let drawn = state.drawing(self.rendered, &self.images).is_some();
         let v = &mut state.viewer;
         let page = height.max(2) as isize - 1;
         match key.code {
             KeyCode::F(5) | KeyCode::Char('5' | 'r' | ']') => self.toggle_rendered(),
+            // There is only one picture, and no text in it.
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char(' ')
+                if drawn => {}
+            KeyCode::F(2 | 7) | KeyCode::Char('2' | 'w' | '7' | '/' | 'n') if drawn => {
+                state.notice = Some("This works in the source view. F5 goes there".into());
+            }
             KeyCode::Up if rendered => state.page.scroll(-1),
             KeyCode::Down if rendered => state.page.scroll(1),
             KeyCode::PageUp if rendered => state.page.scroll(-page),
@@ -2054,12 +2141,15 @@ impl App {
     }
 }
 
+const NO_IMAGES: &str = "This terminal can't show images";
+const NO_RENDERED_VIEW: &str = "Only Markdown and SVG files have a rendered view";
+
 /// Why a file in the viewer has no rendered view.
 fn no_rendering(path: &Path, size: u64) -> String {
-    if render::renderer(path).is_some() && size > render::MAX_BYTES {
+    if (render::renderer(path).is_some() || svg::is_svg(path)) && size > render::MAX_BYTES {
         "Files over 4 MB are shown only as source".into()
     } else {
-        "Only Markdown files have a rendered view".into()
+        NO_RENDERED_VIEW.into()
     }
 }
 
@@ -2084,7 +2174,9 @@ fn home() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
+/// The path that the user means, without `~`.
 pub fn expand_home(text: &str) -> PathBuf {
+    let text = &*address::typed(text);
     match (text.strip_prefix('~'), home()) {
         (Some(""), Some(home)) => home,
         (Some(rest), Some(home)) if rest.starts_with(std::path::is_separator) => {

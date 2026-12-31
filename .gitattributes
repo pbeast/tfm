@@ -1,0 +1,2 @@
+# Windows checks files out with its own line ends, which bash there cannot read.
+*.sh text eol=lf
