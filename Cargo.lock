@@ -2435,7 +2435,7 @@ dependencies = [
 
 [[package]]
 name = "tfm"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "image",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "tfm-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "getrandom 0.4.4",
