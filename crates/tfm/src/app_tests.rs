@@ -2232,3 +2232,17 @@ fn ctrl_enter_inserts_the_name_and_with_shift_the_path() {
 fn enter_with(modifiers: KeyModifiers) -> KeyEvent {
     KeyEvent::new(KeyCode::Enter, modifiers)
 }
+
+/// It would be a hidden part of a file "ab".
+#[cfg(windows)]
+#[test]
+fn a_zip_file_needs_a_name_that_windows_can_store() {
+    let mut t = Test::new();
+    t.on("one.txt");
+    t.press(KeyCode::F(5));
+    t.ctrl('t');
+    t.text("ab:c.zip");
+    t.press(KeyCode::Enter);
+    assert!(t.transfer().problem.as_ref().unwrap().contains("Windows can't store"));
+    assert!(t.app.jobs.is_empty() && !t.path("right/ab").exists());
+}

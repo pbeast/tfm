@@ -54,6 +54,12 @@ pub struct Resolved {
     pub strict: bool,
     /// The key files that ssh may use.
     pub keys: Vec<String>,
+    /// The name of the server in ssh's questions, if that isn't `host`.
+    pub alias: Option<String>,
+    /// How often ssh asks for a password or a passphrase before it tries something else.
+    pub attempts: usize,
+    /// Whether the user's configuration sends ssh to the background, away from tfm.
+    pub detaches: bool,
 }
 
 /// A question of ssh for the user.
@@ -182,7 +188,8 @@ impl Messages {
 /// What the user's ssh configuration makes of a server. Doesn't connect.
 pub fn resolve(programs: &Programs, target: &Target, cancel: &AtomicBool) -> io::Result<Resolved> {
     let mut command = Command::new(&programs.ssh);
-    command.arg("-G").args(options(target, true)).args(["--", &target.host]);
+    // With the command, or else ssh refuses a configuration that sends it to the background.
+    command.arg("-G").args(options(target, true)).args(["-s", "--", &target.host, "sftp"]);
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = start(&mut command)?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
@@ -215,11 +222,20 @@ fn parse_resolved(text: &str) -> Option<Resolved> {
     let value = |key: &str| {
         text.lines().find_map(|line| line.split_once(' ').filter(|(k, _)| *k == key)).map(|x| x.1)
     };
+    let set = |key| matches!(value(key), Some("yes" | "true"));
+    // A server on the way may have the same alias. Its question would look the same, so it would get
+    // the saved password of this one.
+    let direct =
+        ["proxyjump", "proxycommand"].iter().all(|k| matches!(value(k), None | Some("none")));
+    let alias = value("hostkeyalias").filter(|alias| !matches!(*alias, "" | "none"));
     Some(Resolved {
         user: value("user")?.into(),
         host: value("hostname")?.into(),
         port: value("port")?.parse().ok()?,
-        strict: matches!(value("stricthostkeychecking"), Some("yes" | "true")),
+        strict: set("stricthostkeychecking"),
+        alias: alias.map(|alias| if direct { alias.into() } else { String::new() }),
+        attempts: value("numberofpasswordprompts").and_then(|n| n.parse().ok()).unwrap_or(3),
+        detaches: set("forkafterauthentication") || set("stdinnull"),
         keys: text
             .lines()
             .filter_map(|l| l.strip_prefix("identityfile "))
@@ -242,7 +258,12 @@ pub fn connect(
     let resolved = resolve(programs, target, cancel)?;
     let channel = Channel::new()?;
     let mut command = Command::new(&programs.ssh);
-    command.args(options(target, resolved.strict)).args(["-s", "--", &target.host, "sftp"]);
+    command.args(options(target, resolved.strict));
+    if resolved.detaches {
+        // Only then, because OpenSSH before 8.7 doesn't know these settings.
+        command.args(["-o", "ForkAfterAuthentication=no", "-o", "StdinNull=no"]);
+    }
+    command.args(["-s", "--", &target.host, "sftp"]);
     command.env("SSH_ASKPASS", &programs.askpass).env("SSH_ASKPASS_REQUIRE", "force");
     command.env(askpass::VARIABLE, channel.variable()?);
     command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -261,7 +282,8 @@ pub fn connect(
         }
         if let Some(question) = channel.poll() {
             let text = question.text.clone();
-            let prompt = prompt::parse(&text, &resolved.user, &resolved.host);
+            let host = resolved.alias.as_deref().unwrap_or(&resolved.host);
+            let prompt = prompt::parse(&text, &resolved.user, host);
             match ask(Ask { text, prompt, resolved: resolved.clone() }) {
                 Some(answer) => question.answer(&answer),
                 None => return Err(cancelled()),
@@ -383,10 +405,50 @@ mod tests {
             port: 22,
             strict: true,
             keys: vec!["~/a b".into()],
+            alias: None,
+            attempts: 3,
+            detaches: false,
         };
         assert_eq!(resolved, expected);
         assert!(!parse_resolved("user a\nhostname b\nport 1\n").unwrap().strict);
         assert!(parse_resolved("user a\n").is_none());
+    }
+
+    #[test]
+    fn an_alias_is_in_the_questions() {
+        let alias = |more: &str| {
+            let text = format!("user a\nhostname b\nport 1\nhostkeyalias web\n{more}");
+            parse_resolved(&text).unwrap().alias
+        };
+        assert_eq!(alias("").as_deref(), Some("web"));
+        assert_eq!(alias("proxyjump none\n").as_deref(), Some("web"));
+        // No question is taken for this server's.
+        for on_the_way in ["proxyjump j\n", "proxycommand ssh j -W %h:%p\n"] {
+            assert_eq!(alias(on_the_way).as_deref(), Some(""));
+        }
+        let ask = |host| prompt::parse("a@web's password: ", "a", host);
+        assert_eq!((ask("web"), ask("")), (Prompt::Password, Prompt::Other));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_real_ssh_stays_in_the_foreground() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let about = |text: &str| {
+            std::fs::write(&config, format!("Host *\n{text}")).unwrap();
+            // A program that is `ssh` with this configuration.
+            let ssh = dir.path().join("ssh");
+            let script = format!("#!/bin/sh\nexec ssh -F '{}' \"$@\"\n", config.display());
+            std::fs::write(&ssh, script).unwrap();
+            Command::new("chmod").arg("700").arg(&ssh).status().unwrap();
+            let programs = Programs { ssh, ..Programs::default() };
+            resolve(&programs, &target(), &AtomicBool::new(false)).unwrap()
+        };
+        let plain = about(" NumberOfPasswordPrompts 2\n HostKeyAlias web\n");
+        assert_eq!((plain.detaches, plain.attempts, plain.alias), (false, 2, Some("web".into())));
+        assert!(about(" ForkAfterAuthentication yes\n").detaches);
+        assert!(about(" StdinNull yes\n").detaches);
     }
 
     #[test]

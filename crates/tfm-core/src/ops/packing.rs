@@ -34,6 +34,10 @@ impl Worker {
         if let Some(dir) = path.parent() {
             self.insist(dir, |_| fs::create_dir_all(dir))?;
         }
+        // Windows would create a hidden part of another file for "a:b.zip".
+        if let Err(e) = self.files.check_name(&path) {
+            return Err(self.stop(&path, e.to_string()));
+        }
         let mut replace = match self.settle(sources, &mut path, true)? {
             Place::Free => false,
             Place::Replace => true,

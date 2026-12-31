@@ -27,6 +27,9 @@ fn asking(questions: Questions) -> Connect {
             port: 22,
             strict: false,
             keys: Vec::new(),
+            alias: None,
+            attempts: 3,
+            detaches: false,
         };
         for (prompt, text, right) in &questions {
             loop {
@@ -130,6 +133,43 @@ fn a_slash_means_this_computer() {
     t.go(&t.path("right"));
     assert_eq!(t.app.panel().path(), t.path("right"));
     assert_eq!(t.app.resolve("sftp://nas/a"), Path::new("sftp://nas/a"));
+}
+
+#[test]
+fn the_address_can_be_typed_in_capitals() {
+    let mut t = Test::with_server(client());
+    let folder = t.web("left").to_str().unwrap().replace("sftp:", "SFTP:");
+    t.go(Path::new(&folder));
+    assert_eq!(t.app.panel().path(), t.web("left"));
+}
+
+#[test]
+fn programs_on_a_server_dont_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut t = Test::with_server(client());
+    let folder = t.path("left/share");
+    fs::create_dir(&folder).unwrap();
+    let write = |name: &str, mode| {
+        fs::write(folder.join(name), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(folder.join(name), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Every file is marked, so it has to be downloaded to know that this is a program.
+    write("run", 0o755);
+    t.go(&t.web("left/share"));
+    t.on("run");
+    assert!(t.press(KeyCode::Enter).is_none());
+    t.finish_jobs();
+    assert_eq!(t.app.notice.as_deref().map(|n| n.contains("Copy this program")), Some(true));
+    assert!(t.app.opened.is_empty() && t.app.dialog.is_none());
+    // Where others aren't marked, the mark is enough.
+    write("text", 0o644);
+    t.app.notice = None;
+    t.go(&t.web("left"));
+    t.go(&t.web("left/share"));
+    t.on("run");
+    assert!(t.press(KeyCode::Enter).is_none());
+    assert!(t.app.jobs.is_empty());
+    assert_eq!(t.app.notice.as_deref().map(|n| n.contains("Copy this program")), Some(true));
 }
 
 #[test]
@@ -576,6 +616,9 @@ impl Test {
                 port: target.port.unwrap_or(22),
                 strict: false,
                 keys: vec!["/k".into()],
+                alias: None,
+                attempts: 3,
+                detaches: false,
             })
         });
         (t, config, ssh)

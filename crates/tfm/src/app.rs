@@ -1087,13 +1087,13 @@ impl App {
         match kind {
             Kind::Dir | Kind::LinkToDir => self.open_dir(&path),
             Kind::File | Kind::LinkToFile if self.in_archive() || self.in_remote() => {
-                if self.panel().current().is_some_and(|e| e.executable) {
-                    let text = if self.in_remote() {
-                        "Copy this program to this computer first (F5) to run it"
-                    } else {
-                        "Copy this program out first (F5) to run it"
-                    };
-                    self.notice = Some(text.into());
+                // Some servers call every file executable. Then its content tells, once it is here.
+                let files = || self.panel().entries().filter(|e| e.kind == Kind::File);
+                let marked = self.panel().current().is_some_and(|e| e.executable)
+                    && files().any(|e| !e.executable);
+                // On Windows, the name says it.
+                if marked || (cfg!(windows) && self.platform.is_program(&path)) {
+                    self.refuse_program(&path);
                 } else {
                     self.unpack(path, false);
                 }
@@ -1113,6 +1113,16 @@ impl App {
             Kind::Special | Kind::Parent => {}
         }
         None
+    }
+
+    /// Says why a program in an archive or on a server doesn't run.
+    pub fn refuse_program(&mut self, path: &Path) {
+        let text = if address::is_remote(path) {
+            "Copy this program to this computer first (F5) to run it"
+        } else {
+            "Copy this program out first (F5) to run it"
+        };
+        self.notice = Some(text.into());
     }
 
     fn start_windowed(&mut self, path: &Path, mut command: Command) {
@@ -1708,6 +1718,10 @@ impl App {
                         if zip && self.is_in_archive(&path, &text) {
                             return Err("tfm can't create a ZIP file inside another one.".into());
                         }
+                        if zip {
+                            let file = zip_path(&text, path.clone());
+                            self.files.check_name(&file).map_err(|e| e.to_string())?;
+                        }
                         Ok(path)
                     });
                     // It stays open with a problem, so that nothing has to be typed again.
@@ -2084,7 +2098,9 @@ fn home() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
+/// The path that the user means, without `~`.
 pub fn expand_home(text: &str) -> PathBuf {
+    let text = &*address::typed(text);
     match (text.strip_prefix('~'), home()) {
         (Some(""), Some(home)) => home,
         (Some(rest), Some(home)) if rest.starts_with(std::path::is_separator) => {

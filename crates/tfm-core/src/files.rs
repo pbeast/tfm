@@ -568,7 +568,17 @@ impl Files {
             return self.platform.same_file(a, b);
         }
         let folder = |path: &Path| path.parent().and_then(|p| self.real(p).ok());
-        self.same_account(a, b) && a.file_name() == b.file_name() && folder(a) == folder(b)
+        self.same_account(a, b)
+            && folder(a) == folder(b)
+            && (a.file_name() == b.file_name() || self.is_other_case(a, b))
+    }
+
+    /// Whether `b` is the name of `a` in other capitals, on a server that doesn't tell them apart.
+    /// `b` must have been found.
+    pub(crate) fn is_other_case(&self, a: &Path, b: &Path) -> bool {
+        self.same_place(a, b)
+            && a.parent() == b.parent()
+            && self.remote(a).is_some_and(|r| r.is_ok_and(|r| r.is_other_case(a, b)))
     }
 
     /// Whether a new item is also there in another place, which then is the same place under
