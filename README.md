@@ -103,7 +103,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
   disconnects, F4 changes or saves one, and F8 removes it.
 - **Command line:** Enter runs the command. `cd sftp://name/folder` opens a folder on a server, and `cd ~` comes back.
 - **Viewer** (F3): F2 or `w` wraps lines, F4 or `h` shows bytes, F5 or `r` switches between source and rendered view of
-  Markdown and SVG files, F7 or `/` searches, `n` finds the next match, and Esc or `q` closes it.
+  Markdown and SVG files, F7 or `/` searches, `n` or Shift+F7 finds the next match, `N` or
+  Alt+F7 the previous one, and Esc or `q` closes it.
 - **Mouse:** click to move, double-click to open, right-click to select, and drag with the right button to select several.
   The F-keys, dialog buttons and the sort order in a panel's corner can be clicked. To select text, hold Shift, Option
   or Fn, depending on the terminal.
