@@ -1,0 +1,36 @@
+name: Programs
+description: Builds tfm and packs it as it is released, in the folder `programs`. Used by ci.yml, cache.yml and release.yml.
+
+inputs:
+  targets:
+    description: What to build for, separated by spaces.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+      run: |
+        rustup toolchain install stable --profile minimal
+        rustup default stable
+        rustup target add $TARGETS
+    # Keeps the compiled libraries between runs. By commit, because a tag of someone else's action can be moved.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      with:
+        # The same in every workflow, so that all of them can use the cache of `master`.
+        shared-key: programs
+        cache-on-failure: true
+    - shell: bash
+      env:
+        TARGETS: ${{ inputs.targets }}
+      run: bash scripts/build_programs.sh $TARGETS
+    - uses: actions/upload-artifact@v4
+      with:
+        name: programs-${{ runner.os }}
+        path: programs/*
+        if-no-files-found: error
+        # When a failed job is run again.
+        overwrite: true
+        retention-days: 14

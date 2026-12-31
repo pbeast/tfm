@@ -1,8 +1,8 @@
 name: Release
 
-# Every pull request merged into master whose version has no release yet becomes a GitHub release vX.Y.Z of the merge commit, with
-# the built programs, and the Homebrew and Scoop recipes are updated to it. Merges that keep the version (documentation
-# only) find the release and do nothing.
+# Every pull request merged into master whose version has no release yet becomes a GitHub release vX.Y.Z of the merge
+# commit, with the programs that the pull request built and tested, and the Homebrew and Scoop recipes are updated to it.
+# Merges that keep the version (documentation only) find the release and do nothing.
 # Pull requests from forks get no secrets, so merging one can't release: bring its commits into a branch here first.
 on:
   pull_request:
@@ -26,7 +26,11 @@ jobs:
     if: github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
+      run: ${{ steps.programs.outputs.run }}
       version: ${{ steps.version.outputs.version }}
       released: ${{ steps.version.outputs.released }}
     steps:
@@ -48,63 +52,58 @@ jobs:
             echo "released=false" >> "$GITHUB_OUTPUT"
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Look for the programs
+        id: programs
+        if: steps.version.outputs.released == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # If looking fails, they are built again.
+          run=$(bash scripts/find_programs.sh "$HEAD" "$SHA") || run=
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
 
+  # Usually skipped, because the pull request has built the programs already.
   build:
     needs: version
-    if: needs.version.outputs.released == 'false'
+    if: needs.version.outputs.released == 'false' && !needs.version.outputs.run
     strategy:
       matrix:
         include:
           - os: macos-15
-            target: aarch64-apple-darwin
-            file: tfm-macos-arm64.tar.gz
-          - os: macos-15
-            target: x86_64-apple-darwin
-            file: tfm-macos-x64.tar.gz
+            targets: aarch64-apple-darwin x86_64-apple-darwin
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            file: tfm-windows-x64.zip
-            # So that tfm doesn't need the Visual C++ runtime installed.
-            rustflags: -C target-feature=+crt-static
+            targets: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
-      - run: rustup default stable
-      - run: cargo build --release --locked --target ${{ matrix.target }}
-        env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-      - if: runner.os == 'macOS'
-        run: tar -czf ${{ matrix.file }} -C target/${{ matrix.target }}/release tfm -C "$PWD" LICENSE
-      - if: runner.os == 'Windows'
-        run: |
-          cp target/${{ matrix.target }}/release/tfm.exe .
-          7z a ${{ matrix.file }} tfm.exe LICENSE
-      - uses: actions/upload-artifact@v4
+      - uses: ./.github/actions/programs
         with:
-          name: ${{ matrix.file }}
-          path: ${{ matrix.file }}
-          if-no-files-found: error
-          retention-days: 14
+          targets: ${{ matrix.targets }}
 
   publish:
     needs: [version, build]
+    # Without a condition, it would be skipped together with `build`; so would the jobs after it.
+    if: >-
+      !cancelled() && needs.version.outputs.released == 'false' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.version.outputs.run))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: programs-*
           path: files
           merge-multiple: true
+          run-id: ${{ needs.version.outputs.run || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Create the release
         working-directory: files
         env:
@@ -118,6 +117,7 @@ jobs:
 
   recipes:
     needs: [version, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -168,6 +168,7 @@ jobs:
   # Installs the release as people do.
   verify:
     needs: [version, recipes]
+    if: ${{ !cancelled() && needs.recipes.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:

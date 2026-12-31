@@ -5,7 +5,7 @@
 <p>
   <a href="https://github.com/pbeast/tfm/releases"><img src="https://img.shields.io/github/v/release/pbeast/tfm?color=7dcfff&label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/macOS-Apple%20silicon%20%C2%B7%20Intel-5a5a5a" alt="macOS on Apple silicon and Intel">
-  <img src="https://img.shields.io/badge/Windows-early-ffa62b" alt="Windows support is early">
+  <img src="https://img.shields.io/badge/Windows-x64-5a5a5a" alt="Windows x64">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-28c840" alt="MIT licence"></a>
 </p>
 
@@ -50,7 +50,7 @@ You can also save favorite folders, use the mouse, and choose from 18 colour the
 brew install pbeast/tap/tfm
 ```
 
-**Windows**, with [Scoop](https://scoop.sh). Support is newer there than on macOS.
+**Windows**, with [Scoop](https://scoop.sh):
 
 ```sh
 scoop bucket add pbeast https://github.com/pbeast/scoop-bucket
