@@ -6,7 +6,7 @@
 mod change;
 mod packing;
 
-use crate::files::{FileKind, Files, Meta};
+use crate::files::{FileKind, Files, Meta, NAME_EXISTS};
 use crate::pack::Protection;
 use crate::panel::Kind;
 use crate::platform::{Platform, TRASH};
@@ -30,6 +30,10 @@ pub enum OpKind {
     Delete,
     /// Creates the sources as folders.
     MakeDir,
+    /// Creates symbolic links to the sources, with their full paths or with relative ones.
+    Link {
+        relative: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -44,11 +48,23 @@ pub enum Destination {
     Zip { path: PathBuf, protection: Option<Protection> },
 }
 
+impl Destination {
+    /// Where a source goes, or the ZIP file that it goes into.
+    pub fn place_of(&self, source: &Path) -> PathBuf {
+        match self {
+            Destination::Into(dir) => dir.join(source.file_name().unwrap_or_default()),
+            Destination::Exact(path) | Destination::Typed(path) | Destination::Zip { path, .. } => {
+                path.clone()
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub kind: OpKind,
     pub sources: Vec<PathBuf>,
-    /// Required for copying and moving, ignored otherwise.
+    /// Required for copying, moving and links, ignored otherwise.
     pub destination: Option<Destination>,
 }
 
@@ -382,14 +398,17 @@ impl Worker {
                     self.attempt(path, |w| {
                         // On the disk, the user has been told already.
                         if address::is_remote(path) && w.files.metadata(path, false).is_ok() {
-                            return Err(io::Error::other("This name already exists."));
+                            return Err(io::Error::other(NAME_EXISTS));
                         }
                         w.files.create_dirs(path)
                     })?;
                 }
                 self.make_dirs_inside(&inside)?;
             }
-            (OpKind::Copy | OpKind::Move, None) => {}
+            (OpKind::Link { relative }, Some(destination)) => {
+                self.link(&sources, &destination, relative)?;
+            }
+            (OpKind::Copy | OpKind::Move | OpKind::Link { .. }, None) => {}
             (OpKind::Copy | OpKind::Move, Some(Destination::Zip { path, .. }))
                 if address::is_remote(&path) =>
             {
@@ -417,12 +436,7 @@ impl Worker {
                 {
                     return Ok(());
                 }
-                let target = |src: &Path| match &destination {
-                    Destination::Into(dir) => dir.join(src.file_name().unwrap_or_default()),
-                    Destination::Exact(path)
-                    | Destination::Typed(path)
-                    | Destination::Zip { path, .. } => path.clone(),
-                };
+                let target = |src: &Path| destination.place_of(src);
                 let moving = kind == OpKind::Move;
                 if moving {
                     // Most moves are a plain rename; only count what is left.
@@ -454,6 +468,34 @@ impl Worker {
             }
         }
         self.remove_taken(leaving)
+    }
+
+    fn link(
+        &mut self,
+        sources: &[PathBuf],
+        destination: &Destination,
+        relative: bool,
+    ) -> Result<(), Cancelled> {
+        self.update(|p| {
+            p.counting = false;
+            p.items_total = sources.len() as u64;
+        });
+        for target in sources {
+            let link = destination.place_of(target);
+            self.enter(&link)?;
+            self.attempt(&link, |w| {
+                // Before creating a folder for it.
+                if let Some(problem) = w.files.link_problem(target, &link) {
+                    return Err(io::Error::other(problem));
+                }
+                if let Some(folder) = link.parent() {
+                    w.files.create_dirs(folder)?;
+                }
+                w.files.create_link(target, &link, relative)
+            })?;
+            self.update(|p| p.items_done += 1);
+        }
+        Ok(())
     }
 
     // --- Talking to the UI ---

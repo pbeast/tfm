@@ -12,6 +12,8 @@ pub enum Action {
     Copy,
     Move,
     Rename,
+    /// Create symbolic links.
+    Link,
     MakeDir,
     Trash,
     Delete,
@@ -106,6 +108,7 @@ pub static COMMANDS: &[UserCommand] = &[
     command(MOVE_TO_TRASH, Action::Trash, f(8), ctrl('d')),
     command("Sort menu", Action::SortMenu, f(9), ctrl('l')),
     command("Quit", Action::Quit, f(10), None),
+    command("Create link", Action::Link, shift_f(5), None),
     command("Rename in place", Action::Rename, shift_f(6), ctrl('r')),
     command("Delete permanently", Action::Delete, shift_f(8), ctrl('w')),
     command("Settings", Action::Settings, shift_f(9), None),
@@ -240,6 +243,7 @@ mod tests {
             [c.main_key, c.second_key].map(|k| k.map(key_name).unwrap_or_default())
         };
         assert_eq!(names(Action::Move), ["F6", "Ctrl-X"]);
+        assert_eq!(names(Action::Link), ["Shift-F5", ""]);
         assert_eq!(names(Action::Hidden), ["", "Ctrl-H"]);
         assert_eq!(names(Action::Properties), ["Alt-Enter", "Ctrl-I"]);
         assert_eq!(names(Action::Select), ["Ins", "Ctrl-T"]);
