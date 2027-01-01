@@ -11,6 +11,7 @@ use crate::draw_git::{draw_git_panel, prompt_line};
 use crate::format::{fit, full_time, short_time, shorten, size};
 use crate::images::Images;
 use crate::input::TextInput;
+use crate::link::{LinkDialog, LinkFocus};
 use crate::paint::{self, Part};
 use crate::palette::Palette;
 use crate::places::{Places, click_key};
@@ -64,6 +65,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Dialog::Palette(p)) => app.buttons = draw_palette(f, p, show),
         Some(Dialog::Input(d)) => app.buttons = draw_input(f, d, show),
         Some(Dialog::Transfer(d)) => app.buttons = draw_transfer(f, d, show),
+        Some(Dialog::Link(d)) => app.buttons = draw_link(f, d, show),
         Some(Dialog::Choice(c)) => app.buttons = draw_choice(f, c),
         Some(Dialog::Settings(s)) => app.buttons = draw_settings(f, s, app.theme.as_ref()),
         Some(Dialog::Places(p)) => app.buttons = draw_places(f, p),
@@ -186,6 +188,7 @@ fn plain_key(&(n, label): &(u8, &'static str)) -> KeyLabel {
 fn shift_key(&(n, label): &(u8, &'static str)) -> KeyLabel {
     let label = match n {
         2 => "Git",
+        5 => "Link",
         6 => "Rename",
         8 => "Delete",
         9 => "Settings",
@@ -263,6 +266,7 @@ fn title(kind: OpKind) -> &'static str {
         OpKind::Trash => "Moving to Trash",
         OpKind::Delete => "Deleting",
         OpKind::MakeDir => "Making a folder",
+        OpKind::Link { .. } => "Creating links",
     }
 }
 
@@ -683,6 +687,7 @@ fn draw_command_line(f: &mut Frame, app: &App, area: Rect) {
         Some(
             Dialog::Input(_)
             | Dialog::Transfer(_)
+            | Dialog::Link(_)
             | Dialog::Palette(_)
             | Dialog::Secret(_)
             | Dialog::ServerForm(_),
@@ -881,16 +886,23 @@ fn draw_input(f: &mut Frame, d: &InputDialog, cursor: Cursor) -> Vec<(Rect, KeyE
         f.render_widget(line, place);
         buttons.push((place, InputDialog::mode_key().into()));
         let text = format!("[{}] Include folders", if folders { 'x' } else { ' ' });
-        let place = draw_option(f, text, style(InputFocus::Folders), "Ctrl+F", folder_line);
+        let place = draw_option(f, "", text, style(InputFocus::Folders), "Ctrl+F", folder_line);
         buttons.push((place, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL)));
     }
     buttons
 }
 
-/// Draws a checkbox and the key that changes it from anywhere in the dialog. Returns its place.
-fn draw_option(f: &mut Frame, text: String, style: Style, key: &str, line: Rect) -> Rect {
-    let text =
-        Line::from(vec![Span::styled(text, style), Span::from(format!("  {key}")).style(DIM)]);
+/// Draws a choice and the key that changes it from anywhere in the dialog. Returns its place.
+fn draw_option(
+    f: &mut Frame,
+    label: &'static str,
+    value: String,
+    style: Style,
+    key: &str,
+    line: Rect,
+) -> Rect {
+    let hint = Span::from(format!("  {key}")).style(DIM);
+    let text = Line::from(vec![label.into(), Span::styled(value, style), hint]);
     let place = part(line, 0, text.width() as u16);
     f.render_widget(text, place);
     place
@@ -932,18 +944,13 @@ fn draw_transfer(f: &mut Frame, d: &TransferDialog, cursor: Cursor) -> Vec<(Rect
 
     let mut buttons = Vec::new();
     // A choice, and the key that changes it from anywhere in the dialog.
-    let mut option = |f: &mut Frame, label: &str, value: String, focus, letter: char, line| {
-        let style = if d.focus == focus { CURSOR } else { Style::new() };
-        let hint = format!("  Ctrl+{}", letter.to_ascii_uppercase());
-        let text = Line::from(vec![
-            Span::from(label.to_string()),
-            Span::from(value).style(style),
-            Span::from(hint).style(DIM),
-        ]);
-        let place = part(line, 0, text.width() as u16);
-        f.render_widget(text, place);
-        buttons.push((place, KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)));
-    };
+    let mut option =
+        |f: &mut Frame, label: &'static str, value: String, focus, letter: char, line| {
+            let style = if d.focus == focus { CURSOR } else { Style::new() };
+            let key = format!("Ctrl+{}", letter.to_ascii_uppercase());
+            let place = draw_option(f, label, value, style, &key, line);
+            buttons.push((place, KeyEvent::new(KeyCode::Char(letter), KeyModifiers::CONTROL)));
+        };
     let mark = if d.zip { 'x' } else { ' ' };
     option(f, "", format!("[{mark}] Create a ZIP file"), TransferFocus::Zip, 't', line(true));
     if d.zip {
@@ -998,6 +1005,34 @@ fn draw_transfer(f: &mut Frame, d: &TransferDialog, cursor: Cursor) -> Vec<(Rect
         _ => None,
     };
     buttons.extend(draw_ok_cancel(f, focused, line(false)));
+    buttons
+}
+
+/// Returns where the dialog can be clicked.
+fn draw_link(f: &mut Frame, d: &LinkDialog, cursor: Cursor) -> Vec<(Rect, KeyEvent)> {
+    let problem = u16::from(d.problem.is_some());
+    let (height, spaces) = (5 + problem, 3 + problem);
+    let space = u16::from(has_room(f, height, spaces));
+    let inner = frame(f, "Create link", ACCENT, dialog_width(f), height + space * spaces);
+    let [_, label, field, _, path_line, _, problem_line, _, button_line] = Layout::vertical(
+        [space, 1, 1, space, 1, space * problem, problem, 1, 1].map(Constraint::Length),
+    )
+    .areas(inner);
+    f.render_widget(Line::from(shorten(&d.label, label.width as usize)), label);
+    draw_field(f, &d.place, field, d.focus == LinkFocus::Place, cursor);
+    let style = if d.focus == LinkFocus::Path { CURSOR } else { Style::new() };
+    let value = format!("< {} >", if d.relative { "Relative" } else { "Full" });
+    let place = draw_option(f, "Path: ", value, style, "Ctrl+T", path_line);
+    if let Some(problem) = &d.problem {
+        f.render_widget(Span::from(problem.as_str()).fg(Color::Red).bold(), problem_line);
+    }
+    let focused = match d.focus {
+        LinkFocus::Ok => Some(Pressed::Ok),
+        LinkFocus::Cancel => Some(Pressed::Cancel),
+        _ => None,
+    };
+    let mut buttons = draw_ok_cancel(f, focused, button_line);
+    buttons.push((place, KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)));
     buttons
 }
 
@@ -1411,7 +1446,7 @@ fn draw_secret(f: &mut Frame, d: &SecretDialog, cursor: Cursor) -> Vec<(Rect, Ke
     if let Some(save) = d.save {
         let checkbox = format!("[{}] Save in {STORE_NAME}", if save { 'x' } else { ' ' });
         let style = if d.focus == InputFocus::Save { CURSOR } else { Style::new() };
-        let place = draw_option(f, checkbox, style, "Ctrl+S", option);
+        let place = draw_option(f, "", checkbox, style, "Ctrl+S", option);
         buttons.push((place, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)));
     }
     buttons

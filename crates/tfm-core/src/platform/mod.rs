@@ -152,6 +152,22 @@ pub trait Platform: Send + Sync {
     fn quote(&self, name: &str) -> String;
 }
 
+/// Creates a symbolic link. Fails if there is something at `link`. Windows has to know whether it
+/// leads to a folder.
+pub(crate) fn create_link(target: &Path, link: &Path, to_dir: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    return if to_dir {
+        std::os::windows::fs::symlink_dir(target, link)
+    } else {
+        std::os::windows::fs::symlink_file(target, link)
+    };
+    #[cfg(unix)]
+    {
+        let _ = to_dir;
+        std::os::unix::fs::symlink(target, link)
+    }
+}
+
 /// The implementation for the system tfm was built for.
 pub fn native() -> Arc<dyn Platform> {
     #[cfg(target_os = "macos")]

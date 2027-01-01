@@ -77,6 +77,7 @@ has no easy F-keys, use the ones in the second column.
 | F3 | Ctrl+V | View |
 | F4 | Ctrl+E | Edit in `$EDITOR` |
 | F5 | Ctrl+C | Copy |
+| Shift+F5 | | Create a symbolic link |
 | F6 | Ctrl+X | Move or rename |
 | F7 | Ctrl+K | Make a folder |
 | F8 | Ctrl+D | Move to the Trash (Windows: Recycle Bin) |
@@ -96,6 +97,8 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
   Esc and Space cancel.
 - **Selecting by mask** (Ctrl+A): masks look like `*.jpg,*.png|draft*`, where exclusions come after the `|`. "Mode"
   switches to deselecting and inverting with ←/→, and Ctrl+F includes folders.
+- **Creating links** (Shift+F5): the link has the full path of the file or folder. Ctrl+T switches to a relative path,
+  which keeps working when the link and the file are moved together.
 - **Git panel** (Shift+F2): Tab goes to the file panel and back. ← and → go between the buttons, and from one list to the
   next. Space stages or unstages a file or folder. Enter shows the changes of a file or commit, folds a folder, or opens a
   pull request in the browser. F9 switches between a tree and a list of the files, and Ctrl+R refreshes everything. If Git
@@ -121,6 +124,11 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **If TFM can't read a folder**, such as Desktop, Documents or the Trash, give your terminal app Full Disk Access in
   System Settings > Privacy & Security.
 
+### Windows
+
+- **To create links**, turn on Developer Mode in the Settings of Windows, or start your terminal with "Run as
+  administrator".
+
 ### ZIP files
 
 - **To create one**, copy (F5) or move (F6) and turn on "Create a ZIP file" with Ctrl+T.
@@ -137,6 +145,7 @@ F1 lists the keys of all commands. These are the ones it doesn't show.
 - **TFM uses the `ssh` of your system.** On Windows, you may have to [install it first](docs/windows-sftp.md).
 - **Unknown servers:** TFM shows the server's fingerprint and asks before it connects. A jump host is the exception: if
   your `~/.ssh/config` has `StrictHostKeyChecking no` for it, `ssh` accepts its key without asking.
+- **Links** can be created if both panels are on the same server.
 - **Deleting on a server is permanent.** Editing files and running commands don't work there yet.
 - **Passwords** are saved only if you ask for it, in the Keychain or Windows Credential Manager. After an update of TFM,
   macOS may ask again for access to them: choose Always Allow.

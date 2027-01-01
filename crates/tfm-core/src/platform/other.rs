@@ -30,15 +30,7 @@ impl Platform for Other {
 
     fn copy_file(&self, src: &Path, dst: &Path, progress: &mut CopyProgress) -> io::Result<()> {
         if src.symlink_metadata()?.is_symlink() {
-            let target = fs::read_link(src)?;
-            #[cfg(unix)]
-            return std::os::unix::fs::symlink(target, dst);
-            #[cfg(windows)]
-            return if src.is_dir() {
-                std::os::windows::fs::symlink_dir(target, dst)
-            } else {
-                std::os::windows::fs::symlink_file(target, dst)
-            };
+            return super::create_link(&fs::read_link(src)?, dst, src.is_dir());
         }
         #[cfg(windows)]
         return win::copy_file(src, dst, progress);

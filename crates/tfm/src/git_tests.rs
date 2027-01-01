@@ -354,7 +354,7 @@ fn file_keys_dont_touch_the_file_panel() {
     let mut t = panel();
     t.on("one.txt");
     let mut keys: Vec<KeyEvent> = [5, 6, 7, 8].map(|n| KeyCode::F(n).into()).into();
-    keys.extend([6, 8].map(|n| KeyEvent::new(KeyCode::F(n), KeyModifiers::SHIFT)));
+    keys.extend([5, 6, 8].map(|n| KeyEvent::new(KeyCode::F(n), KeyModifiers::SHIFT)));
     keys.extend(
         "cxkdwasif".chars().map(|c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)),
     );
